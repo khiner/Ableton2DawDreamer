@@ -1,0 +1,59 @@
+import("stdfaust.lib");
+eq = library("dynamics_eq.lib");
+
+attack = hslider("attack",2,0.00999,1000,0.000001)/1000;
+release = hslider("release",50,0.09999,3000,0.000001)/1000;
+threshold(initial) = hslider("threshold",initial,0.00031,2,0.000001);
+
+externalKey(program,external) = cos(angle)*program + sin(angle)*level*external with {
+    level = hslider("detector_gain",1,0,16,.000001);
+    angle = ma.PI*hslider("detector_mix",1,0,1,.000001)/2;
+};
+
+external(processor,l,r,kl,kr) = processor(l,r,externalKey(l,kl),externalKey(r,kr));
+
+apply(detector,step,l,r,keyL,keyR) = (l,r) : par(ch,2,de.delay(512,ahead) : *(gain)) with {
+    ahead = int(.001*ma.SR*hslider("lookahead_ms",0,0,10,step)+.5);
+    gain = (keyL,keyR) : par(ch,2,eq.filter) : detector;
+};
+
+gate = apply(gateGain,.5);
+gateGain(kl,kr) = floorGain+(1-floorGain)*abs(env-checkbox("flip")) with {
+    thr = threshold(0.2);
+    low = thr*ba.db2linear(0-hslider("hysteresis",0,0,24,0.000001));
+    hold = int(ma.SR*hslider("hold",20,1,1500,0.000001)/1000);
+    floorDb = hslider("floor_db",-75,-75,0,0.000001);
+    floorGain = ba.db2linear(floorDb)*(floorDb > -75);
+    sense(x) = x*x : si.onePoleSwitching(.002985,.01109);
+    power = max(sense(kl),sense(kr));
+    count(prev) = ba.if((power>=thr*thr) | ((prev>0) & (power>=low*low)),hold+1,max(0,prev-1));
+    opened = (count ~ _) > 0;
+    env = an.amp_follower_ar(attack,release,opened);
+};
+
+compressor = apply(compressorGain,1);
+compressorGain(kl,kr) = 1-wet + wet*ba.db2linear(makeup + autoMakeup - gr) with {
+    thr = threshold(0.5);
+    ratio = hslider("ratio",2,1,100,0.000001);
+    makeup = hslider("gain_db",0,-36,36,0.000001);
+    slope = 1-1/ratio;
+    autoMakeup = -.7*ba.linear2db(thr)*slope*checkbox("auto_makeup");
+    peak = 0.5*(abs(kl)+abs(kr));
+    stereoPower = (kl*kl+kr*kr)*.5;
+    power = stereoPower : si.smooth(ba.tau2pole(.024));
+    sense(p,ms) = select2(checkbox("rms"),p,sqrt(max(0,ms)));
+    halfKnee = hslider("knee_db",0,0,24,.0001);
+    reduction(x) = ba.if(over>=halfKnee,over,soft)*slope with {
+        over = ba.linear2db(max(1e-12,x)/thr);
+        soft = pow(max(0,over+halfKnee),2)/max(2e-12,4*halfKnee);
+    };
+    fastLevel = peak : si.smooth(ba.tau2pole(.01565));
+    slowLevel = peak : si.smooth(ba.tau2pole(.216));
+    autoRel = .01488+.0451*pow((slowLevel+.788)/(fastLevel+.788),2.464);
+    releaseTime = select2(checkbox("auto_release"),release,autoRel);
+    follower(v) = an.amp_follower_ar(attack,releaseTime,v);
+    linearPower = stereoPower : an.amp_follower_ar(3*attack,releaseTime*5/9);
+    gr = select2(checkbox("linear_envelope"), follower(reduction(sense(peak,power))),
+                 reduction(sense(follower(peak),linearPower)));
+    wet = hslider("wet",1,0,1,.000001);
+};

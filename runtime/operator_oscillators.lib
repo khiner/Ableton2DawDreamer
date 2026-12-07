@@ -1,0 +1,136 @@
+// Independent Operator oscillator primitives.
+// Times are seconds, phase and phase modulation are cycles.
+import("stdfaust.lib");
+
+phase(freq, gate, retrigger, initial) =
+    os.hsp_phasor(1, freq, retrigger & (gate > gate'), freq/ma.SR) + initial;
+
+segment(position, curve) = select2(abs(curve) < 0.0001, curved, x)
+with {
+    x = min(1, max(0, position));
+    k = select2(abs(curve) < 0.0001, -curve*8, 1);
+    curved = (exp(k*x)-1)/(exp(k)-1);
+};
+
+elapsed(1.0,reset) = (+(1)*(1-reset)) ~ _;
+elapsed(increment,reset) = (+(increment)*(1-reset)) ~ _;
+expSlope(level) = max(1,log(max(1,level)));
+zeroReleaseTail(level,age,cut,natural) = select2(age>cut,natural,
+    min(level,0.001)*max(0,1-(age-cut)/max(1,0.001*ma.SR)));
+
+// Phase-locked repetition starts at the first grid boundary at or after
+// one repeat interval from note-on. Loop mode adds a return to Initial after Decay.
+envelope(gate, initial, peak, sustain, endLevel, attack, decay, release,
+         attackCurve, decayCurve, releaseCurve, mode, loopTime, period, grid, velGain, oscLevel, speed, deadlineClock) =
+    select2(heldGate, released, held)
+with {
+    onset = gate > gate';
+    frames = (+(1)*(1-onset)) ~ _;
+    clock = (+(1)) ~ _;
+    start = ba.sAndH(onset,clock);
+    attackFrames = max(1, attack*ma.SR);
+    decayFrames = max(1, decay*ma.SR);
+    releaseFrames = max(1, release*ma.SR);
+    loopFrames = max(1,loopTime*ma.SR);
+    periodFrames = max(1,period*ma.SR);
+    gridFrames = max(1,grid*ma.SR);
+    cycleFrames = attackFrames+decayFrames+loopFrames;
+    firstGrid = floor((start-0.5)/gridFrames+0.5)*gridFrames+periodFrames;
+    firstRepeat = select2(mode==3,periodFrames,firstGrid-start+1);
+    repeats = max(0,floor((frames+0.5-firstRepeat)/periodFrames));
+    beatAge = select2(frames>=round(firstRepeat),frames,frames-round(firstRepeat+repeats*periodFrames));
+    // Tempo repeats follow the host clock. A modulated envelope accumulates
+    // its own stage progress between these note-on or repeat events.
+    elapsed(1.0,reset) = (+(1)*(1-reset)) ~ _;
+    elapsed(increment,reset) = (+(increment)*(1-reset)) ~ _;
+    progress = envelopeClock(deadlineClock,onset);
+    repeatProgress = envelopeClock(deadlineClock,onset|restart);
+    age = select2(mode==1,select2((mode==2)|(mode==3),progress,repeatProgress),loopAge(deadlineClock));
+    loopAge(0) = fmod(progress,cycleFrames);
+    loopAge(1) = progress;
+    envelopeClock(0,reset) = elapsed(speed,reset);
+    // With LFO Time modulation, each stage advances toward the current
+    // deadline while preserving its accumulated progress.
+    envelopeClock(1,reset) = (advance ~ (_,_)) : _,!
+    with {
+        advance(position,clockAge) = next, nextAge
+        with {
+            wrap = (mode==1)&(position>=cycleFrames);
+            p = select2(wrap,position,0);
+            ageInStage = select2(wrap,clockAge,0);
+            end = select2(p<attackFrames+decayFrames,cycleFrames,attackFrames+decayFrames);
+            limit = select2(p<attackFrames,end,attackFrames);
+            duration = select2(p<attackFrames,select2(p<attackFrames+decayFrames,loopFrames,decayFrames),attackFrames);
+            step = (limit-p)/max(1,duration/speed-ageInStage);
+            stepped = select2((mode!=1)&(p>=attackFrames+decayFrames),min(limit,p+step),p+1);
+            next = select2(reset,stepped,0);
+            nextAge = select2(reset|(stepped>=limit),ageInStage+1,0);
+        };
+    };
+    triggerHeld = (progress<attackFrames+decayFrames) & (start>0);
+    heldGate = select2(mode==4,gate,triggerHeld);
+    offAge = releaseClock(deadlineClock);
+    releaseClock(0) = elapsed(speed,heldGate);
+    releaseClock(1) = advance ~ _
+    with {
+        actualAge = elapsed(1.0,heldGate);
+        advance(progress) = select2(heldGate,
+            progress+select2(progress>=releaseFrames,
+                (releaseFrames-progress)/max(1,releaseFrames/speed-actualAge+1),1),0);
+    };
+    slope(distance) = max(1,log(max(1,16384*abs(distance)*velGain)));
+    shaped(x, curve, distance) = select2(abs(curve-1)<0.00001,segment(x,curve),
+        1-exp(-slope(distance)*max(0,x)));
+    repeating = ((mode==2)|(mode==3)) & (frames>=round(firstRepeat));
+    restart = repeating & (beatAge==0);
+    held = heldFrom ~ _;
+    heldFrom(previous) = select2(looping,normal,loopReturn)
+    with {
+        // Restart from the current level over the saved attack duration.
+        base = select2(repeating,initial,ba.sAndH(restart,previous));
+        down = shaped((age-attackFrames)/decayFrames,decayCurve,peak-sustain);
+        normal = select2(age<attackFrames,peak+(sustain-peak)*down,
+            base+(peak-base)*segment(age/attackFrames,attackCurve));
+        looping = (mode==1) & (age>=attackFrames+decayFrames);
+        loopReturn = sustain+(initial-sustain)*segment((age-attackFrames-decayFrames)/loopFrames,0);
+    };
+    releaseStart = ba.sAndH(heldGate < heldGate', held');
+    distance = releaseStart-endLevel;
+    releaseSpeed = max(1,log(max(1,16000*abs(distance)*velGain*oscLevel)));
+    shapedRelease = endLevel+distance*(1-segment(offAge/releaseFrames,releaseCurve));
+    natural = endLevel+distance*exp(-releaseSpeed*offAge/releaseFrames);
+    nearEnd = select2(endLevel>0,log(max(1,abs(distance)/.001)),log(1000.0));
+    cutTime = min(releaseFrames,nearEnd*releaseFrames/releaseSpeed);
+    fade = min(releaseStart,0.001)*max(0,1-(offAge-cutTime)/max(1,0.001*ma.SR));
+    tail = select2(endLevel>0,select2(offAge>cutTime,natural,fade),
+        (offAge<=cutTime+.001*ma.SR)*natural);
+    released = (start>0)*select2(abs(releaseCurve-1)<0.00001,
+        (offAge<releaseFrames)*shapedRelease,tail);
+};
+
+// Each harmonic function maps a one-based partial number to its amplitude.
+// Above-Nyquist partials are discarded before summation.
+additive(partials, amplitude, freq, cycle) =
+    sum(i, partials, partial(i+1))
+with {
+    partial(n) = amplitude(n) * (n*freq < ma.SR/2) * sin(2*ma.PI*n*cycle);
+};
+
+// The oscillator's amplitude envelope participates in the feedback loop.
+feedbackVoice(automated,wave,cycle,amplitude,feedback,gate) =
+    (+(cycle) : wave : *(amplitude)) ~ feedbackPhase(automated,feedback,gate);
+feedbackPhase(0,feedback,gate) =
+    _ <: *(0.5),(mem : *(1.0/6)) :> _ : *(-0.9999*feedback);
+
+// A moving feedback gain scales successive changes in the delayed oscillator
+// signal. The retained phase term equals minus the integral of signal*dGain.
+feedbackPhase(1,feedback,gate) = weighted : phaseShift
+with {
+    weighted(x) = 0.5*x + x'/6;
+    phaseShift(x) = -0.9999*(x*feedback - offset)
+    with {
+        offset = x'*(feedback-feedback') : (+ : *(1-(gate>gate'))) ~ _;
+    };
+};
+repeatActive(mode,age,first) = ((mode==2)|(mode==3)) & (age>=round(first));
+repeatAge(age,first,period) = age-round(first+max(0,floor((age+0.5-first)/period))*period);

@@ -1,0 +1,18 @@
+import("stdfaust.lib");
+
+// A slow pressure follower separates sustained band-pass operation from the
+// short impulse regime. The steep high-pass corner correction is limited
+// to material concentrated below cutoff.
+cutoffScale(pressure,lowPressure,shape,slope) = 1.006/(1+shift*pow(pressure,0.67))
+with {
+    moves = slope | ((shape!=1) & (shape!=2));
+    slow = pressure : si.smooth(ba.tau2pole(.055));
+    blend = min(1,slow*slow/(.15*.15));
+    steady = .23*pressure*pressure/(pressure*pressure+.65*.65);
+    steepBP = (1-blend)*.471 + blend*steady;
+    lowFraction = lowPressure/max(.0001,pressure);
+    lowWeight = min(1,max(0,(lowFraction-.55)/.22));
+    steepHP = .471 + (0.33/(1+pow(1.9/max(.0001,pressure),4))-.471)*lowWeight;
+    shift = ba.selectn(3, int((shape==1)*slope+2*(shape==2)*slope),
+                       .471*moves, steepHP, steepBP);
+};

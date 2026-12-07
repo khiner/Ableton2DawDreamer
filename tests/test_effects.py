@@ -1,0 +1,160 @@
+"""Analytic effect checks on short stereo signals and two saved Live arrangements."""
+
+import unittest
+from pathlib import Path
+
+import dawdreamer as daw
+import numpy as np
+
+from runtime.eq8_source import configure
+from runtime.tails import effect_latency, effect_tail
+from tests import FIXTURES
+from tests.audio_compare import render as compare_live
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNTIME = ROOT / "runtime"
+RATES = (44100, 48000)
+
+
+def process(kind, audio, sample_rate, **controls):
+    engine = daw.RenderEngine(sample_rate, 128)
+    source = engine.make_playback_processor("input", np.ascontiguousarray(audio.T, dtype=np.float32))
+    effect = engine.make_faust_processor("effect")
+    effect.compile_flags = [*effect.compile_flags, "-I", str(RUNTIME)]
+    if kind in ("eq8", "eq8_os"):
+        controls = configure(effect, kind, controls)
+    else:
+        effect.set_dsp(str(RUNTIME / (kind + ".dsp")))
+    parameters = {p["label"]: p["index"] for p in effect.get_parameters_description()}
+    for key, value in controls.items():
+        effect.set_parameter(parameters[key], value)
+    engine.load_graph([(source, []), (effect, ["input"])])
+    engine.render((len(audio) + 1) / sample_rate)
+    result = engine.get_audio().T[:len(audio)]
+    if result.shape != (len(audio), 2) or not np.isfinite(result).all():
+        raise AssertionError(f"{kind} did not produce finite stereo audio")
+    return result
+
+
+def impulse(rate, left=1, right=0, seconds=1):
+    audio = np.zeros((round(rate * seconds), 2), dtype=np.float32)
+    audio[0] = [left, right]
+    return audio
+
+
+class EffectTests(unittest.TestCase):
+    def test_delay_repeat_and_ping_pong(self):
+        controls = dict(seconds=.1, seconds_right=.2, feedback=.5, wet=1)
+        for rate in RATES:
+            dry = impulse(rate, 1, .5)
+            stereo = process("delay", dry, rate, **controls)
+            np.testing.assert_allclose(stereo[rate // 10], [1, 0], atol=1e-6)
+            np.testing.assert_allclose(stereo[rate // 5], [.5, .5], atol=1e-6)
+            ping = process("delay", dry, rate, ping_pong=1, **controls)
+            np.testing.assert_allclose(ping[rate // 10], [1.5 / np.sqrt(2), 0], atol=1e-6)
+            np.testing.assert_allclose(ping[3 * rate // 10], [0, 1.5 / np.sqrt(2)], atol=1e-6)
+
+    def test_filter_delay_taps(self):
+        controls = dict(milliseconds_1=50, milliseconds_3=150, pan_1=-1, pan_3=1,
+                        level_1=.5, level_3=1, feedback_1=.25)
+        for rate in RATES:
+            audio = process("filter_delay_multi", impulse(rate, .8, .2), rate, **controls)
+            for time, feedback_frames, expected in (
+                (.05, 0, [.4, 0]), (.1, 1, [-.1, 0]), (.15, 0, [0, .2]), (.15, 2, [.025, 0]),
+            ):
+                np.testing.assert_allclose(audio[round(time * rate) + feedback_frames],
+                                           expected, atol=5e-5)
+            # Fractional interpolation can distribute an echo across neighboring samples.
+            self.assertLess(np.max(np.abs(audio[:rate // 20 - 4])), 1e-6)
+
+    def test_limiter_lookahead_and_ceiling(self):
+        controls = dict(ceiling_db=-6, lookahead=1)
+        effect = dict(kind="limiter", controls=controls)
+        for rate in RATES:
+            audio = impulse(rate, .1, -.2)
+            audio[rate // 2] = [2, -1]
+            wet = process("limiter", audio, rate, **controls)
+            delay = effect_latency(effect, rate)
+            self.assertEqual(np.flatnonzero(np.abs(wet[:, 0]) > 1e-7)[0], delay)
+            np.testing.assert_allclose(wet[delay], audio[0], atol=1e-6)
+            np.testing.assert_allclose(wet[rate // 2 + delay], np.array([1, -.5]) * 10**-.3,
+                                       atol=1e-5)
+
+    def test_compressor_and_gate_plateaus(self):
+        for rate in RATES:
+            dry = np.empty((rate, 2), dtype=np.float32)
+            dry[:rate // 2] = [.1, -.05]
+            dry[rate // 2:] = [.8, -.8]
+            compressed = process("compressor", dry, rate, threshold=.2, ratio=2)
+            gated = process("gate", dry, rate, threshold=.2)
+            np.testing.assert_allclose(compressed[rate // 3], dry[0], atol=1e-6)
+            np.testing.assert_allclose(compressed[-1], [.4, -.4], atol=1e-5)
+            np.testing.assert_allclose(gated[rate // 3], 0, atol=1e-6)
+            np.testing.assert_allclose(gated[-1], dry[-1], atol=1e-5)
+
+    def test_modulated_impulse_preserves_a_causal_wet_signal(self):
+        for kind, controls in (
+            ("chorus_ensemble", dict(amount=.7, mode=1)),
+            ("reverb", dict(predelay=.02, decay=.6)),
+        ):
+            with self.subTest(kind=kind):
+                dry = impulse(48000, .4, -.1)
+                wet = process(kind, dry, 48000, wet=1, **controls)
+                self.assertLess(np.abs(wet[0]).max(), 1e-6)
+                self.assertGreater(np.abs(wet[1:]).max(), .001)
+                self.assertLess(np.abs(wet[-480:]).max(), .001)
+
+    def test_flanger_has_direct_and_delayed_components(self):
+        rate = 48000
+        dry = impulse(rate, .4, -.1)
+        wet = process("flanger", dry, rate, wet=1, mode=1, amount=.4)
+        self.assertGreater(np.abs(wet[0]).max(), .1)
+        self.assertGreater(np.abs(wet[48:96]).max(), .15)
+        self.assertLess(np.abs(wet[-480:]).max(), .001)
+
+    def test_freeze_tail_and_cut(self):
+        for kind, controls in (
+            ("delay", dict(wet=1, seconds=.1, seconds_right=.1, feedback=.4)),
+            ("reverb", dict(wet=1, room_size=24, predelay=.01, decay=.6)),
+        ):
+            with self.subTest(kind=kind):
+                effect = dict(kind=kind, controls=dict(controls, freeze=1))
+                with self.assertRaisesRegex(ValueError, "explicit --tail"):
+                    effect_tail(effect, 48000)
+                effect["controls"]["freeze"] = 0
+                effect["automation"] = {"freeze": [[0, 0], [1, 1], [2, 0]]}
+                with self.assertRaisesRegex(ValueError, "explicit --tail"):
+                    effect_tail(effect, 48000)
+        dry = impulse(48000, .4, .2, seconds=.3)
+        frozen = process("reverb", dry, 48000, wet=1, freeze=1, freeze_cut=1)
+        np.testing.assert_allclose(frozen, 0, atol=1e-7)
+
+    def test_auto_pan_and_ring_modulation(self):
+        for rate in RATES:
+            time = np.arange(rate) / rate
+            dry = np.full((rate, 2), .25, dtype=np.float32)
+            pan = process("auto_pan", dry, rate, rate=2, amount=1, phase=180)
+            np.testing.assert_allclose(np.sum(pan[rate // 20:]**2, axis=1), .125, atol=2e-6)
+            self.assertGreater(np.ptp(pan[:, 0]), .3)
+
+            dry[:] = np.sin(2 * np.pi * 400 * time)[:, None]
+            ring = process("shifter", dry, rate, mode=2, shift_hz=100, wet=1)
+            spectrum = abs(np.fft.rfft(ring[:, 0])) / (rate / 2)
+            np.testing.assert_allclose(spectrum[[300, 500]], [.5, .5], atol=1e-4)
+            self.assertLess(spectrum[400], 1e-4)
+
+    def test_live_arrangement_transients_and_detector_routing(self):
+        for name, residual, level in (
+            ("Muted Detector", .00004, .001),
+            ("Three Tap Automation", .0005, .003),
+        ):
+            for rate in RATES:
+                with self.subTest(name=name, rate=rate):
+                    fixture = FIXTURES / "sets" / (name + ".als")
+                    reference = FIXTURES / "audio" / str(rate) / (name + ".aif")
+                    report = compare_live(fixture, reference, 0)
+                    self.assertEqual(report["rate"], rate)
+                    for channel in report["channels"]:
+                        self.assertLess(channel["residual_rms"], residual)
+                        self.assertAlmostEqual(channel["render_rms"] / channel["reference_rms"],
+                                               1, delta=level)

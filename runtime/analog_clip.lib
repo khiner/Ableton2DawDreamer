@@ -1,0 +1,4 @@
+import("stdfaust.lib");
+// Overdrive and Saturator use the same knee with different high-drive limits.
+analog(limit,x) = select2(abs(x)>k,x,ma.signum(x)*(1-(1-k)*exp(-v*(1+v*(.0963-.01*v)))))
+with { k=.7077; v=min(limit,(abs(x)-k)/(1-k)); };

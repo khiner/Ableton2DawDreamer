@@ -1,0 +1,80 @@
+// Shared sample controls and read head for Trigger and gated playback.
+freq = hslider("freq",440,1,24000,0.01);
+gain = hslider("gain",1,0,1,0.001);
+gate = button("gate");
+rootHz = nentry("rootHz",261.626,0.00001,1e9,0.001);
+sliceCount = nentry("sliceCount",0,0,64,1);
+sliceSpeed = nentry("sliceSpeed",1,0.00001,100,0.000001);
+warpSpeed = nentry("warpSpeed",0,0,100,0.000001);
+level = nentry("level",1,0,64,0.00001);
+sensitivity = nentry("sensitivity",0,0,1,0.001);
+velocityGain(v) = pow(10,sensitivity*(v*127-70)*0.4/20);
+sampleNormalization(fullLevel) = select2(fullLevel|(warpSpeed>0),0.9896,1);
+
+layerWeight(value,low,inWidth,high,outWidth) =
+    select2(inWidth>0,1,min(1,max(0,(value-low)/max(1,inWidth)))) *
+    select2(outWidth>0,1,min(1,max(0,(high-value)/max(1,outWidth))));
+layerMidiKey(hz) = floor(69.5+12*log(max(1,hz)/440)/log(2));
+simplerPan(hz) = base + tracking*(layerMidiKey(hz)-70)/64
+with {
+    base = nentry("simplerPan",0,-1,1,0.0001);
+    tracking = nentry("simplerKeyPan",0,-1,1,0.0001);
+};
+panSample(pan,lfo,l,r) = select2(pan!=0,l*min(1,1-lfo),l*sqrt(2)*cos(angle)),
+                         select2(pan!=0,r*min(1,1+lfo),r*sqrt(2)*sin(angle))
+with { angle = (1+max(-1,min(1,pan+lfo)))*ma.PI/4; };
+sliceKey(hz) = layerMidiKey(hz)-36;
+validSlice(index) = (index>=0)&(index<sliceCount);
+clampSlice(index) = max(0,min(sliceCount-1,index));
+layerGain(hz,velocity) =
+    layerWeight(layerMidiKey(hz),
+        nentry("layerKeyLow",0,0,127,1),nentry("layerKeyFadeIn",0,0,127,1),
+        nentry("layerKeyHigh",127,0,127,1),nentry("layerKeyFadeOut",0,0,127,1)) *
+    layerWeight(round(127*velocity),
+        nentry("layerVelocityLow",1,1,127,1),nentry("layerVelocityFadeIn",0,0,127,1),
+        nentry("layerVelocityHigh",127,1,127,1),nentry("layerVelocityFadeOut",0,0,127,1));
+
+sample = soundfile("wave",2);
+sampleLength(part) = (part,0) : sample : _,!,!,!;
+interpolate(part,length,p) = (read(p),read(p+1)) : blend with {
+    read(i) = (part,int(min(length-1,max(0,i)))) : sample : !,!,_,_;
+    blend(l,r,nextL,nextR) = lerp(ma.frac(p),l,nextL),lerp(ma.frac(p),r,nextR);
+};
+lerp(amount,a,b) = a+(b-a)*amount;
+
+framesSince(reset) = (+(1)*(1-reset)) ~ _;
+playbackSpeed(hz,sliced) = select2(sliced,select2(warpSpeed>0,hz/rootHz,warpSpeed),sliceSpeed);
+playbackPosition(trigger,nominal,speed,modulated) = select2(modulated,nominal,integrated)
+with { integrated = (+(speed')*(1-trigger)) ~ _; };
+
+filterKeyTracking = nentry("filterKeyTracking",0,0,1,0.001);
+filterVelocity = nentry("filterVelocity",0,0,1,0.001);
+filterRes = nentry("filterRes",0,0,1.25,0.001);
+baseFilterHz = nentry("filterHz",22000,10,24000,0.01);
+keyScale(hz) = pow(max(1,hz)/261.625565,filterKeyTracking);
+velocityOctaves(v) = 4*filterVelocity*(v-0.5);
+
+simpleFilter = nentry("simpleFilter",0,0,5,1);
+simpleSlope = checkbox("simpleSlope");
+filterMorph = nentry("filterMorph",0,0,1,0.001);
+simpleQ = 0.5*pow(1.5,5*filterRes);
+simpleStage(fc,x) = ba.selectn(6,int(simpleFilter))(x,lp,hp,bp,notch,morph)
+with {
+    lp = fi.svf.lp(fc,simpleQ,x);
+    bp = fi.svf.bp(fc,simpleQ,x);
+    hp = fi.svf.hp(fc,simpleQ,x);
+    notch = fi.svf.notch(fc,simpleQ,x);
+    position = 3*filterMorph;
+    index = min(2,int(position));
+    fraction = position-index;
+    lower = ba.selectn(3,index)(lp,bp,hp);
+    upper = ba.selectn(3,index)(bp,hp,notch);
+    morph = lower*(1-fraction)+upper*fraction;
+};
+simpleShape(fc,x) = select2(simpleSlope,first,simpleStage(fc,first))
+with { first = simpleStage(fc,x); };
+
+fadeInGain(age,frames) = min(1,(age+1)/frames);
+segmentProgress(elapsed,duration) = min(1,max(0,elapsed)/duration);
+attackDecay(rise,fall,sustain) = rise*(1-(1-sustain)*fall);
+releaseFromGate(gate,held,release) = select2(gate,ba.sAndH(gate'>gate,held')*(1-release),held);

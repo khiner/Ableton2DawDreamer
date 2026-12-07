@@ -1,0 +1,9 @@
+import("stdfaust.lib");
+enabled = checkbox("detector_eq");
+mode = hslider("detector_mode",4,0,5,1);
+freq = hslider("detector_hz",800,20,20000,.0001);
+q = hslider("detector_q",.7071,.1,18,.00001);
+gain = hslider("detector_db",0,-24,24,.00001);
+filter(x) = select2(enabled,x,ba.selectn(6,int(mode),fi.svf.ls(freq,.98,gain,x),
+    fi.svf.bell(freq,2,gain,x),fi.svf.hs(freq,.98,gain,x),fi.svf.lp(freq,q,x),
+    fi.svf.bp(freq,q,x),fi.svf.hp(freq,q,x)));

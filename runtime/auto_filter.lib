@@ -1,0 +1,119 @@
+import("stdfaust.lib");
+prdModel = library("auto_filter_prd.lib");
+ms2Model = library("auto_filter_ms2.lib");
+detectorEQ = library("dynamics_eq.lib");
+baseHz = hslider("hz",1000,19.99,20000,0.001);
+r = hslider("resonance",0,0,1,0.0001);
+curves = library("filter_curves.lib");
+q = curves.autoQ(r);
+shape = nentry("shape",0,0,9,1);
+hp = checkbox("highpass");
+slope = checkbox("slope");
+circuit = nentry("circuit",0,0,3,1);
+drive = hslider("drive",0,0,1,0.0001);
+morph = hslider("morph",0,0,1,0.0001);
+morphSlope = nentry("morph_slope",2,0,3,1);
+dj = hslider("dj",0,-1,1,0.0001);
+vowel = hslider("vowel",0,-1,1,0.0001);
+pitch = hslider("vowel_pitch",0,-36,36,0.01);
+wet = hslider("mix",1,0,1,0.0001);
+output = hslider("output",1,0,16,0.0001);
+clip = checkbox("clip");
+amount = hslider("lfo",0,0,1,0.0001);
+hz = hslider("rate",1,0.001,100,0.00001);
+sync = checkbox("synced");
+wave = nentry("wave",0,0,7,1);
+phase = hslider("phase",0,0,360,0.00001)/360;
+offset = hslider("offset",0,-360,360,0.00001)/360;
+spin = hslider("spin",0,-1,1,0.0001);
+envAmt = hslider("env",0,-1,1,0.0001);
+attack = hslider("attack",0.001,0,10,0.00001);
+release = hslider("release",0.25,0,10,0.00001);
+hold = checkbox("hold");
+envelopeHoldRate = hslider("env_hold_hz",0,0,1000,0.00001);
+detGain = hslider("detector_gain",1,0,16,0.00001);
+osc(side) = ba.selectn(8,int(wave),sin(2*ma.PI*t),1-4*abs(ma.frac(t+0.25)-0.5),
+                    2*t-1,1-2*t,2*(t<0.5)-1,noise,noise,t*noise) with {
+    t = ma.frac(ba.time*hz*(1+side*spin)/ma.SR+sync*offset+side*phase);
+    noise = no.noise : ba.sAndH(t<t');
+};
+saturate(x) = select2(clip,x,x/pow(1+pow(abs(x)/1.089,4),0.25));
+detMix = hslider("detector_mix",1,0,1,0.0001);
+listen = checkbox("listen");
+channel(x,key,side) = select2(listen,(1-wet)*x + wet*output*saturate(filtered),detected) with {
+    detected = detectorEQ.filter((1-detMix)*x+detMix*detGain*key);
+    peak = detected : an.amp_follower(release);
+    envelope = select2(hold,abs(detected) : an.amp_follower_ar(attack,release),
+                   peak : si.smooth(ba.tau2pole(attack)));
+    envPhase = ma.frac(ba.time*envelopeHoldRate/ma.SR);
+    held = select2(envelopeHoldRate>0,envelope,ba.sAndH(envPhase<envPhase',envelope));
+    f = min(0.475*ma.SR,max(19.99,baseHz*pow(2,8*(amount*osc(side)+envAmt*held))));
+    typ = max(shape,hp);
+    // Sustained input changes the MS2 pole damping and saturation headroom.
+    // Cascaded rectifier smoothing preserves the small-signal impulse response.
+    pressure = prdModel.inputPressure(boosted);
+    lowPressure = prdModel.inputPressure(fi.lowpass(2,f,boosted));
+    msFrequency = ms2Model.cutoffScale(pressure,lowPressure,typ,slope);
+    basic(q,x) = ba.selectn(5,int(typ),low,high,band,notch,mixed) with {
+        poleHz = min(0.475*ma.SR, f*select2(circuit==2,1,msFrequency));
+        low=fi.svf.lp(poleHz,q,x); high=fi.svf.hp(poleHz,q,x); band=fi.svf.bp(poleHz,q,x);
+        notch=low+high;
+        outer=2*morph-1;
+        mixed=sqrt(max(0,1-outer*outer))*band+max(0,outer)*high+max(0,-outer)*low;
+    };
+    boosted = x*ba.db2linear(36*drive);
+    sineDrive = ba.db2linear(2)*sin(min(ma.PI/2,max(0-ma.PI/2,boosted*ma.PI*0.5*ba.db2linear(-4))));
+    driven = select2((circuit==0)*(drive>0),boosted,sineDrive);
+    // The DFM integrators have higher damping than the clean SVF.
+    stageQ = select2(circuit==2,select2(circuit==1,q,q/1.18),0.5+(q*1.025-0.5)/(1+0.524*pressure*pressure));
+    msCap = (1.325-0.016*ma.signum(boosted))*(1+2.227*pressure/(0.1+pressure));
+    msInput = 0.984*boosted/pow(1+pow(abs(boosted)/msCap,3.486),1/3.486);
+    msCoupled = msInput : fi.highpass(1,1.59) : fi.highpass(1,1.59);
+    stage = basic(stageQ,select2(circuit==2,driven,msCoupled));
+    dfmSoftAt(amount,x) = min(2,max(-2,x*(1-min(1.0/3,amount*x*x))));
+    dfmSoft = dfmSoftAt(0.036);
+    dfm(q,x) = select2(typ==3,dfmSoft(basic(q,x)*select2(typ==2,1,1.815)),dfmNotch(f,q,0,0.036,x));
+    // Part of the low-pass tap is combined with the high-pass tap before clipping.
+    dfmNotch(cutoff,dampingQ,coupling,amount,x) =
+        dfmSoftAt(amount,high + coupling*low) + (1-coupling)*dfmSoft(low) with {
+        high = fi.svf.hp(cutoff,dampingQ,x);
+        low = fi.svf.lp(cutoff,dampingQ,x);
+    };
+    msGain = 1+0.584*pressure/(8.517+pressure);
+    msStage = stage*msGain;
+    msOut = msStage/sqrt(1+0.121*msStage*msStage);
+    dfmFirst = select2((typ==3)*(slope==0),dfm(stageQ,driven),
+                       dfmNotch(1.0004*f,q/1.162,0.73,0.111,driven));
+    first = select2(circuit==2,select2(circuit==1,stage,dfmFirst),msOut);
+    nextQ(value) = 1/(1+0.5/value);
+    dfmResonant = dfm(q*1.25,driven);
+    dfmSecond = select2(typ==3,dfm(0.65,dfmResonant),
+                        dfmNotch(f,0.65,0.4,0.12,dfmResonant));
+    second = select2(circuit==1,basic(nextQ(q),first),dfmSecond);
+    fourth = second : seq(i,2,basic(nextQ(q)));
+    classic = select2(shape==4,select2(slope,first,second),
+                      ba.selectn(3,int(morphSlope)-1,first,second,fourth));
+    djf = min(0.475*ma.SR,20*pow(1000,abs(dj)));
+    djOut = select2(dj>0,fi.svf.lp(djf,q,driven),fi.svf.hp(djf,q,driven));
+    combFeedback = 0.9*r*(1-2*morph);
+    lag = ma.SR/(2*f);
+    line = driven : (+) ~ (de.fdelay3(4096,max(1,lag-1)) : *(combFeedback));
+    comb = (line*combFeedback+de.fdelay3(4096,lag,line))*(1-abs(combFeedback))/(1+abs(combFeedback));
+    tick = os.phasor(1,f);
+    sample = ba.sAndH(tick<tick',driven);
+    // Notch+LP moves the notch over the four octaves below the lowpass.
+    notchF = max(1,f*pow(2,4*(morph-1)));
+    notchCurve(y) = r : curves.curve((0,0.35,0.5,0.7),y,_,log) : exp;
+    lpQ = notchCurve((0.5,1.2758,1.828,3.03));
+    notchQ = notchCurve((0.5,1.4933,2.301,4.4349));
+    notchLP(lq,nq,x) = fi.svf.lp(f,lq,x) : fi.svf.notch(notchF,nq);
+    notched = notchLP(lpQ,notchQ,driven);
+    notchOut = select2(slope,notched,notchLP(nextQ(lpQ),nextQ(notchQ),notched));
+    formant = fi.svf.bp(min(0.45*ma.SR,f*pow(2,pitch/12)),3,driven)
+              + fi.svf.bp(min(0.45*ma.SR,f*(2+vowel)),4,driven);
+    filtered = select2((circuit==3)*(typ<=3),ordinary,prdModel.prdResponse(x,f,r,drive,typ,slope));
+    ordinary = ba.selectn(6,int(typ)-4,classic,djOut,comb,sample,notchOut,formant);
+};
+filter(l,r,kl,kr) = channel(l,key,0),channel(r,key,1) with {
+    key = (kl+kr)/2;
+};

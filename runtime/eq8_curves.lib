@@ -1,0 +1,21 @@
+import("filter_curves.lib");
+butter = library("butterworth.lib");
+
+// Both sample-rate paths expose the same per-bank parameters.
+bandHz(bank,i) = ba.if(bank,hslider("bhz%i",1000,10,22000,0.001),hslider("hz%i",1000,10,22000,0.001));
+bandQ(bank,i) = ba.if(bank,hslider("bq%i",0.7071,0.1,18,0.0001),hslider("q%i",0.7071,0.1,18,0.0001));
+bandGain(bank,i) = ba.if(bank,hslider("bdb%i",0,-15,15,0.0001),hslider("db%i",0,-15,15,0.0001))*hslider("scale",1,-2,2,0.0001);
+outputGain = *(ba.db2linear(hslider("output_db",0,-24,24,0.001)));
+
+bankBand(section,mode,bank,i) = stage(mode) with {
+    stage = case {
+        (7) => cut(6);
+        (8) => cut(1);
+        (type) => section(type,g,f,bandDamping);
+    };
+    cut(type) = butter.cascade(section(type,0),8,f,steepScale(q));
+    bandDamping = ba.if((mode==2)|(mode==5),shelfQ(q),q);
+    f = bandHz(bank,i);
+    q = bandQ(bank,i);
+    g = bandGain(bank,i);
+};

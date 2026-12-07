@@ -1,0 +1,33 @@
+import("stdfaust.lib");
+
+sources(l,r) = l,(l+r)/sqrt(2),r;
+stepCutoff(hz, position) = hz : ba.sAndH((position == 0) | ((ba.time % 16) == int(position)));
+
+delayTime(free, division, offset) = select2(division>0,free,max(1,min(5000,division*(1+offset))));
+
+// Each tap filters its input and recirculates its delayed output with inverted feedback.
+tap(x, enabled, ms, feedback, center, octaves, pan, level) =
+    level*echo*cos(angle), level*echo*sin(angle)
+with {
+    angle = ma.PI*.25*(1+pan);
+    initial = center : ba.sAndH(ba.time == 0);
+    cutoff = initial * exp(log(center/initial) : si.smooth(ba.tau2pole(.0002)));
+    band = fi.svf.hp(max(10,cutoff*pow(2,-.5*octaves)),1/sqrt(2))
+         : fi.svf.lp(min(.49*ma.SR,cutoff*pow(2,.5*octaves)),1/sqrt(2));
+    filter = _ <: _,band : select2(enabled);
+    path = + : filter : readTap(ms,start) : mem;
+    echo = x : (path ~ *(-feedback));
+    started = (abs(x)>1e-10) : (max ~ _);
+    start = ba.time : ba.sAndH(started>started');
+};
+
+readTap(ms,start,x) = it.interpolate_linear(phase,readAt(previous),readAt(current))
+with {
+    readAt(time) = de.fdelayltv(7,524288,time*.001*ma.SR-1,x);
+    period = int(.025*ma.SR);
+    frame = (ba.time-start) % period;
+    tick = frame == 0;
+    current = ms : ba.sAndH(tick);
+    previous = select2(ba.time == 0,current',ms) : ba.sAndH(tick);
+    phase = frame/float(period);
+};

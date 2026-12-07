@@ -1,0 +1,75 @@
+// Resonant PRD responses from four trapezoidal ladder stages.
+import("stdfaust.lib");
+curves = library("filter_curves.lib");
+
+// Measured positive and negative ladder input curves. The second pair
+// describes the small part of the input that reaches the bandpass tap.
+ladderMagnitude(y) = abs : curves.curve((0,.15,.4,.8,1.4,3,8),y,_,_);
+ladderCurve(negative,positive,x) = select2(x>0,0-ladderMagnitude(negative,x),ladderMagnitude(positive,x));
+ladderSignal = ladderCurve((0,.15439,.37177,.53812,.59327,.56536,.57141),
+                           (0,.15107,.36218,.53645,.54439,.59998,.52944));
+ladderBand = ladderCurve((0,-.00109,-.00382,.00098,.01044,-.01951,.032),
+                         (0,.00041,.00078,.01530,-.00300,-.032,.02241));
+inputPressure(boosted) = 1.11072*abs(boosted) : si.smooth(ba.tau2pole(0.02)) : si.smooth(ba.tau2pole(0.02));
+
+prdResponse(input,hz,resonance,drive,shape,slope) = output
+with {
+    boosted = input*ba.db2linear(36*drive);
+    pressure = inputPressure(boosted);
+    shallowHigh = (shape==1)*(1-slope);
+    // The shallow high-pass corner rises slightly under sustained drive.
+    pressureShift = 1+select2(shallowHigh,0.109,-0.021)*pow(pressure,0.385);
+    cutoff = min(0.475*ma.SR,hz/max(0.85,pressureShift));
+    shallowGain = 2.4*resonance+1.1*resonance*resonance;
+    steepGain = min(3.99,4.04*resonance);
+    // Steep high-pass and band-pass impulses use stronger ladder feedback.
+    // The high-pass branch returns to its original gain at lower pressure
+    // so sustained low-level signals retain the usual rejection.
+    impulseLevel = abs(boosted) : (max ~ *(ba.tau2pole(0.004)));
+    coldImpulse(pressureKnee) = 1/((1+pow(pressure/pressureKnee,4))*(1+pow(impulseLevel/0.5,4)));
+    coldHigh = (shape==1)*slope*coldImpulse(.025);
+    coldBand = (shape==2)*slope*coldImpulse(.05);
+    // Cap the high-pass feedback so maximum resonance fits the portable tail.
+    coldGain = shallowGain + (min(3.5,steepGain)-shallowGain)*coldHigh
+                           + (steepGain-shallowGain)*coldBand;
+    resonantGain = select2((shape==0)*slope,coldGain,steepGain);
+    feedback = resonantGain/(1+0.949*pressure*pressure);
+    capacity = 1+2.146*pressure/(0.1+pressure);
+    normalized = boosted/capacity;
+    driven = capacity*ladderSignal(normalized)*(1+feedback);
+    g = tan(ma.PI*cutoff/ma.SR);
+    G = g/(1+g);
+    high = shape==1;
+    feed = select2(high,G,1-G);
+    memory(s) = select2(high,1-G,G-1)*s;
+    ladder(tap) = (step ~ (_,_,_,_)) : !,!,!,!,_ with {
+        step(s1,s2,s3,s4,x) = update(s1,u),update(s2,a),update(s3,b),update(s4,c),tap(u,a,b,c,d)
+        with {
+            update(s,in) = 2*(G*in+(1-G)*s)-s;
+            history = memory(s4)+feed*(memory(s3)+feed*(memory(s2)+feed*memory(s1)));
+            u = (x-feedback*history)/(1+feedback*pow(feed,4));
+            a = feed*u+memory(s1);
+            b = feed*a+memory(s2);
+            c = feed*b+memory(s3);
+            d = feed*c+memory(s4);
+        };
+    };
+    response(u,a,b,c,d) = select2(slope,shallow,steep) with {
+        band = b-a;
+        firstOrder = c-d;
+        secondOrder = b-2*c+d;
+        thirdOrder = a-3*b+3*c-d;
+        fourthOrder = u-4*a+6*b-4*c+d;
+        shallowNotch = u+2*band+0.16*secondOrder-0.13*fourthOrder;
+        steepBand = secondOrder+0.038*firstOrder-0.035*thirdOrder+0.0015*d;
+        steepNotch = 1.8*(d+firstOrder+1.85*secondOrder+0.96*thirdOrder+0.46*fourthOrder);
+        shallow = ba.selectn(3,shape-1,b,band,shallowNotch);
+        steep = ba.selectn(3,shape-1,d,steepBand,steepNotch);
+    };
+    bandTap(u,a,b,c,d) = select2(slope,b-a,d-c);
+    bandInput = capacity*ladderBand(normalized)*(1+feedback);
+    filtered = (driven : ladder(response)) + select2((shape==0)|shallowHigh,0,(bandInput : ladder(bandTap)));
+    adjusted = (1+0.124*pressure/(0.1+pressure))*filtered;
+    output = adjusted/sqrt(1+0.185*adjusted*adjusted)
+        : fi.highpass(1,1.04) : fi.highpass(1,1.04);
+};

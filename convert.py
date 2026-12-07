@@ -1,0 +1,677 @@
+"""Convert a limited Ableton Live 12 Arrangement to a standalone DawDreamer project."""
+
+import argparse
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from itertools import count
+import gzip
+import hashlib
+import heapq
+import json
+import math
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import xml.etree.ElementTree as ET
+
+from audio_clips import append_audio_clip, audio_clip_bounds
+from audio_effects import parse_effect
+from fx_delaylimit import filter_delay_automation
+from fx_eqshift import shifter_midi_source
+from live_xml import fixed_tempo, require, value
+from runtime.instruments import validate_instrument_notes
+from runtime.midi import UnboundedNoteEcho, apply_midi
+from runtime.routing import track_order
+from instruments import parse_instrument
+from operator_oscillators import parse_operator_fm
+from midi_devices import CLIP_SCALES, is_stock_note_echo, parse_midi
+from sample_assets import sample_info
+
+
+DEVICES = "DeviceChain/DeviceChain/Devices/"
+MIXER = "DeviceChain/Mixer"
+SEND_HOLDERS = MIXER + "/Sends/TrackSendHolder"
+PITCH_BEND = "opHostPitchBend"
+# Each entry names Live's controller target, Operator route and optional Drift source.
+CLIP_CONTROLLERS = {
+    PITCH_BEND: (0, "Bend", None),
+    "opHostChannelPressure": (1, "Pressure", 6),
+    "opHostModWheel": (3, "Wheel", 5),
+}
+
+
+def clip_scale(clip):
+    enabled = value(clip, "IsInKey", "false")
+    if enabled == "false":
+        return None
+    if enabled != "true":
+        raise ValueError(f"invalid clip scale state {enabled!r}")
+    try:
+        root = int(value(clip, "ScaleInformation/Root"))
+        scale_id = value(clip, "ScaleInformation/Name")
+    except (KeyError, ValueError) as error:
+        raise ValueError("invalid clip scale metadata") from error
+    if not 0 <= root <= 11:
+        raise ValueError(f"invalid clip scale root {root}")
+    if scale_id not in CLIP_SCALES:
+        raise ValueError(f"unsupported clip scale ID {scale_id!r}")
+    return root, CLIP_SCALES[scale_id]
+
+
+def clip_segments(clip):
+    start = float(value(clip, "CurrentStart"))
+    end = float(value(clip, "CurrentEnd"))
+    left = float(value(clip, "Loop/LoopStart"))
+    right = float(value(clip, "Loop/LoopEnd"))
+    position = left + float(value(clip, "Loop/StartRelative"))
+    loop = value(clip, "Loop/LoopOn") == "true"
+    if not all(map(math.isfinite, (start, end, left, right, position))) or end < start or start < 0:
+        raise ValueError("invalid arrangement clip bounds")
+    if loop and (right <= left or position >= right):
+        raise ValueError("invalid clip loop")
+    cursor = start
+    while cursor < end:
+        length = min(end - cursor, right - position) if loop else end - cursor
+        if cursor + length <= cursor:
+            raise ValueError("clip loop cannot advance at this beat position")
+        yield cursor, position, length
+        cursor += length
+        position = left
+
+
+def clip_controller_lanes(track, clip):
+    targets = {}
+    for label, (index, *_) in CLIP_CONTROLLERS.items():
+        target = track.find(f"DeviceChain/MainSequencer/MidiControllers/ControllerTargets.{index}")
+        if target is not None:
+            targets[target.get("Id")] = label
+    result = {}
+    for envelope in clip.findall("Envelopes/Envelopes/*"):
+        label = targets.get(value(envelope, "EnvelopeTarget/PointeeId"))
+        if label is None or envelope.find("LoopSlot/Value/*") is not None:
+            raise ValueError("unsupported clip envelope target or independent envelope loop")
+        if label in result:
+            raise ValueError(f"duplicate clip envelope for {label}")
+        low, high, scale = (-8192, 8191, 8192) if label == PITCH_BEND else (0, 127, 127)
+        times, values = [], []
+        for event in envelope.findall("Automation/Events/*"):
+            if event.tag != "FloatEvent" or any(k.startswith("CurveControl") for k in event.attrib):
+                raise ValueError(f"unsupported envelope curve for {label}")
+            time, setting = float(event.attrib["Time"]), float(event.attrib["Value"])
+            if not math.isfinite(time) or not low <= setting <= high or (times and time < times[-1]):
+                raise ValueError(f"invalid clip envelope point for {label}")
+            times.append(time)
+            values.append(setting / scale)
+        if not times:
+            continue
+
+        def at(time, *, left_limit=False):
+            right = (bisect_left if left_limit else bisect_right)(times, time)
+            if right == 0:
+                return values[0]
+            if right == len(times):
+                return values[-1]
+            left = right - 1
+            fraction = (time - times[left]) / (times[right] - times[left])
+            return values[left] + fraction * (values[right] - values[left])
+
+        points = []
+        for cursor, position, length in clip_segments(clip):
+            end = position + length
+            points.append([cursor, at(position)])
+            points.extend([cursor + beat - position, v] for beat, v in zip(times, values)
+                          if position < beat < end)
+            points.append([cursor + length, at(end, left_limit=True)])
+        if points:
+            result[label] = points
+    return result
+
+
+def _append_controller_lane(lanes, key, points):
+    lane = lanes.setdefault(key, [])
+    start = points[0][0]
+    if lane and start < lane[-1][0]:
+        raise ValueError("overlapping controller clips")
+    if not lane and start > 0:
+        lane.append([0, 0])
+    if lane and start > lane[-1][0]:
+        lane.append([start, lane[-1][1]])
+    lane.extend(points)
+
+
+def add_controller_lanes(item, track, clip, tempo, *, shifter_source=False):
+    lanes = clip_controller_lanes(track, clip)
+    if shifter_source and PITCH_BEND in lanes:
+        _append_controller_lane(item.setdefault("midi_controllers", {}), "bend", lanes[PITCH_BEND])
+    if not lanes:
+        return
+    instrument = item.get("instrument", {})
+    if instrument.get("kind") == "operator":
+        op = track.find(DEVICES + "Operator")
+        instrument.update(parse_operator_fm(op, tempo))
+    kind = instrument.get("kind")
+    if kind not in ("operator_fm", "drift"):
+        if shifter_source and not instrument and lanes.keys() <= {PITCH_BEND}:
+            return
+        raise ValueError("clip MIDI controllers require a supported Operator or Drift patch")
+    controls = instrument["controls"]
+    for key, points in lanes.items():
+        _, source, drift_source = CLIP_CONTROLLERS[key]
+        if kind == "drift":
+            if drift_source is None:
+                raise ValueError("Drift clip pitch bend")
+            if drift_source not in instrument.get("controller_sources", ()):
+                continue
+            key = "driftHost" + source
+        else:
+            prefix = "opMatrix" + source
+            routed = any(v for k, v in controls.items() if k.startswith(prefix))
+            if not routed and not (key == PITCH_BEND and controls.get("opBendRange")):
+                continue
+        _append_controller_lane(instrument.setdefault("automation", {}), key, points)
+
+
+def clip_notes(clip, *, include_scale=False):
+    if value(clip, "Disabled", "false") == "true":
+        return []
+    if value(clip, "GrooveSettings/GrooveId", "-1") != "-1":
+        raise ValueError("clip groove")
+    if clip.find("Notes/PerNoteEventStore/EventLists/*") is not None:
+        raise ValueError("per-note expression")
+    scale = clip_scale(clip) if include_scale else None
+    lanes = defaultdict(list)
+    for key in clip.findall("Notes/KeyTracks/KeyTrack"):
+        pitch = int(value(key, "MidiKey"))
+        for note in key.findall("Notes/MidiNoteEvent"):
+            if note.get("IsEnabled", "true") == "false":
+                continue
+            if float(note.get("Probability", 1)) != 1 or float(note.get("VelocityDeviation", 0)):
+                raise ValueError("randomized MIDI note")
+            velocity = float(note.attrib["Velocity"])
+            release_velocity = float(note.get("OffVelocity", 64))
+            beat = float(note.attrib["Time"])
+            duration = float(note.attrib["Duration"])
+            if not (
+                0 <= pitch <= 127
+                and 1 <= velocity <= 127
+                and 0 <= release_velocity <= 127
+                and math.isfinite(beat)
+                and math.isfinite(duration)
+                and duration > 0
+            ):
+                raise ValueError(f"invalid MIDI event on pitch {pitch}")
+            extra = (release_velocity,) if release_velocity != 64 or scale is not None else ()
+            if scale is not None:
+                extra += (scale,)
+            lanes[pitch].append((pitch, velocity, beat, duration, *extra))
+    # Initially tied pitches ascend. A lane advancing to another onset
+    # goes behind any lanes already waiting there.
+    sequence = count()
+
+    def ordered_lane(notes):
+        for note in sorted(notes, key=lambda n: n[2]):
+            yield note[2], next(sequence), note
+
+    streams = (ordered_lane(lanes[pitch]) for pitch in sorted(lanes))
+    events = [note for _, _, note in heapq.merge(*streams)]
+    notes = []
+    for cursor, position, length in clip_segments(clip):
+        for pitch, vel, beat, duration, *extra in events:
+            offset = beat - position
+            if offset < 0 < offset + duration:
+                raise ValueError(f"note {pitch} already sounding at trim or loop start {position}")
+            if 0 <= offset < length:
+                notes.append((pitch, vel, cursor + offset, min(duration, length - offset), *extra))
+    return notes
+
+
+class ConversionError(ValueError):
+    """One or more unsupported settings in the saved Arrangement."""
+
+
+# Static mappings from saved device parameters to editable renderer controls.
+AUTOMATION_FIELDS = {
+    "TrackSendHolder": {"Send": "level"},
+    "Mixer": {"Volume": "level", "Pan": "pan"},
+    "StereoGain": {"Gain": "level", "Balance": "balance", "StereoWidth": "width"},
+    "Reverb": {"FreezeOn": "freeze"},
+    "AutoFilter2": {"Filter_Frequency": "hz", "Filter_Resonance": "resonance"},
+    "ChannelEq": {"MidFrequency": "hz", "LowShelfGain": "low", "MidGain": "mid",
+                  "HighShelfGain": "high", "Gain": "level", "HighpassOn": "highpass"},
+    "Operator": {"Globals/Volume": "opVolume", "Globals/Panorama": "opPan",
+                 "Filter/Frequency": "opCutoff", "Filter/Resonance": "opResonance",
+                 **{f"Operator.{i}/{field}": f"{control}{i}" for i in range(4)
+                    for field, control in (("Volume", "opLevel"), ("Feedback", "opFeedback"),
+                                           ("Tune/Coarse", "opCoarse"), ("Tune/Fine", "opFine"))}},
+}
+
+
+def automation_fields(device):
+    if device.tag == "Delay":
+        fields = {"Feedback": "feedback", "DryWet": "wet", "Freeze": "freeze",
+                  "Modulation_AmountTime": "time_amount", "Modulation_AmountFilter": "filter_amount"}
+        if value(device, "DelayLine_SyncL") == "false":
+            fields["DelayLine_TimeL"] = "seconds"
+        if value(device, "DelayLine_Link") == "false" and value(device, "DelayLine_SyncR") == "false":
+            fields["DelayLine_TimeR"] = "seconds_right"
+        return fields
+    if device.tag == "FilterDelay":
+        taps = [i for i in range(1, 4) if value(device, f"On{i}") == "true"]
+        fields = {"DryVolume": "dry"}
+        for i in taps:
+            tap_fields = {"Pan": "pan", "Volume": "level", "Feedback": "feedback"}
+            if value(device, f"FilterOn{i}") == "true":
+                tap_fields.update(MidFreq="hz", BandWidth="octaves")
+            if value(device, f"DelayTimeSwitch{i}") == "false":
+                tap_fields["DelayTime"] = "milliseconds"
+            else:
+                tap_fields.update(BeatDelayEnum="sync_division", BeatDelayOffset="sync_offset")
+            suffix = "" if len(taps) == 1 else f"_{i}"
+            fields.update({f"{field}{i}": control + suffix for field, control in tap_fields.items()})
+        return fields
+    return AUTOMATION_FIELDS.get(device.tag, {})
+
+
+def automation(track):
+    """Bind arrangement envelopes by their saved automation target IDs."""
+    targets = {}
+    note_echo_targets = set()
+    lanes = {}
+    for owner in [*track.findall(MIXER), *track.findall(SEND_HOLDERS), *track.findall(DEVICES + "*")]:
+        if is_stock_note_echo(owner):
+            device_targets = owner.findall("On/AutomationTarget")
+            if value(owner, "On", "true") == "true":
+                device_targets.extend(owner.findall("ParameterList/ParameterList/*/Timeable/AutomationTarget"))
+            note_echo_targets.update(target.get("Id") for target in device_targets)
+        for field, control in automation_fields(owner).items():
+            target = owner.find(field + "/AutomationTarget")
+            if target is not None:
+                targets[target.get("Id")] = (owner, control)
+    for envelope in track.findall("AutomationEnvelopes/Envelopes/AutomationEnvelope"):
+        events = envelope.findall("Automation/Events/*")
+        if events and note_echo_targets:
+            target = value(envelope, "EnvelopeTarget/PointeeId", "")
+            if target in note_echo_targets:
+                raise ValueError(f"unsupported Note Echo automation target {target}")
+        active_events = (float(event.attrib["Time"]) >= 0 for event in events)
+        has_initial_value = next(active_events, False)
+        if not has_initial_value and not any(active_events):
+            continue
+        target = value(envelope, "EnvelopeTarget/PointeeId")
+        if target not in targets:
+            raise ValueError(f"unsupported track automation target {target}")
+        owner, control = targets[target]
+        label = f"{owner.tag}/{control}"
+        is_filter_delay = owner.tag == "FilterDelay"
+        is_switch = control in ("highpass", "freeze")
+        expected = "BoolEvent" if is_switch else "FloatEvent"
+        if is_filter_delay and control.startswith("sync_division"):
+            expected = "EnumEvent"
+        is_free_time = is_filter_delay and control.partition("_")[0] == "milliseconds"
+        is_operator_feedback = owner.tag == "Operator" and control.startswith("opFeedback")
+        points = []
+        for event in events:
+            if event.tag != expected:
+                raise ValueError(f"unsupported event {event.tag} for {label}")
+            shape = []
+            if any(k.startswith("CurveControl") for k in event.attrib):
+                if expected != "FloatEvent":
+                    raise ValueError(f"unsupported automation curve for {label}")
+                for k in ("1X", "1Y", "2X", "2Y"):
+                    number = float(event.get("CurveControl" + k, "nan"))
+                    if not 0 <= number <= 1:
+                        raise ValueError(f"invalid curve control {k} for {label}")
+                    shape.append(number)
+            beat = float(event.attrib["Time"])
+            raw = event.attrib["Value"]
+            if is_switch and raw not in ("true", "false"):
+                raise ValueError(f"invalid switch value {raw} for {label}")
+            setting = float(raw == "true") if is_switch else float(raw)
+            if not math.isfinite(beat) or not math.isfinite(setting):
+                raise ValueError(f"nonfinite automation for {label}")
+            if is_operator_feedback:
+                setting /= 100
+            if is_free_time and not 1 <= setting <= 999:
+                raise ValueError(f"invalid free time {setting:g} ms for {label}")
+            point = [max(0, beat), setting]
+            if shape:
+                point.append(shape)
+            points.append(point)
+        if len(points) > 1 and has_initial_value:
+            # Live reserves the first event for the initial envelope value.
+            points = points[1:]
+        owner_lanes = lanes.setdefault(owner, {})
+        if control in owner_lanes:
+            raise ValueError(f"duplicate automation for {label}")
+        owner_lanes[control] = points
+    return lanes
+
+
+def read_sends(track, returns, lanes, pre, item, errors):
+    """Read each return slot once, including its optional gain envelope."""
+    sends = item["sends"]
+    active = set()
+    seen = set()
+    for holder in track.findall(SEND_HOLDERS):
+        slot = int(holder.attrib["Id"])
+        if not 0 <= slot < len(returns):
+            raise ValueError(f"unknown return slot {slot}")
+        ret = returns[slot]
+        return_id = ret.attrib["Id"]
+        key = "ReturnTrack" + return_id
+        if key in seen:
+            raise ValueError(f"duplicate send slot {slot}")
+        seen.add(key)
+        gain = float(value(holder, "Send"))
+        if not 0 <= gain <= 1:
+            raise ValueError(f"invalid send gain {gain} for slot {slot}")
+        if value(holder, "EnabledByUser", "true") != "true":
+            continue
+        points = lanes[holder]["level"] if holder in lanes else None
+        if points is not None and any(not 0 <= point[1] <= 1 for point in points):
+            raise ValueError("invalid automated send level")
+        if (max(point[1] for point in points) if points is not None else gain) <= .000316228:
+            continue
+        if points is not None:
+            item.setdefault("send_automation", {})[key] = points
+        if gain > .000316228:
+            sends[key] = gain
+        if track.tag == "ReturnTrack" or str(slot) in pre:
+            errors.append(f"{item['name']}: unsupported send to {value(ret, 'Name/EffectiveName')}")
+        active.add(return_id)
+    return active
+
+
+def read_mixer(track, name, lanes):
+    mixer = track.find(MIXER)
+    if mixer is None:
+        raise ValueError("missing mixer")
+    require(mixer, {"PanMode": 0})
+    if value(track, "Freeze", "false") == "true":
+        raise ValueError("frozen track")
+    if value(track, "TrackGroupId", "-1") != "-1":
+        raise ValueError("group routing")
+    if value(mixer, "CrossFadeState", "1") != "1":
+        raise ValueError("crossfader assignment")
+    if float(value(track, "TrackDelay/Value", "0")):
+        raise ValueError("track delay")
+    level = float(value(mixer, "Volume"))
+    pan = float(value(mixer, "Pan"))
+    if not 0 <= level <= 64 or not -1 <= pan <= 1:
+        raise ValueError(f"invalid mixer gain {level} or pan {pan}")
+    muted = value(mixer, "Speaker") == "false"
+    item = dict(name=name, id=track.tag + track.get("Id", ""), effects=[], level=0 if muted else level, pan=pan)
+    if not muted and mixer in lanes:
+        item["automation"] = lanes[mixer]
+    return item
+
+
+def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0, shifter_source=False):
+    name = item["name"]
+    is_midi = track.tag == "MidiTrack"
+    for device in track.findall(DEVICES + "*"):
+        enabled = value(device, "On", "true") != "false"
+        label = value(device, "UserName", "") or ("Note Echo" if is_stock_note_echo(device) else device.tag)
+        before_instrument = is_midi and "instrument" not in item
+        try:
+            if (parsed := parse_effect(device, tempo)) is not None:
+                if before_instrument:
+                    raise ValueError("audio effect before instrument")
+                item["effects"].append(parsed)
+            elif not before_instrument:
+                raise ValueError(f"unsupported {device.tag} or device order")
+            elif (parsed := parse_midi(device, tempo, global_groove=global_groove)) is not None:
+                item["midi"].append(parsed)
+            else:
+                parsed = (parse_operator_fm(device, tempo, lanes[device]) if device in lanes and device.tag == "Operator"
+                          else parse_instrument(device, path, tempo))
+                if parsed is None:
+                    raise ValueError(f"unsupported {device.tag} or device order")
+                item["instrument"] = parsed
+            parsed.update(name=label, enabled=enabled)
+            if device in lanes:
+                parsed["automation"] = lanes[device]
+                if device.tag == "FilterDelay":
+                    filter_delay_automation(device, parsed, tempo)
+        except (KeyError, ValueError, OSError) as error:
+            if enabled:
+                errors.append(f"{name}, {device.tag} [{device.get('Id')}] ({label}): {error}")
+    if is_midi and "instrument" not in item and not shifter_source:
+        errors.append(f"{name}: missing supported instrument")
+
+
+def _clip_error(track_name, clip, error):
+    return f"{track_name}, clip {value(clip, 'Name', '(unnamed)')}: {error}"
+
+
+def parse(path):
+    path = Path(path).resolve()
+    with gzip.open(path) as stream:
+        root = ET.parse(stream).getroot()
+    if not root.get("MinorVersion", "").startswith("12."):
+        raise ValueError("expected a Live 12 Set")
+    live = root.find("LiveSet")
+    if live is None or (saved_tracks := live.find("Tracks")) is None:
+        raise ValueError("missing LiveSet or Tracks")
+    main = live.find("MainTrack")
+    if main is None:
+        main = live.find("MasterTrack")
+    if main is None:
+        raise ValueError("missing main track")
+    try:
+        tempo = fixed_tempo(main, reject_changes=True)
+    except (KeyError, ValueError) as error:
+        raise ConversionError(f"{value(main, 'Name/EffectiveName', main.tag)}: {error}") from error
+    global_groove = float(value(main, MIXER + "/GlobalGrooveAmount", "0"))
+    tracks = list(saved_tracks)
+    detector_ids = set()
+    shifter_sources = set()
+    for strip in [*tracks, main]:
+        for shifter in strip.findall(DEVICES + "Shifter"):
+            try:
+                if value(shifter, "On", "true") != "false" and (route := shifter_midi_source(shifter)):
+                    shifter_sources.add(route["track"])
+            except ValueError:
+                # The owning strip reports invalid device settings in read_devices.
+                pass
+        for sc in strip.findall(DEVICES + "*/SideChain"):
+            if value(sc, "OnOff", "false") == "true":
+                route = value(sc, "RoutedInput/Routable/Target", "").split("/")
+                if len(route) == 3 and route[1].startswith("Track."):
+                    detector_ids.add(route[1][6:])
+    track_names = {t.get("Id"): value(t, "Name/EffectiveName", t.tag) for t in tracks}
+    audio_track_ids = {"MidiTrack" + t.get("Id", ""): "AudioTrack" + t.get("Id", "")
+                       for t in tracks if t.tag == "AudioTrack"}
+    returns = [t for t in tracks if t.tag == "ReturnTrack"]
+    song = {"tempo": tempo, "end": 0, "tracks": [], "returns": []}
+    errors = []
+    active_returns = set()
+    if len(track_names) != len(tracks):
+        errors.append("duplicate track ID")
+    has_arrangement_clip = False
+    pre = {elem.get("Id") for elem in live.findall("SendsPre/*") if elem.get("Value") == "true"}
+    for track in [*(t for t in tracks if t.tag != "ReturnTrack"), *returns, main]:
+        name = value(track, "Name/EffectiveName", track.tag)
+        kind = {"MidiTrack": "Midi", "AudioTrack": "Audio"}.get(track.tag)
+        is_midi = kind == "Midi"
+        try:
+            clips = track.findall("DeviceChain/MainSequencer/*/ArrangerAutomation/Events/*")
+            audio_bounds = {}
+            if kind and clips:
+                has_arrangement_clip = True
+                for clip in clips:
+                    if is_midi:
+                        end = float(value(clip, "CurrentEnd"))
+                    else:
+                        try:
+                            start, end = audio_clip_bounds(clip)
+                        except ValueError as error:
+                            errors.append(_clip_error(name, clip, error))
+                            continue
+                        audio_bounds[clip] = start, end
+                    song["end"] = max(song["end"], end)
+            clips = [c for c in (audio_bounds if kind == "Audio" else clips)
+                     if value(c, "Disabled", "false") != "true"]
+            muted = value(track, MIXER + "/Speaker", "true") == "false"
+            detector_source = track.get("Id") in detector_ids
+            shifter_source = track.tag + track.get("Id", "") in shifter_sources
+            audible = not muted or detector_source
+            if kind and audible:
+                mode = value(track, "DeviceChain/MainSequencer/MonitoringEnum", "1")
+                armed = value(track, "DeviceChain/MainSequencer/Recorder/IsArmed", "false") == "true"
+                no_input = kind + "In/None"
+                route = value(track, f"DeviceChain/{kind}InputRouting/Target", no_input)
+                if (mode == "0" or (mode == "1" and armed)) and route != no_input:
+                    source = route.removeprefix(kind + "In/Track.").split("/")[0]
+                    origin = f" from {track_names[source]}" if source in track_names else ""
+                    label = "MIDI" if is_midi else "audio"
+                    raise ValueError(f"active monitored {label} input {route}{origin}")
+            if kind and not (clips or detector_source or shifter_source):
+                continue
+            if track.tag == "ReturnTrack" and track.get("Id") not in active_returns:
+                continue
+            lanes = automation(track)
+            if track is not main and not (audible or shifter_source):
+                continue
+            if not kind and track.tag not in ("MainTrack", "MasterTrack", "ReturnTrack"):
+                raise ValueError(f"unsupported {track.tag}")
+            item = read_mixer(track, name, lanes)
+            if track is not main:
+                route = value(track, "DeviceChain/AudioOutputRouting/Target")
+                item["direct"] = audible and route != "AudioOut/None"
+                if route not in ("AudioOut/Main", "AudioOut/Master", "AudioOut/None"):
+                    errors.append(f"{name}: output routing {route}")
+                item["sends"] = {}
+                active_sends = read_sends(track, returns, lanes, pre, item, errors) if audible else set()
+                if not (item["direct"] or active_sends or detector_source or shifter_source):
+                    continue
+                active_returns.update(active_sends)
+            if kind:
+                song["tracks"].append(item)
+                if is_midi:
+                    item.update(midi=[], notes=[])
+                else:
+                    item["audio_clips"] = []
+            elif track is main:
+                song["main"] = item
+            else:
+                song["returns"].append(item)
+            read_devices(track, item, path, tempo, errors, lanes, global_groove=global_groove,
+                         shifter_source=shifter_source)
+            # Saved sidechain routes identify a track number without its type.
+            for effect in item["effects"]:
+                if "sidechain" in effect:
+                    detector = effect["sidechain"]
+                    detector["track"] = audio_track_ids.get(detector["track"], detector["track"])
+            if not kind or not clips:
+                continue
+            include_scale = is_midi and any(device["enabled"] and device.get("use_current_scale")
+                                            for device in item["midi"])
+            order = (lambda c: float(value(c, "CurrentStart"))) if is_midi else audio_bounds.__getitem__
+            clip_failures = (ValueError,) if is_midi else (ValueError, OSError)
+            for clip in sorted(clips, key=order):
+                try:
+                    if is_midi:
+                        if clip.tag != "MidiClip":
+                            raise ValueError(f"unsupported {clip.tag}")
+                        add_controller_lanes(item, track, clip, tempo, shifter_source=shifter_source)
+                        item["notes"].extend(clip_notes(clip, include_scale=include_scale))
+                    else:
+                        append_audio_clip(item["audio_clips"], clip, path, tempo, *audio_bounds[clip])
+                except clip_failures as error:
+                    errors.append(_clip_error(name, clip, error))
+            if is_midi:
+                item["notes"].sort(key=lambda n: n[2])
+        except (ValueError, KeyError) as error:
+            errors.append(f"{name}: {error}")
+    end = song["end"]
+    for item in song["tracks"]:
+        instrument = item.get("instrument")
+        if instrument and instrument["enabled"]:
+            try:
+                try:
+                    notes = apply_midi(item["notes"], item["midi"], tempo, end_beat=end)
+                except UnboundedNoteEcho:
+                    notes = apply_midi(item["notes"], item["midi"], tempo, end_beat=end, echo_end_beat=end)
+                validate_instrument_notes(instrument, notes, tempo)
+            except ValueError as error:
+                errors.append(f"{item['name']}: {error}")
+    if not has_arrangement_clip:
+        errors.append("no Arrangement audio or MIDI clips")
+    if errors:
+        raise ConversionError("\n".join(errors))
+    try:
+        track_order(song)
+    except ValueError as error:
+        raise ConversionError(str(error)) from error
+    return song
+
+
+def copy_runtime(project, kinds):
+    """Bundle the Faust programs used by this Set and their local libraries."""
+    runtime = Path(__file__).with_name("runtime")
+    available = {path.name for path in runtime.iterdir() if path.suffix in (".dsp", ".lib")}
+    pending = {kind + ".dsp" for kind in kinds}
+    missing = pending - available
+    if missing:
+        raise FileNotFoundError("missing project Faust source: " + ", ".join(sorted(missing)))
+    include = re.compile(r'\b(?:import|library|component)\s*\(\s*"([^"]+)"')
+    needed = set()
+    while pending:
+        name = pending.pop()
+        needed.add(name)
+        imports = include.findall((runtime / name).read_text())
+        pending.update(available.intersection(imports) - needed)
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", *(available - needed))
+    shutil.copytree(runtime, project, ignore=ignore)
+
+
+def convert(source, output):
+    output = Path(output)
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"destination already exists: {output}")
+    song = parse(source)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as staging:
+        project = Path(staging) / "project"
+        strips = [*song["tracks"], *song["returns"], song["main"]]
+        required = {"mixer", *(effect["kind"] for strip in strips for effect in strip["effects"])}
+        instruments = [track["instrument"] for track in song["tracks"] if "instrument" in track]
+        sources = [source for instrument in instruments for source in instrument.get("sample_layers", [instrument])]
+        for device in sources:
+            required.add(device.get("sample_dsp", "sample") if device.get("sample") else device["kind"])
+        copy_runtime(project, required)
+        snapshot = project.parent / "sample"
+        copied = {}
+        clips = [clip for track in song["tracks"] for clip in track.get("audio_clips", ())]
+        for reference in [*sources, *clips]:
+            if not (source := reference.get("sample")):
+                continue
+            sample = Path(source)
+            if sample not in copied:
+                shutil.copyfile(sample, snapshot)
+                with snapshot.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                extension = ".aif" if sample_info(snapshot, aiff=True).format == "AIFF" else ".wav"
+                relative = Path("samples") / (digest + extension)
+                dest = project / relative
+                dest.parent.mkdir(exist_ok=True)
+                snapshot.replace(dest)
+                copied[sample] = relative.as_posix()
+            reference["sample"] = copied[sample]
+        (project / "arrangement.json").write_text(json.dumps(song, indent=2, allow_nan=False) + "\n")
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(f"destination already exists: {output}")
+        project.rename(output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("set", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    try:
+        convert(args.set, args.output)
+    except (ValueError, OSError, ET.ParseError, EOFError, KeyError) as error:
+        parser.exit(1, f"{error}\n")

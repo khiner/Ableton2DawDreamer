@@ -1,0 +1,383 @@
+"""Compute post-input effect ring-out in seconds at the current render rate."""
+
+import cmath
+import math
+from itertools import product
+
+import numpy as np
+
+if __package__:
+    from . import eq8_source
+else:
+    import eq8_source
+
+
+# Q curves measured from EQ Eight and Auto Filter. test_filter_curves checks
+# interpolation against the Faust implementation at and between the knots.
+_SHELF_Q = (
+    (0.1, 0.3014), (0.25, 0.4418), (0.5, 0.6063), (0.707, 0.7071),
+    (1, 0.8187), (2, 1.0675), (4, 1.3399), (8, 1.6258),
+    (18, 1.9694),
+)
+_STEEP_Q = (
+    (0.1, 2.06113), (0.15, 1.6895), (0.25, 1.376761), (0.38, 1.195388),
+    (0.5, 1.100375), (0.7071, 1), (1, 0.916406), (1.4, 0.847615),
+    (2, 0.78514), (3, 0.724439), (4, 0.686767), (6, 0.63987),
+    (8, 0.610301), (12, 0.572982), (15, 0.554328), (18, 0.539964),
+)
+_AUTO_Q = (
+    (0, 0.5), (0.1, 0.7219), (0.25, 1.1651), (0.375, 1.6959),
+    (0.5, 2.49), (0.625, 3.808), (0.75, 6.423), (0.825, 9.7445),
+    (0.9, 17.857), (0.95, 23.983), (0.99, 32.621), (1, 35.778),
+)
+
+
+def _eq_damping(q, curve):
+    xs, ys = zip(*curve)
+    return np.interp(math.log(q), np.log(xs), ys)
+
+
+def _auto_q(resonance):
+    xs, ys = zip(*_AUTO_Q)
+    return math.exp(np.interp(resonance, xs, np.log(ys)))
+
+
+def _pole_frames(pole):
+    radius = abs(pole)
+    return 0 if radius == 0 else math.ceil(math.log(1e-6) / math.log(radius))
+
+
+def _one_pole_frames(rate, hz):
+    g = math.tan(math.pi * hz / rate)
+    return 1 + _pole_frames((1 - g) / (1 + g))
+
+
+def _svf_frames(rate, hz, q, mode, gain_db=0):
+    # Faust fi.svf applies the bilinear transform to s² + k*s + 1,
+    # with gain-dependent frequency or damping for its shelving and bell modes.
+    if mode in (2, 3, 5) and gain_db == 0:
+        return 0
+    g = math.tan(math.pi * hz / rate)
+    amplitude = 10 ** (gain_db / 40)
+    if mode == 2:
+        g /= math.sqrt(amplitude)
+    elif mode == 5:
+        g *= math.sqrt(amplitude)
+    k = 1 / (q * amplitude) if mode == 3 else 1 / q
+    root = cmath.sqrt((k / 2) ** 2 - 1)
+    analog = (-k / 2 + root, -k / 2 - root)
+    # Budget each pole separately, including repeated or nearly coincident
+    # poles whose cascade can ring longer than a single exponential.
+    return 2 + sum(_pole_frames((1 + g * s) / (1 - g * s)) for s in analog)
+
+
+def _butterworth_frames(rate, hz, order, damping=1):
+    qs = (1 / (damping * 2 * math.cos((2*k + 1) * math.pi / (2*order)))
+          for k in range(order // 2))
+    return sum(_svf_frames(rate, hz, q, 1) for q in qs)
+
+
+def _tonal_frames(kind, c, rate):
+    if kind == "utility":
+        frames = 2 * _one_pole_frames(rate, 5) if c.get("dc_filter") else 0
+        if c.get("bass_mono"):
+            frames += _one_pole_frames(rate, c["bass_hz"]) + _svf_frames(rate, c["bass_hz"], 1, 1)
+        return frames
+    if kind == "eq_three":
+        order = 4 if c.get("steep") else 2
+        crossovers = (c.get("low_hz", 250), c.get("high_hz", 2500))
+        return 2 * sum(_butterworth_frames(rate, hz, order) for hz in crossovers)
+    if kind == "redux":
+        if not c.get("mix", 1):
+            return 0
+        hz = c.get("hz", 40000)
+        periods = 2 if c.get("jitter", 0) else 1
+        frames = 2 + periods*math.ceil(rate/hz) + _one_pole_frames(rate, 5)
+        for enabled, cutoff in ((c.get("pre"), hz/2),
+                                (c.get("post"), hz*0.5*2**c.get("post_offset",-2))):
+            if enabled:
+                frames += _butterworth_frames(rate, min(0.48*rate, cutoff), 16)
+        return frames
+    if kind in ("auto_filter", "auto_filter_sidechain"):
+        if c.get("listen"):
+            if not c.get("detector_eq"):
+                return 0
+            mode = c.get("detector_mode", 4)
+            q = (.98, 2, .98)[mode] if mode < 3 else c.get("detector_q", .7071)
+            return _svf_frames(rate, c.get("detector_hz", 800), q, (2, 3, 5, 6, 1, 1)[mode],
+                               c.get("detector_db", 0))
+        if not c.get("mix",1) or not c.get("output",1):
+            return 0
+        q = _auto_q(c.get("resonance", 0))
+        hz = c.get("hz",1000)
+        depth = 8*(abs(c.get("lfo",0)) + abs(c.get("env",0)))
+        low, high = max(19.99,hz*2**-depth), min(0.475*rate,hz*2**depth)
+        shape = c.get("shape",0)
+        if shape == 6:
+            feedback = 0.98*c.get("resonance",0)
+            repeats = math.ceil(math.log(1e-6)/math.log(feedback)) if feedback else 1
+            return repeats*(2+math.ceil(rate/low))
+        if shape == 7:
+            return 2+math.ceil(rate/low)
+        if shape == 5:
+            low = high = min(0.475*rate,20*1000**abs(c.get("dj",0)))
+        stages = 8 if shape == 8 else 1+c.get("slope",0)
+        coupling_hz = {2: 1.59, 3: 1.04}.get(c.get("circuit"))
+        coupling = 2*_one_pole_frames(rate, coupling_hz) if coupling_hz else 0
+        return coupling + stages*max(_svf_frames(rate,f,q,1) for f in (low,high))
+    if kind == "channel_eq":
+        low, mid, high = (c.get(key, 1) for key in ("low", "mid", "high"))
+        frames = _one_pole_frames(rate, 80) if c.get("highpass") else 0
+        frames += _svf_frames(rate, 201 - (low - 0.18) * 100 / 5.42, 0.606319, 2, 20 * math.log10(low))
+        frames += _svf_frames(rate, c.get("hz", 1500), 0.5, 3, 20 * math.log10(mid))
+        frames += _svf_frames(rate, 2900, 0.606319, 5, 20 * math.log10(high))
+        hz = min(0.499 * rate, 22000 - 16183 * max(0, 1 - high))
+        return frames + _svf_frames(rate, hz, 0.67, 6)
+    banks = ("", "b") if c.get("channels") else ("",)
+    ticks = 2 if kind == "eq8_os" else 1
+    frames = max(_eq_bank_frames(c, ticks * rate, bank) for bank in banks)
+    # The oversampled path also carries 32 native frames of interpolation history.
+    return 32 + math.ceil(frames / ticks) if ticks == 2 else frames
+
+
+def _eq_bank_frames(c, rate, bank):
+    frames = 0
+    for band, mode in eq8_source.bank_modes(c, bank):
+        if mode == 0:
+            continue
+        hz = c.get(f"{bank}hz{band}", 1000)
+        q = c.get(f"{bank}q{band}", 0.7071)
+        if mode in (7, 8):
+            damping = _eq_damping(q, _STEEP_Q)
+            frames += _butterworth_frames(rate, hz, 8, damping)
+            continue
+        if mode in (2, 5):
+            q = _eq_damping(q, _SHELF_Q)
+        gain = c.get(f"{bank}db{band}", 0) * c.get("scale", 1)
+        frames += _svf_frames(rate, hz, q, mode, gain)
+    return frames
+
+
+def _audible_taps(feedback):
+    """Count the initial tap and repeats within 80 dB of it."""
+    return 1 + math.floor(math.log(1e-4) / math.log(feedback)) if feedback else 1
+
+
+def _filter_delay_tail(c, rate, lanes, suffix):
+    if not c.get("level", 1):
+        return 0.0
+    fb = c["feedback"]
+    if not 0 <= fb <= 0.95:
+        raise ValueError(f"filter_delay feedback={fb} outside DSP range")
+    taps = _audible_taps(fb)
+    frames = math.ceil(rate * c["milliseconds"] / 1000) + 5
+    if c.get("filter_on"):
+        def edges(key):
+            values = [c[key], *(p[1] for p in lanes.get(key + suffix, ()))]
+            return min(values), max(values)
+
+        low, high = edges("hz")
+        narrow, wide = edges("octaves")
+        highpass = (max(10, low*2**(-wide/2)), max(10, high*2**(-narrow/2)))
+        lowpass = (min(.49*rate, low*2**(narrow/2)), min(.49*rate, high*2**(wide/2)))
+        frames += max(_svf_frames(rate, corner, 2**-0.5, 1) for corner in highpass)
+        frames += max(_svf_frames(rate, corner, 2**-0.5, 6) for corner in lowpass)
+    return taps * frames / rate
+
+
+def effect_latency(effect, rate):
+    """Intrinsic processor latency in frames, for host delay compensation."""
+    if not effect.get("enabled", True):
+        return 0
+    kind = effect["kind"]
+    if kind == "eq8_os" or (kind == "saturator" and effect["controls"].get("hq")):
+        return 16
+    if kind in ("compressor", "compressor_sidechain", "gate", "gate_sidechain"):
+        return round(rate * effect["controls"].get("lookahead_ms", 0) / 1000)
+    if kind == "limiter":
+        c = effect["controls"]
+        lookahead = int(.0015 * (2 ** c.get("lookahead", 0)) * rate + .5)
+        return lookahead + 7 * (c.get("mode", 0) == 2)
+    return 0
+
+
+def effect_tail(effect, rate):
+    kind = effect["kind"]
+    if not effect.get("enabled", True):
+        return 0.0
+    c = effect.get("controls", {})
+    lanes = effect.get("automation", {})
+    if kind == "overdrive":
+        if not c["mix"]:
+            return 0.0
+        center = c.get("center_hz", 1000)
+        edge = 2 ** (c.get("octaves", 2) / 2)
+        band = sum(_svf_frames(rate, min(.49 * rate, hz), 2**-.5, 1)
+                   for hz in (center / edge, center * edge))
+        # The Dynamics detector modulates gain alone and cannot emit sound
+        # after the audio filters have settled.
+        color = sum(_one_pole_frames(rate, hz) for hz in (14.4, .007255 * rate))
+        return (2 + band + color) / rate
+    if kind == "saturator":
+        if not c.get("mix", 1):
+            return 0.0
+        frames = 2 * _one_pole_frames(rate, 7.02) if c.get("curve") == 7 else 0
+        if c.get("dc"):
+            frames += 2 * _one_pole_frames(rate, 28.07)
+        for sign in (-1, 1):
+            frames += _svf_frames(rate, 40, .1, 3, sign*c.get("base_db", 0))
+            frames += _svf_frames(rate, c.get("color_hz", 1000), 2-1.7*c.get("width", .3),
+                                  3, sign*c.get("depth_db", 0))
+        if c.get("hq"):
+            # Each of the two polyphase filters carries 18 frames of FIR
+            # history and the same six stable poles.
+            poles = (.079660, .217264, .473469, .726607, .889410, .889410)
+            frames += 1 + 2 * (18 + sum(_pole_frames(p) for p in poles))
+        return frames / rate
+    if kind == "flanger":
+        if not c["wet"] or not c["level"]:
+            return 0.0
+        mode = c.get("mode", 1)
+        feedback = abs(c.get("feedback", 0))
+        if not 0 <= feedback < 1:
+            raise ValueError("Phaser-Flanger feedback requires an explicit --tail")
+        taps = _audible_taps(feedback)
+        if mode == 0:
+            # Bound each all-pass stage at the low-frequency end of the sweep.
+            amount = c.get("amount", 0)
+            modulation = amount + abs(c.get("env_amount", 0)) * 2
+            route = c.get("mod_blend", 0)
+            cutoff = max(1, c.get("cutoff", 400) * 2 ** (-4 * (1 - route) * modulation))
+            spread = c.get("spread", 0)
+            base_q = 2 ** (1 - 4 * min(spread, 0.5)) * 0.2 ** max(0, 2 * spread - 1)
+            excursion = 2 ** (4 * route * amount)
+            high_cutoff = min(0.45 * rate, c.get("cutoff", 400) * 2 ** (4 * (1 - route) * modulation))
+            frames = max(1, c.get("notch_count", 2)) * max(
+                _svf_frames(rate, hz, q, 1)
+                for hz in (min(cutoff, 0.45 * rate), high_cutoff)
+                for q in (base_q / excursion, base_q * excursion)
+            )
+        else:
+            stretch = 2 ** (0.5 * (c.get("amount", 0) + 2 * abs(c.get("env_amount", 0)))) if mode == 2 else 1
+            frames = math.ceil(rate * c["seconds"] * stretch)
+        frames = taps * (frames + 5) + _one_pole_frames(rate, c.get("safe_bass", 5))
+        if c.get("warmth"):
+            frames += _svf_frames(rate, 6758, 2**-0.5, 1) + 2 * _one_pole_frames(rate, 5)
+        return frames / rate
+    if kind in ("shifter", "shifter_midi"):
+        if not c["wet"]:
+            return 0.0
+        mode = c.get("mode", 1)
+        frames = math.ceil(c.get("delay_seconds", 0) * rate)
+        frames += int(frames > 0)
+        feedback = abs(c.get("feedback", 0))
+        if mode == 0:
+            frames += math.ceil(c.get("window", 0.08) * rate) + 2
+            if kind == "shifter_midi" or c.get("pitch", 0) or c.get("lfo_amount", 0) or c.get("env_amount", 0):
+                feedback *= 1.5  # Maximum sum of the overlapping parabolic read heads.
+        elif mode == 1:
+            # The slower quadrature branch has four two-sample feedback stages.
+            coefficients = (0.265978, 0.665131, 0.884097, 0.982006)
+            frames += 1 + 2 * sum(1 + _pole_frames(a) for a in coefficients)
+            if feedback:
+                if c.get("env_amount", 0):
+                    raise ValueError("Shifter with envelope modulation and feedback requires an explicit --tail")
+                if kind == "shifter_midi":
+                    raise ValueError("Shifter with MIDI frequency and feedback requires an explicit --tail")
+                hz = c.get("shift_hz", 0)
+                minimum_hz = min(hz, hz + c.get("right_offset", 0)) - abs(c.get("lfo_amount", 0))
+                feedback *= 10 ** (-0.001 * minimum_hz / 20)
+        elif c.get("drive_db", 0):
+            feedback *= 10 ** (c["drive_db"] / 20)
+        if feedback and c.get("feedback_tone", 22000) < 22000:
+            frames += _one_pole_frames(rate, min(c["feedback_tone"], .49 * rate))
+        if feedback >= 1:
+            raise ValueError("Shifter feedback may sustain indefinitely and requires an explicit --tail")
+        repeats = _audible_taps(feedback)
+        return repeats * frames / rate
+    if kind in ("filter_delay", "filter_delay_multi"):
+        def tap_tail(suffix):
+            tap = {key.removesuffix(suffix): value for key, value in c.items() if key.endswith(suffix)}
+            for key in ("level", "feedback", "milliseconds"):
+                if points := lanes.get(key + suffix):
+                    tap[key] = max(tap[key], *(point[1] for point in points))
+            if tap.get("sync_division"):
+                duration = max(tap["sync_division"], *(point[1] for point in lanes.get("sync_division" + suffix, ())), 0)
+                offset = max(tap["sync_offset"], *(point[1] for point in lanes.get("sync_offset" + suffix, ())), -.5)
+                tap["milliseconds"] = max(tap["milliseconds"], min(5000, duration * (1 + offset)))
+            return _filter_delay_tail(tap, rate, lanes, suffix) if tap.get("level", not suffix) else 0
+
+        suffixes = ("",) if kind == "filter_delay" else ("_1", "_2", "_3")
+        return max(tap_tail(suffix) for suffix in suffixes)
+    if kind in {"eq8_os", "eq8", "eq_three", "auto_filter", "auto_filter_sidechain", "channel_eq", "redux", "utility"}:
+        extrema = {}
+        if kind in {"channel_eq", "auto_filter", "auto_filter_sidechain"}:
+            for key, points in lanes.items():
+                if key in {"hz", "resonance", "low", "mid", "high", "highpass"}:
+                    values = [c[key], *(point[1] for point in points)]
+                    extrema[key] = {min(values), max(values)}
+        return max(_tonal_frames(kind, c | dict(zip(extrema, settings)), rate)
+                   for settings in product(*extrema.values())) / rate
+    if kind not in {"delay", "chorus_ensemble", "reverb"}:
+        return 0.0
+    if not c["wet"] and not any(point[1] for point in lanes.get("wet", ())):
+        return 0.0
+    if kind == "delay":
+        freeze_lane = lanes.get("freeze", ())
+        if c.get("freeze") or any(point[1] for point in freeze_lane):
+            raise ValueError("Delay Freeze requires an explicit --tail to cover the held audio")
+        feedback = c["feedback"]
+        feedback = max(feedback, *(point[1] for point in lanes.get("feedback", ())), 0)
+        seconds = max(
+            c["seconds"], c.get("seconds_right", 0),
+            *(point[1] for key in ("seconds", "seconds_right") for point in lanes.get(key, ())),
+        )
+        if not 0 <= feedback <= 0.95 or not 0.001 <= seconds <= 5:
+            raise ValueError(f"delay feedback={feedback}, seconds={seconds} outside DSP range")
+        # Count the initial tap plus all repeats at or above -80 dB relative to it.
+        taps = _audible_taps(feedback)
+        time_amount = max(c.get("time_amount", 0),
+                          *(point[1] for point in lanes.get("time_amount", ())), 0)
+        frames = math.ceil(min(5, seconds * 2 ** (time_amount ** 3)) * rate)
+        if c.get("filter_on"):
+            hz, width = c["filter_hz"], c["filter_width"]
+            depth = max(c.get("filter_amount", 0),
+                        *(point[1] for point in lanes.get("filter_amount", ())), 0)
+            low_center = hz * 2 ** (-2 * depth)
+            high_center = hz * 2 ** (2 * depth)
+            for mode, shift, low, high in ((1, -width/2, 50, .49 * rate),
+                                           (6, width/2, 0, min(.49 * rate, 18000))):
+                frames += max(_svf_frames(rate, min(high, max(low, center * 2 ** shift)), 2**-0.5, mode)
+                              for center in (low_center, high_center))
+        transition = 0
+        if lanes.get("seconds") or lanes.get("seconds_right"):
+            transition = (1.4, .05, 0)[int(c.get("transition", 0))]
+        if c.get("ping_pong"):
+            frames *= 2
+        return (taps * frames + 1) / rate + transition
+    if kind == "chorus_ensemble":
+        depth_squared = c["amount"] ** 2
+        seconds = (
+            0.0035 * (1 + depth_squared),
+            0.0136 + 0.00333 * depth_squared,
+            max(1 / rate, 0.04362 * depth_squared),
+        )[int(c.get("mode", 0))]
+        feedback = abs(c.get("feedback", 0))
+        if not 0 <= feedback < 1:
+            raise ValueError("Chorus-Ensemble feedback requires an explicit --tail")
+        taps = _audible_taps(feedback)
+        frames = taps * (math.ceil(seconds * rate) + 3)
+        if c.get("warmth"):
+            frames += math.ceil(math.log(1e4) * rate / (2 * math.pi * 5))
+        return frames / rate
+
+    if c.get("freeze"):
+        if c.get("freeze_cut") and not lanes:
+            return 0.0
+        raise ValueError("Reverb Freeze requires an explicit --tail")
+    if "freeze" in lanes:
+        raise ValueError("automated Reverb Freeze requires an explicit --tail")
+    scale = (c.get("room_size", 3) / 3) ** (1 / 3)
+    spacing = c.get("spacing", 0.375)
+    geometry = max(0.1, 0.1 * scale, 0.04109 * scale * (1 + 0.35 * (spacing - 0.375)))
+    return c["predelay"] + geometry + c["decay"] * 80 / 60
