@@ -5,6 +5,9 @@ from pathlib import Path
 from .live_xml import value
 
 
+SAMPLE_EXTENSIONS = {"WAV": ".wav", "WAVEX": ".wav", "FLAC": ".flac", "OGG": ".ogg", "AIFF": ".aif"}
+
+
 def sample_info(path, *, aiff=False):
     import soundfile as sf
 
@@ -12,9 +15,9 @@ def sample_info(path, *, aiff=False):
         info = sf.info(path)
     except RuntimeError as error:
         raise ValueError(f"unreadable sample {path}: {error}") from error
-    formats = ("WAV", "WAVEX", "AIFF") if aiff else ("WAV", "WAVEX")
-    if info.format not in formats or info.channels not in (1, 2) or not info.frames:
-        label = "WAV or AIFF" if aiff else "WAV"
+    if (info.format not in SAMPLE_EXTENSIONS or (info.format == "AIFF" and not aiff)
+            or info.channels not in (1, 2) or not info.frames):
+        label = "WAV, FLAC, Ogg, or AIFF" if aiff else "WAV, FLAC, or Ogg"
         raise ValueError(f"expected nonempty mono or stereo {label}: {path}")
     return info
 

@@ -27,7 +27,7 @@ from .runtime.routing import track_order
 from .instruments import parse_instrument
 from .operator_oscillators import parse_operator_fm
 from .midi_devices import CLIP_SCALES, is_stock_note_echo, parse_midi
-from .sample_assets import sample_info
+from .sample_assets import SAMPLE_EXTENSIONS, sample_info
 
 
 DEVICES = "DeviceChain/DeviceChain/Devices/"
@@ -670,7 +670,7 @@ def convert(source, output):
                 shutil.copyfile(sample, snapshot)
                 with snapshot.open("rb") as stream:
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                extension = ".aif" if sample_info(snapshot, aiff=True).format == "AIFF" else ".wav"
+                extension = SAMPLE_EXTENSIONS[sample_info(snapshot, aiff=True).format]
                 relative = Path("samples") / (digest + extension)
                 dest = project / relative
                 dest.parent.mkdir(exist_ok=True)
