@@ -127,8 +127,8 @@ def export(source, output, *, asset_root=None, rate=None, tail=None, frames=None
     """Write arrangement.json and assets.json to a new directory without copying assets."""
     settings = render_settings(rate, tail, frames)
     source = Path(source).resolve()
-    root = project_root(source.parent) if asset_root is None else asset_root
-    arrangement, manifest = encode_assets(parse(source), root)
+    root = _root_dir(project_root(source.parent) if asset_root is None else asset_root)
+    arrangement, manifest = encode_assets(parse(source, asset_root=root), root)
     if settings:
         arrangement["render"] = settings
     with project_output(output) as project:

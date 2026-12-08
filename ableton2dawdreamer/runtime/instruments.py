@@ -224,7 +224,7 @@ def layer_notes(layer, notes):
 
 def validate_instrument_notes(device, notes, tempo=60):
     """Check beat-timed note schedules. A tempo of 60 makes each beat one second."""
-    if device.get("mono_schedule") or device["kind"] in ("operator", "operator_fm"):
+    if device.get("mono_schedule") or device["kind"] in ("operator", "operator_fm", "sfizz"):
         return
     if "sample_layers" in device:
         for layer in device["sample_layers"]:

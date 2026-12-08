@@ -33,7 +33,7 @@ Portable export writes the arrangement and asset references without copying samp
 | Category | Devices |
 | --- | --- |
 | MIDI effects | Pitch, Velocity, Scale, Chord, Note Length, Random, Arpeggiator, Note Echo |
-| Instruments | Operator, Drift, Simpler, Drum Sampler |
+| Instruments | Operator, Drift, Simpler, Drum Sampler, [stereo sfizz VST3](#sfizz) |
 | Audio effects | Utility, EQ Eight, EQ Three, Channel EQ, Auto Filter, Auto Pan-Tremolo, Delay, Filter Delay, Chorus-Ensemble, Phaser-Flanger, Shifter, Reverb, Compressor, Gate, Limiter, Redux, Saturator, Overdrive |
 
 Device support depends on the saved controls. Turn off **Legacy Mode** in Operator and enable **Flat Response** in EQ Three. The converter supports the stock Max for Live Note Echo patch verified in Live 12.4.16, with **Sync** on or off. Turn off its MPE switch and leave the device unautomated. Operator supports clip pitch bend, channel pressure, and CC1 on supported routes. Drift supports clip channel pressure and CC1 on supported routes.
@@ -53,6 +53,16 @@ Arrangement automation supports mixer level and pan, post-fader send levels, and
 
 Unsupported settings produce conversion diagnostics with the relevant track, clip, or device where available. To carry unsupported processing into the render, bounce it to a supported audio clip in Live before conversion.
 
+### sfizz
+
+In Live, add the stereo VST3 version of [sfizz 1.2.3](https://github.com/sfztools/sfizz-ui/releases/tag/1.2.3). Open the plug-in, load your instrument’s `.sfz` file, and save the Set. If the patch is already loaded, just save. Leave the instrument library’s folders where they are until you export, including any `.scl` tuning file you loaded. If you write your own SFZ map, use relative paths for its samples and includes.
+
+If `convert.py` reports that a map’s dependencies leave its folder, pass `--asset-root` with the enclosing library directory. Clip pitch bend, channel pressure, and CC0–119 are supported. MPE and plug-in parameter automation are not. To render, pass the matching bundle with `--sfizz-plugin` and set the length with `--tail` or `--frames`. On Linux, build sfizz with `PLUGIN_VST3=ON`.
+
+```sh
+python converted/render.py mix.wav --tail 2 --sfizz-plugin /path/to/sfizz.vst3
+```
+
 ## Render a mix and stems
 
 ```sh
@@ -69,4 +79,4 @@ Mix stems include sends and Main processing. Shared Compressors and Gates apply 
 
 ## Run the tests
 
-From the repository root, run `python -m pip install -r tests/requirements.txt && python -m unittest discover`. Regression fixtures are in `tests/fixtures/`.
+From the repository root, run `python -m pip install -r tests/requirements.txt && python -m unittest discover`. Regression fixtures are in `tests/fixtures/`. Set `A2DD_SFIZZ_PLUGIN` to the bundle path to include native sfizz tests.

@@ -2,7 +2,7 @@
 
 `ableton2dawdreamer export SET OUTPUT` requires a new output directory. It writes `arrangement.json` and `assets.json`. The asset root defaults to the enclosing Live project or the Set's parent; use `--asset-root` when referenced files live elsewhere. Replay needs the same layout under its asset root, but not the original Set. Install with `python -m pip install .` for export only, or `python -m pip install '.[render]'` to render.
 
-Export can save `--rate`, `--tail`, and `--frames` in the arrangement's `render` object. Render flags override them. See `ableton2dawdreamer render --help` for output and stem options, or [sfizz playback](SFIZZ.md) for plug-in requirements.
+Export can save `--rate`, `--tail`, and `--frames` in the arrangement's `render` object. Render flags override them. See `ableton2dawdreamer render --help` for output and stem options, or [sfizz playback](README.md#sfizz) for plug-in requirements.
 
 ## Asset bindings
 

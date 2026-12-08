@@ -10,6 +10,7 @@ import hashlib
 import heapq
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -40,6 +41,7 @@ CLIP_CONTROLLERS = {
     "opHostChannelPressure": (1, "Pressure", 6),
     "opHostModWheel": (3, "Wheel", 5),
 }
+SFIZZ_CLIP_CONTROLLERS = {PITCH_BEND: "pitch_bend", "opHostChannelPressure": "channel_pressure"}
 
 
 def clip_scale(clip):
@@ -81,9 +83,13 @@ def clip_segments(clip):
         position = left
 
 
-def clip_controller_lanes(track, clip):
+def clip_controller_lanes(track, clip, *, sfizz=False):
+    indexes = {index: label for label, (index, *_) in CLIP_CONTROLLERS.items()}
+    if sfizz:
+        # Live reserves slots 0 and 1 for bend and pressure; CCn is slot n + 2.
+        indexes.update((cc + 2, f"cc{cc}") for cc in range(120))
     targets = {}
-    for label, (index, *_) in CLIP_CONTROLLERS.items():
+    for index, label in indexes.items():
         target = track.find(f"DeviceChain/MainSequencer/MidiControllers/ControllerTargets.{index}")
         if target is not None:
             targets[target.get("Id")] = label
@@ -129,12 +135,12 @@ def clip_controller_lanes(track, clip):
     return result
 
 
-def _append_controller_lane(lanes, key, points):
+def _append_controller_lane(lanes, key, points, *, zero_at_start=True):
     lane = lanes.setdefault(key, [])
     start = points[0][0]
     if lane and start < lane[-1][0]:
         raise ValueError("overlapping controller clips")
-    if not lane and start > 0:
+    if zero_at_start and not lane and start > 0:
         lane.append([0, 0])
     if lane and start > lane[-1][0]:
         lane.append([start, lane[-1][1]])
@@ -142,12 +148,21 @@ def _append_controller_lane(lanes, key, points):
 
 
 def add_controller_lanes(item, track, clip, tempo, *, shifter_source=False):
-    lanes = clip_controller_lanes(track, clip)
+    instrument = item.get("instrument", {})
+    is_sfizz = instrument.get("kind") == "sfizz"
+    if is_sfizz and any(value(clip, field, "-1") != "-1"
+                        for field in ("BankSelectCoarse", "BankSelectFine", "ProgramChange")):
+        raise ValueError("sfizz clip MIDI bank and program changes are unsupported")
+    lanes = clip_controller_lanes(track, clip, sfizz=is_sfizz)
     if shifter_source and PITCH_BEND in lanes:
         _append_controller_lane(item.setdefault("midi_controllers", {}), "bend", lanes[PITCH_BEND])
     if not lanes:
         return
-    instrument = item.get("instrument", {})
+    if is_sfizz:
+        controllers = instrument.setdefault("midi_controllers", {})
+        for key, points in lanes.items():
+            _append_controller_lane(controllers, SFIZZ_CLIP_CONTROLLERS.get(key, key), points, zero_at_start=False)
+        return
     if instrument.get("kind") == "operator":
         op = track.find(DEVICES + "Operator")
         instrument.update(parse_operator_fm(op, tempo))
@@ -408,7 +423,8 @@ def read_mixer(track, name, lanes):
     return item
 
 
-def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0, shifter_source=False):
+def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0,
+                 shifter_source=False, asset_root=None):
     name = item["name"]
     is_midi = track.tag == "MidiTrack"
     for device in track.findall(DEVICES + "*"):
@@ -426,7 +442,7 @@ def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0, sh
                 item["midi"].append(parsed)
             else:
                 parsed = (parse_operator_fm(device, tempo, lanes[device]) if device in lanes and device.tag == "Operator"
-                          else parse_instrument(device, path, tempo))
+                          else parse_instrument(device, path, tempo, asset_root=asset_root))
                 if parsed is None:
                     raise ValueError(f"unsupported {device.tag} or device order")
                 item["instrument"] = parsed
@@ -446,7 +462,7 @@ def _clip_error(track_name, clip, error):
     return f"{track_name}, clip {value(clip, 'Name', '(unnamed)')}: {error}"
 
 
-def parse(path):
+def parse(path, *, asset_root=None):
     path = Path(path).resolve()
     with gzip.open(path) as stream:
         root = ET.parse(stream).getroot()
@@ -559,7 +575,7 @@ def parse(path):
             else:
                 song["returns"].append(item)
             read_devices(track, item, path, tempo, errors, lanes, global_groove=global_groove,
-                         shifter_source=shifter_source)
+                         shifter_source=shifter_source, asset_root=asset_root)
             # Saved sidechain routes identify a track number without its type.
             for effect in item["effects"]:
                 if "sidechain" in effect:
@@ -649,16 +665,38 @@ def project_output(output):
         project.rename(output)
 
 
-def convert(source, output):
-    song = parse(source)
+def _copy_asset(project, source, relative):
+    destination = project / relative
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+    return relative.as_posix()
+
+
+def convert(source, output, *, asset_root=None):
+    song = parse(source, asset_root=asset_root)
     with project_output(output) as project:
         strips = [*song["tracks"], *song["returns"], song["main"]]
         required = {"mixer", *(effect["kind"] for strip in strips for effect in strip["effects"])}
         instruments = [track["instrument"] for track in song["tracks"] if "instrument" in track]
         sources = [source for instrument in instruments for source in instrument.get("sample_layers", [instrument])]
         for device in sources:
-            required.add(device.get("sample_dsp", "sample") if device.get("sample") else device["kind"])
+            if device["kind"] != "sfizz":
+                required.add(device.get("sample_dsp", "sample") if device.get("sample") else device["kind"])
         copy_runtime(project, required)
+        for index, device in enumerate(instruments):
+            if device["kind"] != "sfizz":
+                continue
+            sfz = Path(device["sfz"])
+            dependencies = device.get("sfz_dependencies", {})
+            library = Path(os.path.commonpath([sfz.parent, *(Path(p).parent for p in dependencies.values())]))
+            bundle = Path("sfizz") / str(index)
+            for container, field, source in [(device, "sfz", sfz),
+                                              *((dependencies, key, Path(path)) for key, path in dependencies.items())]:
+                relative = bundle / "assets" / source.relative_to(library)
+                container[field] = _copy_asset(project, source, relative)
+            if "tuning_file" in device:
+                scala = Path(device["tuning_file"])
+                device["tuning_file"] = _copy_asset(project, scala, bundle / "tuning" / scala.name)
         snapshot = project.parent / "sample"
         copied = {}
         clips = [clip for track in song["tracks"] for clip in track.get("audio_clips", ())]
@@ -684,8 +722,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("set", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--asset-root", type=Path, help="root directory of an external SFZ library")
     args = parser.parse_args()
     try:
-        convert(args.set, args.output)
+        convert(args.set, args.output, asset_root=args.asset_root)
     except (ValueError, OSError, ET.ParseError, EOFError, KeyError) as error:
         parser.exit(1, f"{error}\n")

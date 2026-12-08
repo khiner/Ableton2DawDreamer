@@ -10,7 +10,7 @@ import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
-from . import ROOT, audio_clips, dsp_file, eq8_source, instruments, operator_controllers, operator_oversample, operator_voices, shifter_midi
+from . import ROOT, audio_clips, dsp_file, eq8_source, instruments, operator_controllers, operator_oversample, operator_voices, sfizz, shifter_midi
 from . import mix_stems as stem_export
 from .automation import automate, operator_lane_stride
 from .cli import add_render_options, load_json, render_options
@@ -25,7 +25,8 @@ class Signal(NamedTuple):
     latency: int = 0  # Accumulated processor latency in project-rate frames.
 
 
-def render(song, output, rate, tail=None, root=ROOT, stems=None, *, frames=None, mix_stems=None, stem_groups=None):
+def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
+           frames=None, mix_stems=None, stem_groups=None, sfizz_plugin=None):
     """Render from beat zero; frames overrides the inferred output length."""
     if rate not in (44100, 48000):
         raise ValueError("sample rate must be 44100 or 48000")
@@ -53,8 +54,8 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *, frames=None,
     # DawDreamer samples Faust control lanes at host-block boundaries. A
     # shorter block keeps moving filter cutoffs and delay times on their lane.
     automated_inserts = any(effect.get("automation") for effect in effects)
-    block = 16 if automated_inserts else 128
-    engine = daw.RenderEngine(rate, block)
+    host_block = 16 if automated_inserts else 128
+    engine = daw.RenderEngine(rate, host_block)
     engine.set_bpm(tempo)
     graph = []
     recorded = {}
@@ -186,20 +187,23 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *, frames=None,
         post_fx = (key, "PostFxOut")
         notes = []
         bounded_echo = False
+        sfizz_track = patch is not None and patch["kind"] == "sfizz"
         if enabled or post_fx in routed_midi:
             try:
-                notes = apply_midi(track["notes"], track["midi"], tempo, end_beat=arrangement_end)
+                notes = apply_midi(track["notes"], track["midi"], tempo, end_beat=arrangement_end,
+                                   include_release_velocity=sfizz_track)
             except UnboundedNoteEcho as error:
                 if estimate_tail:
                     raise UnboundedNoteEcho(f"{track['name']}: {error}") from None
                 bounded_echo = True
                 stop = arrangement_end + tail / seconds_per_beat if tail is not None else frames / (rate * seconds_per_beat)
-                notes = apply_midi(track["notes"], track["midi"], tempo, end_beat=arrangement_end, echo_end_beat=stop)
+                notes = apply_midi(track["notes"], track["midi"], tempo, end_beat=arrangement_end,
+                                   echo_end_beat=stop, include_release_velocity=sfizz_track)
         bend = track.get("midi_controllers", {}).get("bend")
         if (key, "PreFxOut") in routed_midi:
             midi_taps[key, "PreFxOut"] = apply_midi(track["notes"], [], tempo), bend
         if post_fx in routed_midi:
-            midi_taps[post_fx] = notes, bend
+            midi_taps[post_fx] = [note[:4] for note in notes] if sfizz_track else notes, bend
         if patch is None:
             continue
         if not enabled:
@@ -211,18 +215,17 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *, frames=None,
             layers = [(key, patch, notes)]
         for name, part, active in layers:
             instruments.validate_instrument_notes(part, active, tempo)
-            end = max((start + duration for _, _, start, duration in active), default=0) * seconds_per_beat
+            end = max((n[2] + n[3] for n in active), default=0) * seconds_per_beat
             parts.append((name, part, active, end))
             if not bounded_echo:
                 music_end = max(music_end, end)
     # Give isolated voices enough read-ahead for the decimator and for every
     # lookahead window that could affect the requested prefix of the mix.
     render_limit = None
-    if frames is not None:
+    if not estimate_tail:
+        output_frames = frames if frames is not None else max(1, round((music_end + tail) * rate))
         latency_bound = sum(effect_latency(effect, rate) for effect in effects)
-        render_limit = (frames + latency_bound + 128) / rate
-    elif tail is not None:
-        render_limit = music_end + tail + 128/rate
+        render_limit = (output_frames + latency_bound + 128) / rate
 
     def instrument_source(track_name, part, release, host, nodes, sample_rate, bend=None, drift_controllers=None):
         key, instrument, notes, note_end = part
@@ -327,6 +330,24 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *, frames=None,
 
     def synthesize(track_name, part):
         key, instrument, notes, note_end = part
+        if instrument["kind"] == "sfizz":
+            controllers = instrument.get("midi_controllers")
+            if not instrument.get("enabled", True) or not (notes or controllers):
+                return playback(key, np.zeros((2, 1), dtype=np.float32))
+            if render_limit is None:
+                raise ValueError(f"{track_name}: sfizz requires an explicit render tail (--tail) or length (--frames)")
+            if instrument.get("automation"):
+                raise ValueError(f"{track_name}: sfizz plug-in automation is unsupported")
+            try:
+                if controllers:
+                    audio = sfizz.render_performance(daw, key, instrument, root, notes, tempo, rate,
+                                                     render_limit, sfizz_plugin)
+                    return playback(key, audio, note_end)
+                processor = sfizz.make_instrument(engine, key, instrument, root, notes, tempo, rate,
+                                                  host_block, sfizz_plugin)
+            except (ValueError, OSError, RuntimeError) as error:
+                raise ValueError(f"{track_name}: {error}") from error
+            return connect(processor, end=note_end)
         release = instruments.instrument_tail(instrument, root, min(n[0] for n in notes), notes=notes) if notes else 0
         end = note_end + release
         oversampled = instrument["kind"] == "operator_fm" and instrument["controls"].get("opAntiAlias")
@@ -441,7 +462,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *, frames=None,
             stem = mixer.processor.get_audio()[:, start:start + frames]
             sf.write(stem_dir / (track_id + ".wav"), stem.T, rate, subtype="FLOAT")
     if bus_paths:
-        exporter = stem_export.Attribution(track_ids, rate, block, tempo, frames + master.latency, make_effect)
+        exporter = stem_export.Attribution(track_ids, rate, host_block, tempo, frames + master.latency, make_effect)
         parts = exporter.split(bus_paths)
         stem_export.write(mix_stems, output, rate, frames, master.latency, roles, parts)
 

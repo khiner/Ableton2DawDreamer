@@ -32,6 +32,7 @@ def add_render_options(parser):
     add_geometry(parser)
     parser.add_argument("--mix-stems", type=Path, metavar="DIR", help="write contributions that sum to the mix")
     parser.add_argument("--stem-groups", type=Path, metavar="FILE", help="JSON map from track IDs to stem names")
+    parser.add_argument("--sfizz-plugin", type=Path, metavar="BUNDLE", help="path to the stereo sfizz VST3")
 
 
 def render_options(args, saved):
@@ -51,4 +52,6 @@ def render_options(args, saved):
         if not isinstance(groups, dict):
             raise ValueError("expected a JSON object mapping track IDs to stem names")
         options["stem_groups"] = groups
+    if args.sfizz_plugin is not None:
+        options["sfizz_plugin"] = args.sfizz_plugin
     return options

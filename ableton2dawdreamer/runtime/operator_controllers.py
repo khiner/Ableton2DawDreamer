@@ -27,13 +27,19 @@ def midi_controller_events(points, rate, tempo, *, pitch_bend=False):
             frames.append(int(frame))
             levels.append(level)
 
-    for i, (frame, setting) in enumerate(zip(knots, values, strict=True)):
+    for frame, setting in controller_points(knots, values):
         append(frame, setting)
-        if i+1 < len(knots) and setting != values[i+1]:
-            length = knots[i+1]-frame
-            for offset in range(200, length, 200):
-                append(frame+offset, setting+(values[i+1]-setting)*offset/length)
     return np.asarray(frames), np.asarray(levels, dtype=np.float32)
+
+
+def controller_points(knots, values):
+    """Interpolate on the 200-frame MIDI update grid and retain exact knots."""
+    for i, (frame, setting) in enumerate(zip(knots, values, strict=True)):
+        yield frame, setting
+        if i + 1 < len(knots) and setting != values[i + 1]:
+            length = knots[i + 1] - frame
+            for offset in range(200, length, 200):
+                yield frame + offset, setting + (values[i + 1] - setting) * offset / length
 
 
 def controller_block(events):

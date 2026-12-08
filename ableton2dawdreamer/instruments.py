@@ -12,6 +12,8 @@ from .operator_global import require_modern_operator
 from .operator_oscillators import operator_polyphony, parse_operator_fm
 from .sample_assets import sample_file
 
+from .sfizz_live import parse_sfizz
+
 
 def single_sine_operator(d):
     # The FM reader requires fields this profile never used and drops quiet carriers.
@@ -583,7 +585,7 @@ def drum(d, set_path):
     )
 
 
-def parse_instrument(dev, set_path, tempo):
+def parse_instrument(dev, set_path, tempo, *, asset_root=None):
     if dev.tag == "Operator":
         return operator(dev, tempo)
     if dev.tag == "Drift":
@@ -592,4 +594,6 @@ def parse_instrument(dev, set_path, tempo):
         return simpler(dev, set_path, tempo)
     if dev.tag == "DrumCell":
         return drum(dev, set_path)
+    if dev.tag == "PluginDevice":
+        return parse_sfizz(dev, set_path, asset_root=asset_root)
     return None
