@@ -56,15 +56,16 @@ Unsupported settings produce conversion diagnostics with the relevant track, cli
 ## Render a mix and stems
 
 ```sh
-python converted/render.py mix.wav --rate 48000 --stems tracks
-python converted/render.py mix-with-tail.wav --tail 8
+python converted/render.py mix.wav --rate 48000 --mix-stems contributions
+python converted/render.py grouped.wav --mix-stems roles --stem-groups roles.json
+python converted/render.py mix-with-tail.wav --tail 8 --stems taps
 ```
 
-The renderer writes stereo 32-bit float WAV and defaults to `render.wav` if you omit the output path. `--rate` accepts only `44100` or `48000` (default). The render starts at Arrangement beat zero, preserving leading silence. `--stems DIR` also writes aligned post-fader WAVs for rendered tracks, including sends-only tracks, plus returns and Main. Filenames use the IDs in `arrangement.json`.
+The renderer writes stereo float WAVs from Arrangement beat zero. `--mix-stems DIR` writes track contributions that sum to the mix. To combine tracks, pass a JSON object mapping track IDs to stem names, such as `{"MidiTrack12": "Keys", "MidiTrack999": "Keys"}`, to `--stem-groups`. Use `--stems DIR` instead for separate post-fader track, return, and Main taps.
 
-By default, the renderer estimates time for instrument releases, sample playback, and effect decay on the way to Main. `--tail SECONDS` sets the render end to that many seconds after the last Arrangement clip or scheduled instrument note-off, whichever comes later. Use a finite, nonnegative duration. Some effects, such as a wet frozen Delay, require an explicit tail.
+Mix stems include sends and Main processing. Shared Compressors and Gates apply the full bus’s gain to each contribution, including any external sidechain blend. Other nonlinear stages share the differences between successive input prefixes in arrangement order and reverse order.
 
-Note Echo requires `--tail` if it generates repeats at 100% feedback and zero pitch shift. For that track, new notes stop and held notes are released at the last Arrangement clip end plus `SECONDS`, even if another track extends the render.
+`--tail SECONDS` sets how long to render after the last clip or scheduled note. Use `--frames N` for an exact length. Some settings, including fully wet frozen Delay and unbounded Note Echo, require an explicit end.
 
 ## Run the tests
 

@@ -2,6 +2,7 @@
 
 import argparse
 import math
+from operator import index
 from pathlib import Path
 from typing import NamedTuple
 
@@ -10,8 +11,9 @@ import numpy as np
 import soundfile as sf
 
 from . import ROOT, audio_clips, dsp_file, eq8_source, instruments, operator_controllers, operator_oversample, operator_voices, shifter_midi
+from . import mix_stems as stem_export
 from .automation import automate, operator_lane_stride
-from .cli import add_geometry, load_json, render_options
+from .cli import add_render_options, load_json, render_options
 from .midi import UnboundedNoteEcho, apply_midi
 from .routing import enabled_inserts, track_order
 from .tails import effect_latency, effect_tail
@@ -23,18 +25,36 @@ class Signal(NamedTuple):
     latency: int = 0  # Accumulated processor latency in project-rate frames.
 
 
-def render(song, output, rate, tail=None, root=ROOT, stems=None):
+def render(song, output, rate, tail=None, root=ROOT, stems=None, *, frames=None, mix_stems=None, stem_groups=None):
+    """Render from beat zero; frames overrides the inferred output length."""
     if rate not in (44100, 48000):
         raise ValueError("sample rate must be 44100 or 48000")
     if tail is not None and (not math.isfinite(tail) or tail < 0):
         raise ValueError("tail must be finite and nonnegative")
+    if frames is not None:
+        try:
+            if isinstance(frames, (bool, np.bool_)):
+                raise TypeError
+            frames = index(frames)
+        except TypeError:
+            raise ValueError("frames must be a positive integer") from None
+        if frames < 1:
+            raise ValueError("frames must be a positive integer")
+    if stem_groups is not None and mix_stems is None:
+        raise ValueError("stem groups require a mix-stem directory")
     tracks, returns, main_strip = song["tracks"], song["returns"], song["main"]
+    if mix_stems is not None:
+        track_ids = [track["id"] for track in tracks]
+        roles = stem_export.roles_for(track_ids, stem_groups)
+        mix_stems = stem_export.destination(mix_stems, output, stems)
+    estimate_tail = tail is None and frames is None
     tempo = song["tempo"]
     effects = [effect for strip in [*tracks, *returns, main_strip] for _, effect in enabled_inserts(strip)]
     # DawDreamer samples Faust control lanes at host-block boundaries. A
     # shorter block keeps moving filter cutoffs and delay times on their lane.
     automated_inserts = any(effect.get("automation") for effect in effects)
-    engine = daw.RenderEngine(rate, 16 if automated_inserts else 128)
+    block = 16 if automated_inserts else 128
+    engine = daw.RenderEngine(rate, block)
     engine.set_bpm(tempo)
     graph = []
     recorded = {}
@@ -68,16 +88,18 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None):
         processor = engine.make_add_processor(name, [gain for _, gain in edges])
         return connect(processor, [s for s, _ in edges], max((s.end for s, _ in active), default=0), align=bool(active))
 
-    def dsp(name, kind, sources, controls, automation=None, added_latency=0):
-        processor = engine.make_faust_processor(name)
+    def make_effect(host, name, kind, input_count, controls, automation, *, dsp_source=None):
+        processor = host.make_faust_processor(name)
         processor.compile_flags = [*processor.compile_flags, "-I", str(ROOT)]
-        if kind in ("eq8", "eq8_os"):
+        if dsp_source is not None:
+            processor.set_dsp_string(dsp_source)
+        elif kind in ("eq8", "eq8_os"):
             controls = eq8_source.configure(processor, kind, controls)
         else:
             dsp_kind = "mixer" if kind == "send" else kind
             processor.set_dsp(str(dsp_file(dsp_kind)))
         params = {p["label"]: p for p in processor.get_parameters_description()}
-        if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (2 * len(sources), 2):
+        if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (2 * input_count, 2):
             raise ValueError(f"{name}: expected a stereo Faust effect")
         for key, value in controls.items():
             param = params.get(key)
@@ -93,39 +115,52 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None):
             if not processor.set_parameter(param["index"], value):
                 raise ValueError(f"{name}: could not set {key}={value}")
         automate(processor, name, kind, params, automation, tempo=tempo, rate=rate, sample_rate=rate)
-        return connect(processor, sources, sources[0].end, added_latency)
+        return processor
+
+    def dsp(name, kind, sources, controls, automation=None, added_latency=0, *, shared=None, detector=None):
+        processor = make_effect(engine, name, kind, len(sources), controls, automation)
+        output = connect(processor, sources, sources[0].end, added_latency)
+        if shared is not None:
+            stem_export.watch(*sources, output)
+            shared.append(stem_export.Stage(kind, controls, automation, tuple(sources), output, detector))
+        return output
 
     taps = {}
     midi_taps = {}
     midi_controls = []
 
-    def strip(track, signal, midi_start=0):
+    def strip(track, signal, midi_start=0, *, shared=None):
         key = track["id"]
         source = signal
         tail_seconds = 0.0
         for i, effect in enabled_inserts(track):
             inputs = [source]
-            if "sidechain" in effect:
-                detector = effect["sidechain"]
+            detector = effect.get("sidechain")
+            if detector:
                 inputs.append(taps[detector["track"], detector["tap"]])
             name = f"{key}-effect-{i}"
             if "midi_source" in effect:
                 midi = effect["midi_source"]
                 notes, bend = midi_taps[midi["track"], midi["tap"]]
                 notes = [note for note in notes if note[2] >= midi_start]
-                frames = shifter_midi.buffer_frames(notes, bend, rate, tempo, midi["glide"])
+                count = shifter_midi.buffer_frames(notes, bend, rate, tempo, midi["glide"])
                 tuning = shifter_midi.tuning(notes, bend, rate, tempo, glide=midi["glide"],
-                                             bend_range=midi["bend_range"], frames=frames)
+                                             bend_range=midi["bend_range"], frames=count)
                 control = playback(name + "-midi", tuning)
                 midi_controls.append((control.processor, tuning))
                 inputs.append(control)
             source = dsp(name, effect["kind"], inputs, effect["controls"],
-                         effect.get("automation"), effect_latency(effect, rate))
-            if tail is None:
+                         effect.get("automation"), effect_latency(effect, rate),
+                         shared=shared, detector=detector["track"] if detector else None)
+            if estimate_tail:
+                if detector and effect["controls"].get("listen") and effect["controls"].get("detector_mix", 1):
+                    # Listen makes the detector audible, including its own tail.
+                    tail_seconds = max(tail_seconds, inputs[1].end - signal.end)
                 tail_seconds += effect_tail(effect, rate)
         source = source._replace(end=signal.end + tail_seconds)
         taps[key, "PostFxOut"] = source
-        mixer = dsp(key + "-mixer", "mixer", [source], {"level": track["level"], "pan": track["pan"]}, track.get("automation"))
+        mixer = dsp(key + "-mixer", "mixer", [source], {"level": track["level"], "pan": track["pan"]},
+                    track.get("automation"), shared=shared)
         if stems is not None:
             mixer.processor.record = True
             recorded[key] = mixer
@@ -155,11 +190,11 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None):
             try:
                 notes = apply_midi(track["notes"], track["midi"], tempo, end_beat=arrangement_end)
             except UnboundedNoteEcho as error:
-                if tail is None:
+                if estimate_tail:
                     raise UnboundedNoteEcho(f"{track['name']}: {error}") from None
                 bounded_echo = True
-                notes = apply_midi(track["notes"], track["midi"], tempo, end_beat=arrangement_end,
-                                   echo_end_beat=arrangement_end + tail / seconds_per_beat)
+                stop = arrangement_end + tail / seconds_per_beat if tail is not None else frames / (rate * seconds_per_beat)
+                notes = apply_midi(track["notes"], track["midi"], tempo, end_beat=arrangement_end, echo_end_beat=stop)
         bend = track.get("midi_controllers", {}).get("bend")
         if (key, "PreFxOut") in routed_midi:
             midi_taps[key, "PreFxOut"] = apply_midi(track["notes"], [], tempo), bend
@@ -180,8 +215,14 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None):
             parts.append((name, part, active, end))
             if not bounded_echo:
                 music_end = max(music_end, end)
-    # Include the decimator's read-ahead when bounding isolated synthesis.
-    render_limit = None if tail is None else music_end + tail + 128/rate
+    # Give isolated voices enough read-ahead for the decimator and for every
+    # lookahead window that could affect the requested prefix of the mix.
+    render_limit = None
+    if frames is not None:
+        latency_bound = sum(effect_latency(effect, rate) for effect in effects)
+        render_limit = (frames + latency_bound + 128) / rate
+    elif tail is not None:
+        render_limit = music_end + tail + 128/rate
 
     def instrument_source(track_name, part, release, host, nodes, sample_rate, bend=None, drift_controllers=None):
         key, instrument, notes, note_end = part
@@ -346,26 +387,40 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None):
             midi_start = min((note[2] for _, _, notes, _ in parts for note in notes), default=0)
         strip(track, track_input, midi_start)
 
+    bus_paths = []
+
+    def bus_strip(track, source, routes):
+        stages = [] if mix_stems is not None else None
+        result = strip(track, source, shared=stages)
+        if stages is not None:
+            active = [(track, signal, gain) for track, signal, gain in routes if gain]
+            stem_export.watch(*(signal for _, signal, _ in active))
+            bus_paths.append((active, stages))
+        return result
+
     # Sum in arrangement order even when sidechains change graph construction order.
     outputs = [(track, taps[track["id"], "PostMixerOut"]) for track in tracks]
-    main_inputs = [(signal, 1) for track, signal in outputs if track["direct"]]
+    direct = [(track["id"], signal, 1) for track, signal in outputs if track["direct"]]
+    main_inputs = [(signal, gain) for _, signal, gain in direct]
     for bus in returns:
         key = bus["id"]
-        inputs = []
+        routes = []
         for track, signal in outputs:
             gain = track["sends"].get(key, 0)
             lane = track.get("send_automation", {}).get(key)
             if lane:
                 signal = dsp(f'{track["id"]}-send-{key}', "send", [signal], {"level": gain}, {"level": lane})
                 gain = 1
-            inputs.append((signal, gain))
-        bus_input = mix(key, inputs)
+            routes.append((track["id"], signal, gain))
+        bus_input = mix(key, [(signal, gain) for _, signal, gain in routes])
         if bus["direct"]:
-            main_inputs.append((strip(bus, bus_input), 1))
-    master = strip(main_strip, mix("sum", main_inputs or [(signal, 0) for _, signal in outputs]))
-    end = max(music_end, master.end) if tail is None else music_end + tail
+            main_inputs.append((bus_strip(bus, bus_input, routes), 1))
+    main_input = mix("sum", main_inputs or [(signal, 0) for _, signal in outputs])
+    master = bus_strip(main_strip, main_input, direct)
     total_latency = max(s.latency for s in (master, *recorded.values()))
-    frames = max(1, round(end * rate))
+    if frames is None:
+        end = max(music_end, master.end) if tail is None else music_end + tail
+        frames = max(1, round(end * rate))
     for control, tuning in midi_controls:
         extra = frames + total_latency + 1 - tuning.shape[1]
         if extra > 0:
@@ -375,9 +430,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None):
     if not engine.render((frames + total_latency + 1) / rate):
         raise RuntimeError("DawDreamer render failed")
     audio = engine.get_audio()[:, master.latency:master.latency + frames]
-    if audio.shape[0] != 2 or not np.isfinite(audio).all():
-        raise ValueError("expected finite stereo output")
-    sf.write(output, audio.T, rate, subtype="FLOAT")
+    if audio.shape != (2, frames) or not np.isfinite(audio).all():
+        raise ValueError("expected finite stereo output with the requested frame count")
+    sf.write(output, audio.T, rate, format="WAV" if mix_stems is not None else None, subtype="FLOAT")
     if stems is not None:
         stem_dir = Path(stems)
         stem_dir.mkdir(parents=True, exist_ok=True)
@@ -385,13 +440,17 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None):
             start = mixer.latency
             stem = mixer.processor.get_audio()[:, start:start + frames]
             sf.write(stem_dir / (track_id + ".wav"), stem.T, rate, subtype="FLOAT")
+    if bus_paths:
+        exporter = stem_export.Attribution(track_ids, rate, block, tempo, frames + master.latency, make_effect)
+        parts = exporter.split(bus_paths)
+        stem_export.write(mix_stems, output, rate, frames, master.latency, roles, parts)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("output", nargs="?", default="render.wav")
     parser.add_argument("--stems", type=Path, help="write post-fader track, return and main WAVs")
-    add_geometry(parser)
+    add_render_options(parser)
     args = parser.parse_args()
     try:
         render(load_json(ROOT.parent / "arrangement.json"), args.output,

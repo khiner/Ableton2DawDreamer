@@ -105,11 +105,11 @@ class PortableTests(unittest.TestCase):
     def test_export_contains_only_json_and_persists_render_geometry(self):
         source = FIXTURES / "sets" / "Arrangement Audio MIDI Holdout.als"
         output = self.scratch / "portable"
-        export(source, output, rate=44100, tail=0)
+        export(source, output, rate=44100, tail=0, frames=100)
         self.assertEqual({file.name for file in output.iterdir()}, {"arrangement.json", "assets.json"})
         arrangement = json.loads((output / "arrangement.json").read_text(encoding="utf-8"))
         manifest = json.loads((output / "assets.json").read_text(encoding="utf-8"))
-        self.assertEqual(arrangement["render"], {"rate": 44100, "tail": 0})
+        self.assertEqual(arrangement["render"], {"rate": 44100, "tail": 0, "frames": 100})
         self.assertEqual(set(manifest), {"version", "files"})
         self.assertTrue(manifest["files"])
         self.assertEqual({file.parent.name for file in (
@@ -121,6 +121,6 @@ class PortableTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "escapes asset root"):
             export(source, self.scratch / "too narrow", asset_root=self.root)
         self.assertFalse((self.scratch / "too narrow").exists())
-        with self.assertRaisesRegex(ValueError, "sample rate"):
-            export(source, self.scratch / "bad geometry", rate=22050)
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            export(source, self.scratch / "bad geometry", frames=0)
         self.assertFalse((self.scratch / "bad geometry").exists())

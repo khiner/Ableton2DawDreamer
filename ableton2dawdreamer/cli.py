@@ -5,7 +5,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from .portable import export, resolve_assets
-from .runtime.cli import add_geometry, load_json, render_options
+from .runtime.cli import add_geometry, add_render_options, load_json, render_options
 
 
 def _render(args):
@@ -30,12 +30,12 @@ def main(argv=None):
     renderer.add_argument("--assets", required=True, type=Path, metavar="FILE")
     renderer.add_argument("--asset-root", required=True, type=Path, metavar="DIR")
     renderer.add_argument("--output", required=True, type=Path, metavar="WAV")
-    add_geometry(renderer)
+    add_render_options(renderer)
     args = parser.parse_args(argv)
     try:
         if args.command == "export":
             export(args.set, args.output, asset_root=args.asset_root,
-                   rate=args.rate, tail=args.tail)
+                   rate=args.rate, tail=args.tail, frames=args.frames)
         else:
             _render(args)
     except (ValueError, OSError, RuntimeError, ET.ParseError, EOFError, KeyError, TypeError) as error:
