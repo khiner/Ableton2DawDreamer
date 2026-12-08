@@ -7,7 +7,7 @@ from unittest import mock
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from convert import ConversionError, clip_controller_lanes, convert, parse
+from ableton2dawdreamer.convert import ConversionError, clip_controller_lanes, convert, parse
 from tests import FIXTURES
 
 EXAMPLE = Path(__file__).parent.parent / "examples" / "Sine Send.als"
@@ -132,7 +132,7 @@ class ArrangementTests(unittest.TestCase):
     def test_interrupted_project_write(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "project"
-            with mock.patch("convert.shutil.copytree", side_effect=KeyboardInterrupt):
+            with mock.patch("ableton2dawdreamer.convert.shutil.copytree", side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
                     convert(EXAMPLE, output)
             self.assertEqual(list(Path(temp).iterdir()), [])

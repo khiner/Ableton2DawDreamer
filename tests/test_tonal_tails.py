@@ -8,10 +8,10 @@ import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
-from convert import parse
-from runtime.render import render
-from runtime import tails
-from runtime.tails import effect_tail
+from ableton2dawdreamer.convert import parse
+from ableton2dawdreamer.runtime.render import render
+from ableton2dawdreamer.runtime import tails
+from ableton2dawdreamer.runtime.tails import effect_tail
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -33,7 +33,7 @@ class TonalTailTests(unittest.TestCase):
                 engine = daw.RenderEngine(48000, 64)
                 src = engine.make_playback_processor("input", np.stack([x, x]))
                 dsp = engine.make_faust_processor("curve")
-                dsp.compile_flags = [*dsp.compile_flags, "-I", str(ROOT / "runtime")]
+                dsp.compile_flags = [*dsp.compile_flags, "-I", str(ROOT / "ableton2dawdreamer" / "runtime")]
                 dsp.set_dsp_string(f'c = library("filter_curves.lib"); process = c.{name},c.{name};')
                 engine.load_graph([(src, []), (dsp, ["input"])])
                 engine.render(len(x) / 48000)

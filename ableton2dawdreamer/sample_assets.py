@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from live_xml import value
+from .live_xml import value
 
 
 def sample_info(path, *, aiff=False):
@@ -19,6 +19,10 @@ def sample_info(path, *, aiff=False):
     return info
 
 
+def project_root(parent):
+    return next((p for p in (parent, *parent.parents) if (p / "Ableton Project Info").is_dir()), parent)
+
+
 def sample_file(ref, set_path, *, aiff=False):
     if ref is None:
         raise ValueError("missing sample FileRef")
@@ -27,7 +31,7 @@ def sample_file(ref, set_path, *, aiff=False):
         raise ValueError("factory sample dependency")
     relative = Path(value(ref, "RelativePath", ""))
     parent = Path(set_path).resolve().parent
-    project = next((p for p in (parent, *parent.parents) if (p / "Ableton Project Info").is_dir()), parent)
+    project = project_root(parent)
     paths = [] if relative.is_absolute() else [project / relative, parent / relative]
     absolute = Path(value(ref, "Path", ""))
     if absolute.is_absolute():

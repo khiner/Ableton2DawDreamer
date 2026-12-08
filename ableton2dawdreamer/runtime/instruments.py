@@ -4,11 +4,7 @@ import math
 from pathlib import Path
 from ctypes import c_float
 
-if __package__:
-    from . import operator_source, operator_voices
-else:
-    import operator_source
-    import operator_voices
+from . import ROOT, dsp_file, operator_source, operator_voices
 
 
 def piecewise(value, points, outputs):
@@ -380,7 +376,7 @@ def sample_glide_buffers(notes, tempo, rate, settings, tail, *, retrigger_contro
 def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=False):
     root = Path(root)
     proc = engine.make_faust_processor(name)
-    proc.compile_flags = [*proc.compile_flags, "-I", str(root)]
+    proc.compile_flags = [*proc.compile_flags, "-I", str(ROOT)]
     kind = device["kind"]
     sample_dsp = device.get("sample_dsp", "sample")
     sample_rate = None
@@ -478,7 +474,7 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
     elif kind not in ("operator", "operator_fm", "drift"):
         raise ValueError(f"unknown instrument {kind}")
     proc.release_length = instrument_tail(device, root, sample_rate=sample_rate)
-    dsp = root / (kind + ".dsp")
+    dsp = dsp_file(kind)
     explicit = device.get("explicit_voice")
     specialize_source = (kind in ("drift", "operator_fm") or (kind == "operator" and explicit)
                          or drum_triggers or (kind == "sample_gate" and scheduled))
@@ -509,7 +505,7 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
         source = source.replace("process = playableVoice(freq,gain,gate,0) : *(voiceScale),*(voiceScale);",
                                 "process(f,v,g) = playableVoice(f,v,g,1);")
     elif kind == "operator_fm":
-        global_library = (root / "operator_global.lib").read_text(encoding="utf-8")
+        global_library = (ROOT / "operator_global.lib").read_text(encoding="utf-8")
         glide = device.get("poly_glide")
         if glide:
             params["opGlideSeconds"] = glide

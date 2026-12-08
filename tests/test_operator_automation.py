@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 import soundfile as sf
 
-from convert import convert
+from ableton2dawdreamer.convert import convert
 from tests import FIXTURES
 from tests.test_render import render_cli
 

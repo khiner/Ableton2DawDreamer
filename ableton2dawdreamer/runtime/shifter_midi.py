@@ -4,10 +4,7 @@ import math
 
 import numpy as np
 
-if __package__:
-    from .operator_controllers import bend_events
-else:
-    from operator_controllers import bend_events
+from .operator_controllers import bend_events
 
 
 def tuning(notes, bend, rate, tempo, *, glide, bend_range, frames):

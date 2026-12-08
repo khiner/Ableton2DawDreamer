@@ -3,8 +3,8 @@
 import math
 from functools import partial
 
-from live_xml import (DELAY_SIXTEENTHS, SYNC_BEATS, checked_tempo,
-                      detector_eq, detector_input, flag, integer, number, require, sidechain_source, value)
+from .live_xml import (DELAY_SIXTEENTHS, SYNC_BEATS, checked_tempo, detector_eq, detector_input,
+                       flag, integer, number, require, sidechain_source, value)
 
 
 def _choice(dev, key, *options):

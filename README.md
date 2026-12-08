@@ -9,7 +9,7 @@ Run these commands from the repository root with Python 3.12.
 ```sh
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r runtime/requirements.txt
+python -m pip install -r ableton2dawdreamer/runtime/requirements.txt
 python convert.py "examples/Sine Send.als" converted
 python converted/render.py mix.wav --rate 44100
 ```
@@ -17,6 +17,16 @@ python converted/render.py mix.wav --rate 44100
 `convert.py SET OUTPUT` requires a new destination directory. The generated directory contains `arrangement.json`, `render.py`, `requirements.txt`, Faust source, and copies of the referenced audio. Edit `arrangement.json` to change notes, device settings, track levels, pan, or sends. Move the whole directory to keep the project renderable elsewhere.
 
 For larger examples, try [Four Voices](examples/Four%20Voices.als), [Sidebands](examples/Sidebands.als), or [Crosscurrent](examples/Crosscurrent.als). Keep the `examples/Samples` directory alongside the example Sets.
+
+## Portable export
+
+```sh
+python -m pip install '.[render]'
+ableton2dawdreamer export examples/Crosscurrent.als portable
+ableton2dawdreamer render portable/arrangement.json --assets portable/assets.json --asset-root examples --output mix.wav
+```
+
+Portable export writes the arrangement and asset references without copying samples or the renderer. See [portable projects](PORTABLE.md) for options and the file format.
 
 ## Supported devices
 

@@ -3,10 +3,10 @@
 from functools import partial
 import math
 
-from live_xml import flag, number, value
-from operator_envelopes import OPERATOR_SYNC_BEATS, SILENT_LEVEL, stage_controls, stage_levels, synced_seconds
-from operator_global import controls as global_controls, filter_tail_seconds, glide_schedule
-from runtime.operator_source import MAX_HARMONICS
+from .live_xml import flag, number, value
+from .operator_envelopes import OPERATOR_SYNC_BEATS, SILENT_LEVEL, stage_controls, stage_levels, synced_seconds
+from .operator_global import controls as global_controls, filter_tail_seconds, glide_schedule
+from .runtime.operator_source import MAX_HARMONICS
 
 
 VOICE_COUNTS = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 32)

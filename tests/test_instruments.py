@@ -10,9 +10,9 @@ from xml.etree import ElementTree as ET
 import numpy as np
 import soundfile as sf
 
-from convert import convert, parse
-from instruments import parse_instrument
-from runtime.render import render
+from ableton2dawdreamer.convert import convert, parse
+from ableton2dawdreamer.instruments import parse_instrument
+from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
 from tests.measure_operator_release import measure
 from tests.test_conversion import read_live_set, write_live_set

@@ -2,7 +2,7 @@
 
 import unittest
 
-from runtime.operator_voices import allocate
+from ableton2dawdreamer.runtime.operator_voices import allocate
 
 
 class OperatorPolyphonyTests(unittest.TestCase):

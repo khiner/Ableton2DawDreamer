@@ -2,9 +2,9 @@
 from copy import deepcopy
 import unittest
 
-from convert import ConversionError, parse
-from midi_devices import parse_midi
-from runtime.midi import UnboundedNoteEcho, apply_midi
+from ableton2dawdreamer.convert import ConversionError, parse
+from ableton2dawdreamer.midi_devices import parse_midi
+from ableton2dawdreamer.runtime.midi import UnboundedNoteEcho, apply_midi
 from tests import FIXTURES
 from tests.live_set_xml import read, set_value
 from tests.measure_midi import events, midi, recorded_events, recording_pairs, tracks

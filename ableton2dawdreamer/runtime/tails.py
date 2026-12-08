@@ -6,10 +6,7 @@ from itertools import product
 
 import numpy as np
 
-if __package__:
-    from . import eq8_source
-else:
-    import eq8_source
+from . import eq8_source
 
 
 # Q curves measured from EQ Eight and Auto Filter. test_filter_curves checks

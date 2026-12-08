@@ -6,8 +6,8 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from convert import convert
-from runtime.render import render
+from ableton2dawdreamer.convert import convert
+from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
 from tests.audio_compare import render_project_cli
 from tests.live_set_xml import read, save, set_value

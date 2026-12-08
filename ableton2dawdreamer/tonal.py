@@ -2,8 +2,7 @@
 
 from functools import partial
 
-from live_xml import (SYNC_BEATS, detector_eq, detector_input, exact_choice,
-                      flag, integer, number, sidechain_source)
+from .live_xml import (SYNC_BEATS, detector_eq, detector_input, exact_choice, flag, integer, number, sidechain_source)
 
 
 def _enum(dev, path, count):

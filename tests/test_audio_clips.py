@@ -9,7 +9,7 @@ import unittest
 import numpy as np
 import soundfile as sf
 
-from convert import ConversionError, parse
+from ableton2dawdreamer.convert import ConversionError, parse
 from tests import FIXTURES
 from tests.test_render import convert_cli, render_cli
 from tests.test_conversion import read_live_set, write_live_set

@@ -1,9 +1,6 @@
 """Dispatch saved Live audio effects to their device parsers."""
 
-import fx_delaylimit
-import fx_eqshift
-import temporal
-import tonal
+from . import fx_delaylimit, fx_eqshift, temporal, tonal
 
 _PARSERS = {
     "Delay": temporal.delay,

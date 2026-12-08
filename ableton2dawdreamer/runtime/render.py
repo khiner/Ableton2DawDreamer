@@ -1,7 +1,6 @@
 """Render the adjacent converted arrangement."""
 
 import argparse
-import json
 import math
 from pathlib import Path
 from typing import NamedTuple
@@ -10,21 +9,12 @@ import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
-if __package__:
-    from . import audio_clips, eq8_source, instruments, operator_controllers, operator_oversample, operator_voices, shifter_midi
-    from .automation import automate, operator_lane_stride
-    from .midi import UnboundedNoteEcho, apply_midi
-    from .routing import enabled_inserts, track_order
-    from .tails import effect_latency, effect_tail
-else:
-    # The generated project also runs as a standalone script.
-    import audio_clips, eq8_source, instruments, operator_controllers, operator_oversample, operator_voices, shifter_midi
-    from automation import automate, operator_lane_stride
-    from midi import UnboundedNoteEcho, apply_midi
-    from routing import enabled_inserts, track_order
-    from tails import effect_latency, effect_tail
-
-ROOT = Path(__file__).resolve().parent
+from . import ROOT, audio_clips, dsp_file, eq8_source, instruments, operator_controllers, operator_oversample, operator_voices, shifter_midi
+from .automation import automate, operator_lane_stride
+from .cli import add_geometry, load_json, render_options
+from .midi import UnboundedNoteEcho, apply_midi
+from .routing import enabled_inserts, track_order
+from .tails import effect_latency, effect_tail
 
 
 class Signal(NamedTuple):
@@ -80,12 +70,12 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None):
 
     def dsp(name, kind, sources, controls, automation=None, added_latency=0):
         processor = engine.make_faust_processor(name)
-        processor.compile_flags = [*processor.compile_flags, "-I", str(root)]
+        processor.compile_flags = [*processor.compile_flags, "-I", str(ROOT)]
         if kind in ("eq8", "eq8_os"):
             controls = eq8_source.configure(processor, kind, controls)
         else:
             dsp_kind = "mixer" if kind == "send" else kind
-            processor.set_dsp(str(root / (dsp_kind + ".dsp")))
+            processor.set_dsp(str(dsp_file(dsp_kind)))
         params = {p["label"]: p for p in processor.get_parameters_description()}
         if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (2 * len(sources), 2):
             raise ValueError(f"{name}: expected a stereo Faust effect")
@@ -397,21 +387,14 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None):
             sf.write(stem_dir / (track_id + ".wav"), stem.T, rate, subtype="FLOAT")
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("output", nargs="?", default="render.wav")
-    parser.add_argument("--rate", type=int, default=48000)
-    parser.add_argument("--tail", type=float, help="seconds after the final clip or generated MIDI release. "
-                        "For sustained Note Echo, repeats stop this many seconds after the final clip.")
-    parser.add_argument("--stems", type=Path, help="also write post-fader track, return and main WAVs")
+    parser.add_argument("--stems", type=Path, help="write post-fader track, return and main WAVs")
+    add_geometry(parser)
     args = parser.parse_args()
     try:
-        render(
-            json.loads((ROOT / "arrangement.json").read_text()),
-            args.output,
-            args.rate,
-            args.tail,
-            stems=args.stems,
-        )
-    except UnboundedNoteEcho as error:
+        render(load_json(ROOT.parent / "arrangement.json"), args.output,
+               root=ROOT.parent, stems=args.stems, **render_options(args, {}))
+    except (ValueError, OSError) as error:
         parser.exit(1, f"{error}\n")

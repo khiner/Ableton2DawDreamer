@@ -4,9 +4,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from convert import ConversionError, clip_notes, parse
-from midi_devices import TYPES, parse_midi
-from runtime.midi import apply_midi
+from ableton2dawdreamer.convert import ConversionError, clip_notes, parse
+from ableton2dawdreamer.midi_devices import TYPES, parse_midi
+from ableton2dawdreamer.runtime.midi import apply_midi
 from tests import FIXTURES
 from tests.live_set_xml import read, save
 from tests.measure_midi import midi, seeded

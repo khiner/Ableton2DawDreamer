@@ -2,7 +2,7 @@
 
 from functools import partial
 
-from live_xml import DELAY_SIXTEENTHS, checked_tempo, flag, integer, number, require
+from .live_xml import DELAY_SIXTEENTHS, checked_tempo, flag, integer, number, require
 
 
 def limiter(dev, tempo):

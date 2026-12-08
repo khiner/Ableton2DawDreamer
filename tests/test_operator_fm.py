@@ -7,8 +7,8 @@ import unittest
 import numpy as np
 import soundfile as sf
 
-from convert import parse
-from runtime.render import render
+from ableton2dawdreamer.convert import parse
+from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
 RATE = 44100
 

@@ -6,11 +6,11 @@ import math
 from pathlib import Path
 import struct
 
-from live_xml import SYNC_BEATS, flag, integer, number, require, value
-from operator_envelopes import LEVEL_STAGES, OPERATOR_SYNC_BEATS, SILENT_LEVEL, stage_controls, synced_seconds
-from operator_global import require_modern_operator
-from operator_oscillators import operator_polyphony, parse_operator_fm
-from sample_assets import sample_file
+from .live_xml import SYNC_BEATS, flag, integer, number, require, value
+from .operator_envelopes import LEVEL_STAGES, OPERATOR_SYNC_BEATS, SILENT_LEVEL, stage_controls, synced_seconds
+from .operator_global import require_modern_operator
+from .operator_oscillators import operator_polyphony, parse_operator_fm
+from .sample_assets import sample_file
 
 
 def single_sine_operator(d):

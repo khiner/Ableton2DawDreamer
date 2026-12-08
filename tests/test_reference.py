@@ -1,6 +1,6 @@
 import unittest
 
-from convert import ConversionError, parse
+from ableton2dawdreamer.convert import ConversionError, parse
 from tests import FIXTURES
 
 

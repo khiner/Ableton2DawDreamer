@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import soundfile as sf
 
-from convert import convert, parse
+from ableton2dawdreamer.convert import convert, parse
 from tests import FIXTURES
 from tests.test_render import render_cli
 

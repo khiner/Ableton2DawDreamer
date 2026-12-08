@@ -6,13 +6,13 @@ from pathlib import Path
 import dawdreamer as daw
 import numpy as np
 
-from runtime.eq8_source import configure
-from runtime.tails import effect_latency, effect_tail
+from ableton2dawdreamer.runtime.eq8_source import configure
+from ableton2dawdreamer.runtime.tails import effect_latency, effect_tail
 from tests import FIXTURES
 from tests.audio_compare import render as compare_live
 
 ROOT = Path(__file__).resolve().parent.parent
-RUNTIME = ROOT / "runtime"
+RUNTIME = ROOT / "ableton2dawdreamer" / "runtime"
 RATES = (44100, 48000)
 
 

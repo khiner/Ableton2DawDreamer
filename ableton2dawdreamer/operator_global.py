@@ -3,8 +3,8 @@
 from functools import partial
 import math
 
-from live_xml import integer, number, require, value
-from operator_envelopes import LEVEL_STAGES, OPERATOR_SYNC_BEATS, stage_controls, stage_levels, synced_seconds
+from .live_xml import integer, number, require, value
+from .operator_envelopes import LEVEL_STAGES, OPERATOR_SYNC_BEATS, stage_controls, stage_levels, synced_seconds
 
 
 MATRIX_SOURCES = (

@@ -1,7 +1,7 @@
 """Read static EQ Three and Shifter controls from saved Live devices."""
 
-from live_xml import SYNC_BEATS as SHIFTER_LFO_BEATS
-from live_xml import exact_choice, flag, integer, number, require, sidechain_track, value
+from .live_xml import SYNC_BEATS as SHIFTER_LFO_BEATS
+from .live_xml import exact_choice, flag, integer, number, require, sidechain_track, value
 
 SHIFTER_DELAY_BEATS = SHIFTER_LFO_BEATS[::-1]
 

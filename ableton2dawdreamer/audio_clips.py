@@ -2,8 +2,8 @@
 
 import math
 
-from live_xml import flag, integer, number, require
-from sample_assets import sample_file
+from .live_xml import flag, integer, number, require
+from .sample_assets import sample_file
 
 
 def audio_clip_bounds(clip):

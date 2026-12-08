@@ -1,7 +1,7 @@
 """Decode the static Live 12 MIDI effect profiles into editable JSON settings."""
 from functools import partial
 
-from live_xml import DELAY_SIXTEENTHS, flag, integer, number, value
+from .live_xml import DELAY_SIXTEENTHS, flag, integer, number, value
 
 
 TYPES = {
