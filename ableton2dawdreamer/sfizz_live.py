@@ -52,8 +52,11 @@ def extract_sfizz_component(device):
     preset, = presets
     if _class_id(preset) != class_id:
         raise ValueError("sfizz Live preset class ID does not match its plugin")
+    # Live 12.4.16 stores one output bus for the stereo class. The runtime
+    # checks the actual channel count after loading the plug-in.
     if (value(info, "DeviceType", "1") != "1" or value(preset, "DeviceType", "1") != "1"
-            or value(info, "NumAudioInputs", "0") != "0" or value(info, "NumAudioOutputs", "2") != "2"):
+            or value(info, "NumAudioInputs", "0") != "0"
+            or value(info, "NumAudioOutputs", "1") not in ("1", "2")):
         raise ValueError("sfizz requires a stereo instrument without audio inputs")
     if value(preset, "MpeEnabled", "0") not in ("0", "false"):
         raise ValueError("sfizz Live MPE is unsupported")

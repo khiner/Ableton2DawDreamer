@@ -59,6 +59,8 @@ In Live, add the stereo VST3 version of [sfizz 1.2.3](https://github.com/sfztool
 
 If `convert.py` reports that a map’s dependencies leave its folder, pass `--asset-root` with the enclosing library directory. Clip pitch bend, channel pressure, and CC0–119 are supported. MPE and plug-in parameter automation are not. To render, pass the matching bundle with `--sfizz-plugin` and set the length with `--tail` or `--frames`. On Linux, build sfizz with `PLUGIN_VST3=ON`.
 
+For a comparison against Live’s audio export, use a 512-sample buffer in Live’s Audio settings. This matches the renderer’s sfizz block size when the track has no clip controller events. Controller-bearing tracks use blocks aligned to the controller events.
+
 ```sh
 python converted/render.py mix.wav --tail 2 --sfizz-plugin /path/to/sfizz.vst3
 ```

@@ -56,6 +56,8 @@ def live_device(state, class_id=STEREO_CLASS_ID):
             ET.SubElement(uid, f"Fields.{field}", Value=str(value))
         ET.SubElement(node, "DeviceType", Value="1")
     ET.SubElement(info, "Name", Value="sfizz")
+    ET.SubElement(info, "NumAudioInputs", Value="0")
+    ET.SubElement(info, "NumAudioOutputs", Value="1")
     ET.SubElement(preset, "ProcessorState").text = "\n" + state.hex(" ").upper() + "\n"
     ET.SubElement(preset, "ControllerState")
     return device
@@ -435,6 +437,39 @@ class SfizzNativeTests(unittest.TestCase):
                     sounding = np.max(np.abs(segment(0.16, 0.24)))
                     self.assertGreater(sounding, 0.02)
                     self.assertLess(np.max(np.abs(segment(0.28, 0.38))), sounding * 1e-3)
+
+    def test_native_sampled_attacks_use_live_block_size(self):
+        import dawdreamer as daw
+        from ableton2dawdreamer.runtime.sfizz import make_instrument
+        from tests.test_mix_stems import strip
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rng = np.random.default_rng(12)
+            sfz, sample = _sample_map(root, rng.uniform(-0.5, 0.5, 2400),
+                                      " key=60 loop_mode=one_shot tune=17")
+            instrument = {"kind": "sfizz", "sfz": str(sfz),
+                          "sfz_dependencies": {"../samples/tone.wav": str(sample)},
+                          "state": {"format": STATE_FORMAT, "version": 5,
+                                    "data": base64.b64encode(component()).decode()}}
+            notes = [(60, 100, 0, .02, 64), (60, 100, .035, .02, 64)]
+            song = dict(tempo=120, end=.1, returns=[], main=strip("Main"),
+                        tracks=[dict(strip("drums"), instrument=instrument, midi=[], notes=notes)])
+            output = root / "mix.wav"
+            plugin = os.environ["A2DD_SFIZZ_PLUGIN"]
+            for rate in (44100, 48000):
+                with self.subTest(rate=rate):
+                    frames = rate // 10
+                    engine = daw.RenderEngine(rate, 512)
+                    engine.set_bpm(120)
+                    source = make_instrument(engine, "reference", instrument, root, notes, 120, rate, 512, plugin)
+                    self.assertTrue(engine.load_graph([(source, [])]))
+                    self.assertTrue(engine.render((frames + 1) / rate))
+                    expected = engine.get_audio().T[:frames]
+                    self.assertGreater(np.max(np.abs(expected)), .01)
+                    render(song, output, rate, frames=frames, root=root, sfizz_plugin=plugin)
+                    np.testing.assert_allclose(sf.read(output, dtype="float32")[0], expected,
+                                               atol=5e-8, rtol=0)
 
     def test_native_converted_set_render(self):
         with tempfile.TemporaryDirectory() as directory:

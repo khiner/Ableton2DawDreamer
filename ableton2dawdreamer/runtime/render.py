@@ -339,15 +339,11 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             if instrument.get("automation"):
                 raise ValueError(f"{track_name}: sfizz plug-in automation is unsupported")
             try:
-                if controllers:
-                    audio = sfizz.render_performance(daw, key, instrument, root, notes, tempo, rate,
-                                                     render_limit, sfizz_plugin)
-                    return playback(key, audio, note_end)
-                processor = sfizz.make_instrument(engine, key, instrument, root, notes, tempo, rate,
-                                                  host_block, sfizz_plugin)
+                audio = sfizz.render_performance(daw, key, instrument, root, notes, tempo, rate,
+                                                 render_limit, sfizz_plugin)
             except (ValueError, OSError, RuntimeError) as error:
                 raise ValueError(f"{track_name}: {error}") from error
-            return connect(processor, end=note_end)
+            return playback(key, audio, note_end)
         release = instruments.instrument_tail(instrument, root, min(n[0] for n in notes), notes=notes) if notes else 0
         end = note_end + release
         oversampled = instrument["kind"] == "operator_fm" and instrument["controls"].get("opAntiAlias")

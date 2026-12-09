@@ -176,19 +176,21 @@ def make_instrument(engine, name, patch, root, notes, tempo, rate, block_size, s
 
 
 def render_performance(daw, name, patch, root, notes, tempo, rate, seconds, sfizz_plugin):
-    """Render a controller-bearing track without moving the main graph's block edges."""
+    """Render sfizz independently of the mix graph's DSP block size."""
     import numpy as np
 
-    controllers = controller_events(patch["midi_controllers"], tempo, rate)
-    # JUCE converts VST3 controller changes to block-start parameter events.
-    block = controller_block(frame for frame, _ in controllers)
+    controllers = controller_events(patch.get("midi_controllers", {}), tempo, rate)
+    # Keep the 512-frame Live render geometry for sampled attacks. JUCE
+    # delivers VST3 controller changes at block starts, so controller-bearing
+    # tracks still need blocks aligned to their event grid.
+    block = controller_block(frame for frame, _ in controllers) if controllers else 512
     engine = daw.RenderEngine(rate, block)
     engine.set_bpm(tempo)
     processor = make_instrument(engine, name, patch, root, notes, tempo, rate, block, sfizz_plugin,
                                 controllers=controllers)
     frames = max(1, math.ceil(seconds * rate))
     if not engine.load_graph([(processor, [])]) or not engine.render((frames + 1) / rate):
-        raise RuntimeError("isolated sfizz controller render failed")
+        raise RuntimeError("isolated sfizz render failed")
     audio = engine.get_audio()[:, :frames]
     if audio.shape != (2, frames) or not np.isfinite(audio).all():
         raise ValueError("invalid isolated sfizz audio")
