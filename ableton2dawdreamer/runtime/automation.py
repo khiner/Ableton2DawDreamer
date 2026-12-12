@@ -5,6 +5,32 @@ import math
 import numpy as np
 
 
+FAUST_DISCRETE_EFFECTS = {"glue", "glue_sc", "glue_os", "glue_sc_os", "pedal", "pedal_hq", "resonators"}
+
+
+def effect_automation_block(effects, tempo, rate):
+    # DawDreamer updates Faust parameters at host block boundaries.
+    block = 128
+    frames_per_beat = 60 * rate / tempo
+    for effect in effects:
+        lanes = effect.get("automation")
+        if not lanes:
+            continue
+        block = min(block, 16)
+        if effect["kind"] in FAUST_DISCRETE_EFFECTS:
+            for points in lanes.values():
+                knots = (math.ceil(p[0] * frames_per_beat) for p in points if math.isfinite(p[0]))
+                block = math.gcd(block, *knots)
+        if block == 1:
+            break
+    return block
+
+
+def control_values(controls, lanes, key, default=0):
+    yield controls.get(key, default)
+    yield from (point[1] for point in (lanes or {}).get(key, ()))
+
+
 def smooth_operator_lane(curve, rate):
     # Two centered 4 ms averages reproduce the quadratic approach to a
     # discontinuity in Live's saved Operator gain automation.
@@ -120,7 +146,9 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
     for key, points in automation.items():
         if operator and key not in params and key in PRUNABLE_OPERATOR_CONTROLS:
             continue
-        param = params[key]
+        param = params.get(key)
+        if param is None:
+            raise ValueError(f"{name}: unknown {kind} automation control {key}")
         events = drift_controllers.get(key) if drift_controllers else None
         pitch_bend = events is None and key == "opHostPitchBend" and bend is not None
         if pitch_bend:
@@ -162,6 +190,7 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
         log_curve = ((kind == "utility" and key == "level")
                      or (kind == "channel_eq" and key in {"hz", "low", "mid", "high", "level"})
                      or (kind.startswith("auto_filter") and key == "hz")
+                     or (kind == "resonators" and key == "filter_hz")
                      or (operator and key == "opCutoff")
                      or filter_control in {"level", "dry", "hz"})
         oscillator_level = operator and key.startswith("opLevel")
@@ -169,7 +198,8 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
             curve = mixer_level_curve(frames, values, positions, kind == "send" or oscillator_level,
                                       sample_rate if operator else None)
         elif ((kind, key) in {("channel_eq", "highpass"), ("delay", "freeze"), ("reverb", "freeze")}
-              or (filter_delay and key.startswith("sync_division"))):
+              or (filter_delay and key.startswith("sync_division"))
+              or (kind in FAUST_DISCRETE_EFFECTS and param["isDiscrete"])):
             curve = values[np.maximum(0, np.searchsorted(frames, positions, side="right") - 1)]
         elif filter_delay and (filter_control == "milliseconds" or key.startswith("sync_offset")):
             curve = filter_delay_time_curve(frames, values, positions, sample_rate, sync_offset=key.startswith("sync_offset"))

@@ -2,6 +2,8 @@
 import gzip
 import xml.etree.ElementTree as ET
 
+from tests import FIXTURES
+
 def read(path):
     return ET.fromstring(gzip.decompress(path.read_bytes()))
 
@@ -21,3 +23,53 @@ def save(root, path):
                 element.set(key, "")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(gzip.compress(ET.tostring(root, encoding="utf-8", xml_declaration=True), mtime=0))
+
+
+def field(owner, path, value):
+    for name in path.split("/"):
+        child = owner.find(name)
+        owner = child if child is not None else ET.SubElement(owner, name)
+    owner.set("Value", str(value).lower() if isinstance(value, bool) else str(value))
+    return owner
+
+
+def insert(track, tag, settings):
+    devices = track.find("DeviceChain/DeviceChain/Devices")
+    node = saved_device(tag, settings)
+    node.set("Id", str(800 + len(devices)))
+    devices.append(node)
+    return node
+
+
+def envelope(track, device, path, target, event, points):
+    ET.SubElement(device.find(path), "AutomationTarget", Id=str(target))
+    envelopes = track.find("AutomationEnvelopes/Envelopes")
+    node = ET.SubElement(envelopes, "AutomationEnvelope", Id=str(target))
+    field(node, "EnvelopeTarget/PointeeId", target)
+    events = ET.SubElement(ET.SubElement(node, "Automation"), "Events")
+    for beat, value in points:
+        ET.SubElement(events, event, Time=str(beat), Value=str(value).lower())
+
+
+def saved_device(tag, settings, *, manual=False, **properties):
+    node = ET.Element(tag, Id="0")
+    for name, value in settings.items():
+        field(node, name + "/Manual" if manual else name, value)
+    for name, value in properties.items():
+        field(node, name, value)
+    return node
+
+
+def signal_set(beats, **settings):
+    """Use one unwarped stereo clip in a copy of the audio fixture."""
+    tree = read(FIXTURES / "sets/Arrangement Audio Holdout.als")
+    track = tree.find("LiveSet/Tracks/AudioTrack")
+    events = track.find("DeviceChain/MainSequencer/Sample/ArrangerAutomation/Events")
+    clip = events[0]
+    events[:] = [clip]
+    clip.set("Time", "0")
+    for key, value in ({"CurrentStart": 0, "CurrentEnd": beats, "Loop/LoopStart": 0,
+                        "SampleVolume": 1, "Fades/FadeInLength": 0, "Fades/FadeOutLength": 0,
+                        "SampleRef/FileRef/RelativePath": "Signal.wav"} | settings).items():
+        set_value(clip, key, value)
+    return tree

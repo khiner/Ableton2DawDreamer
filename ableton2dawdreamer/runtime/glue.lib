@@ -1,0 +1,136 @@
+import("stdfaust.lib");
+halfband = library("oversample2.lib");
+
+active = nentry("active",1,0,1,1);
+threshold = hslider("threshold_db",0,-40,0,.001);
+range = hslider("range_db",70,0,70,.001);
+makeup = ba.db2linear(hslider("makeup_db",0,0,20,.001));
+// The time constants describe the detector's gain-reduction response.
+attack = ba.selectn(7,nentry("attack",3,0,6,1),(.00039841,.00057377,.00097109,.00182464,.0053276,.01684475,.06017193));
+ratio = nentry("ratio",1,0,2,1);
+releaseSetting = nentry("release",3,0,6,1);
+release = ba.selectn(7,releaseSetting,(.08022,.1172,.16015,.225,.3024,.4131,.042764));
+wet = .5 + ma.signum(position-.5)*(.5-taper(min(position,1-position))) with {
+    position = hslider("wet",1,0,1,.0001);
+    taper(x) = .5*(exp(6*x)-1)/(exp(3)-1);
+};
+softClip = checkbox("soft_clip");
+listen = checkbox("listen");
+detectorGain = hslider("detector_gain",1,0,16,.0001);
+detectorMix = hslider("detector_mix",1,0,1,.0001);
+detectorEQ = checkbox("detector_eq");
+detectorMode = nentry("detector_mode",5,0,5,1);
+detectorHz = hslider("detector_hz",200,30,15000,.001);
+detectorQ = hslider("detector_q",.70710678,.1,12,.0001);
+detectorDb = hslider("detector_db",0,-15,15,.001);
+
+sweep(state,seconds) = update ~ _ with {
+    step = 1.0/max(1,int(seconds*ma.SR+.5));
+    update(prev) = ba.if(ba.time==0,state,max(0,min(1,prev+step*(2*state'-1))));
+};
+
+activeWeight = .5-.5*cos(ma.PI*sweep(active,.001));
+running = active | (activeWeight > 0);
+
+key(program,external) = dry*program + wetKey*external with {
+    angle = ma.PI*detectorMix/2;
+    extent = sweep(checkbox("detector_external"),.0015);
+    fade = extent*extent*(3-2*extent);
+    internalGain = ba.if(detectorMix == 1,0,cos(angle));
+    dry = 1-fade+fade*internalGain;
+    wetKey = fade*detectorGain*sin(angle);
+};
+
+eqTick(rate,delay,prevS,prevT,x) = enabled*(2*v-s),enabled*(2*w-t),ba.if(enabled,shape,x) with {
+    enabled = detectorEQ*(running@delay);
+    s = prevS*enabled;
+    t = prevT*enabled;
+    a = pow(10,detectorDb/40);
+    g = tan(ma.PI*detectorHz/rate)*ba.if(detectorMode==0,1/sqrt(a),ba.if(detectorMode==2,sqrt(a),1));
+    k = 1/ba.if(detectorMode==1,2*a,ba.if((detectorMode==0)|(detectorMode==2),.98,detectorQ));
+    v = (s+g*(x-t))/(1+g*(g+k));
+    w = t+g*v;
+    shape = ba.selectn(6,detectorMode,(
+        x+k*(a-1)*v+(a*a-1)*w, x+k*(a*a-1)*v, a*a*x+k*(1-a)*a*v+(1-a*a)*w,
+        w, v, x-k*v-w));
+};
+
+eqNative = (eqTick(ma.SR,0) ~ (_,_)) : !,!,_;
+eqOS = (ticks ~ (_,_)) : !,!,_,_ with {
+    tick = eqTick(2*ma.SR,16);
+    ticks = tick,_ : _,_,ro.cross(2) : tick,_ : _,_,ro.cross(2);
+};
+
+target(level) = min(max(0,cap),slope*shape) with {
+    cap = range-.91*(1-exp(-2.3*range));
+    offset = ba.selectn(3,ratio,(-5.07425,-.01906,3.3119));
+    slope = ba.selectn(3,ratio,(.628107,.735999,.917455));
+    knee = ba.selectn(3,ratio,(17.92816,1.77204,.17054));
+    trim = -.091955*(20+threshold)*(ratio==1);
+    over = level-threshold-offset+trim;
+    shape = ba.if(over>=knee,over,pow(max(0,over+knee),2)/(4*knee));
+};
+
+gainTick(rate,delay,fast,slow,previous,dcL,dcR,l,r) =
+    enabled*nextFast,enabled*nextSlow,enabled*level,enabled*lowL,enabled*lowR,gain with {
+    enabled = running@delay;
+    // AC coupling precedes the stereo-linked peak detector.
+    pole = exp(-2*ma.PI*3.1044/rate);
+    lowL = l+pole*(dcL-l);
+    lowR = r+pole*(dcR-r);
+    level = ba.linear2db(max(1e-12,max(abs(l-dcL),abs(r-dcR))));
+    demand = target(.80225*level+.19775*previous);
+    automatic = releaseSetting==6;
+    fastDecay = (fast+(1-automatic)*slow)*exp(-1/(rate*release));
+    slowDecay = automatic*slow*exp(-1/(rate*5.0989));
+    old = fast+slow;
+    decayed = fastDecay+slowDecay;
+    excess = max(0,demand-old);
+    raised = min(excess,pow(excess,1.4599)/(rate*attack));
+    // Auto Release feeds a second, slower recovery state from the same charge.
+    charge = (raised+.38321*(old-decayed))*(raised>0);
+    split = .069715*automatic;
+    nextFast = fastDecay+(1-split)*charge;
+    nextSlow = slowDecay+split*charge;
+    gain = makeup*ba.db2linear(0-nextFast-nextSlow);
+};
+
+gainNative = (gainTick(ma.SR,0) ~ (_,_,_,_,_)) : !,!,!,!,!,_;
+gainOS = (ticks ~ (_,_,_,_,_)) : !,!,!,!,!,_,_ with {
+    tick = gainTick(2*ma.SR,16);
+    // Carry the first output gain across the second update.
+    ticks = tick,_,_ : route(8,8,(1,1),(2,2),(3,3),(4,4),(5,5),(6,8),(7,6),(8,7))
+            : tick,_ : _,_,_,_,_,ro.cross(2);
+};
+
+clip(x) = sign*soft with {
+    sign = ma.signum(x);
+    knee = ba.db2linear(-2);
+    width = 2*(ba.db2linear(-.5)-knee);
+    t = min(1,max(0,(abs(x)-knee)/width));
+    soft = min(abs(x),knee)+width*(t-t*t*t*(1-.5*t));
+};
+
+blend(x,gain) = ba.if(softClip,clip(mixed),mixed)
+with {
+    mixed = ((1-wet)+wet*gain)*x;
+};
+
+output(delay,x,monitor,wetSample) = attach((1-w)*(x@delay)+w*y,detectorGain) with {
+    w = activeWeight@delay;
+    y = ba.if(listen,monitor,wetSample);
+};
+
+// During stem replay l/r carry one contribution and pl/pr the full program.
+replay(l,r,pl,pr,kl,kr) = output(0,l,monitor(l,kl),blend(l,gain)),output(0,r,monitor(r,kr),blend(r,gain)) with {
+    monitor(x,k) = eqNative(key(x,k));
+    gain = gainNative(monitor(pl,kl),monitor(pr,kr));
+};
+
+replayOS(l,r,pl,pr,kl,kr) = output(32,l,monitor(l,kl),wetOS(l)),output(32,r,monitor(r,kr),wetOS(r)) with {
+    keyPhases(x,k) = key(x,k) : halfband.upsample : eqOS;
+    monitor(x,k) = keyPhases(x,k) : halfband.downsample;
+    gains = keyPhases(pl,kl),keyPhases(pr,kr) : _,ro.cross(2),_ : gainOS;
+    wetOS(x) = halfband.upsample(x),gains
+               : _,ro.cross(2),_ : blend,blend : halfband.downsample;
+};

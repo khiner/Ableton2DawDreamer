@@ -6,6 +6,7 @@ from pathlib import Path
 import dawdreamer as daw
 import numpy as np
 
+from ableton2dawdreamer.runtime.automation import automate
 from ableton2dawdreamer.runtime.eq8_source import configure
 from ableton2dawdreamer.runtime.tails import effect_latency, effect_tail
 from tests import FIXTURES
@@ -16,20 +17,27 @@ RUNTIME = ROOT / "ableton2dawdreamer" / "runtime"
 RATES = (44100, 48000)
 
 
-def process(kind, audio, sample_rate, **controls):
-    engine = daw.RenderEngine(sample_rate, 128)
-    source = engine.make_playback_processor("input", np.ascontiguousarray(audio.T, dtype=np.float32))
+def process(kind, audio, sample_rate, *, sidechain=None, lanes=None, **controls):
+    engine = daw.RenderEngine(sample_rate, 1 if lanes else 128)
+    inputs = {"input": audio}
+    if sidechain is not None:
+        inputs["key"] = sidechain
+    graph = [(engine.make_playback_processor(name, np.ascontiguousarray(data.T, dtype=np.float32)), [])
+             for name, data in inputs.items()]
     effect = engine.make_faust_processor("effect")
     effect.compile_flags = [*effect.compile_flags, "-I", str(RUNTIME)]
     if kind in ("eq8", "eq8_os"):
         controls = configure(effect, kind, controls)
     else:
         effect.set_dsp(str(RUNTIME / (kind + ".dsp")))
-    parameters = {p["label"]: p["index"] for p in effect.get_parameters_description()}
+    parameters = {p["label"]: p for p in effect.get_parameters_description()}
     for key, value in controls.items():
-        effect.set_parameter(parameters[key], value)
-    engine.load_graph([(source, []), (effect, ["input"])])
-    engine.render((len(audio) + 1) / sample_rate)
+        if not effect.set_parameter(parameters[key]["index"], value):
+            raise AssertionError(f"{kind}: invalid {key}={value}")
+    automate(effect, kind, kind, parameters, lanes, tempo=120, rate=sample_rate, sample_rate=sample_rate)
+    graph.append((effect, list(inputs)))
+    if not engine.load_graph(graph) or not engine.render((len(audio) + 1) / sample_rate):
+        raise AssertionError(f"{kind} render failed")
     result = engine.get_audio().T[:len(audio)]
     if result.shape != (len(audio), 2) or not np.isfinite(result).all():
         raise AssertionError(f"{kind} did not produce finite stereo audio")

@@ -12,6 +12,8 @@ import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
+from .automation import control_values
+
 if TYPE_CHECKING:
     from .render import Signal
 
@@ -30,6 +32,7 @@ class Stage(NamedTuple):
     inputs: tuple[Signal, ...]  # program first, then fixed sidechains or MIDI controls
     output: Signal
     detector: str | None
+    dsp_source: str | None
 
 
 def watch(*signals):
@@ -73,7 +76,7 @@ def _linear(stage):
     # Signal-independent coefficients can still vary with time or automation.
     kind, c, lanes, *_ = stage
     lanes = lanes or {}
-    if kind in {"mixer", "utility", "eq8", "eq8_os", "eq_three", "channel_eq", "reverb"}:
+    if kind in {"mixer", "utility", "eq8", "eq8_os", "eq_three", "channel_eq", "reverb", "resonators"}:
         return True
     if kind == "delay":
         # Freeze and modulation can change the first-signal-dependent clock.
@@ -157,21 +160,27 @@ class Attribution:
                 _add(parts, track, _shift(audio, latency - source.latency) * np.float32(gain))
         return parts
 
-    def _replay(self, stage, latency, zero):
+    def _replay(self, stage, latency, zero, *, fixed_gain=False):
         host = daw.RenderEngine(self.rate, self.block)
         host.set_bpm(self.tempo)
         program = host.make_playback_processor("program", zero)
         nodes = [(program, [])]
-        fixed = stage.inputs[1:]
-        dsp_source = None
+        sidechain = len(stage.inputs) > 1
+        dsp_source = stage.dsp_source
         if stage.kind in _DYNAMICS:
             # Replay dynamics against the aligned full program and optional external key.
             dynamics = f"dyn.{stage.kind.removesuffix('_sidechain')}"
-            process = f"process = {dynamics};" if not fixed else (
+            process = f"process = {dynamics};" if not sidechain else (
                 f"process(l,r,pl,pr,kl,kr) = {dynamics}(l,r,dyn.externalKey(pl,kl),dyn.externalKey(pr,kr));"
             )
             dsp_source = f'dyn = library("dynamics.lib"); {process}'
-            fixed = stage.inputs
+        elif fixed_gain:
+            function = "replayOS" if stage.kind.endswith("_os") else "replay"
+            call = f"glue.{function}"
+            process = (f"process = {call};" if sidechain
+                       else f"process(l,r,pl,pr) = {call}(l,r,pl,pr,0,0);")
+            dsp_source = f'glue = library("glue.lib"); {process}'
+        fixed = stage.inputs if fixed_gain or stage.kind in _DYNAMICS else stage.inputs[1:]
         for i, source in enumerate(fixed):
             nodes.append((host.make_playback_processor(f"control-{i}", self._aligned(source, latency)), []))
         effect = self.make_effect(host, stage.output.processor.get_name(), stage.kind, len(nodes),
@@ -202,23 +211,33 @@ class Attribution:
         delay = latency - stage.inputs[0].latency
         parts = {track: shifted for track, audio in parts.items() if np.any(shifted := _shift(audio, delay))}
         reference = self._audio(stage.output.processor)
-        monitor = stage.detector if stage.controls.get("listen") else None
+        monitor = stage.detector if any(control_values(stage.controls, stage.automation, "listen")) else None
         if len(parts) == 1 and not monitor:
             return {next(iter(parts)): reference}
 
         label = stage.output.processor.get_name()
-        separable = stage.kind in _DYNAMICS or _linear(stage)
+        clip_lane = (stage.automation or {}).get("soft_clip")
+        clip_active = any(point[1] for point in clip_lane) if clip_lane else stage.controls.get("soft_clip")
+        glue_gain = stage.kind.startswith("glue") and not clip_active
+        separable = stage.kind in _DYNAMICS or glue_gain or _linear(stage)
         result, order, baseline = {}, [], reference
         if parts:
             zero = np.zeros_like(reference)
-            replay = self._replay(stage, latency, zero)
+            replay = self._replay(stage, latency, zero, fixed_gain=glue_gain)
+            baseline = None
             if separable:
-                separated = {track: replay(audio) for track, audio in parts.items()}
+                if monitor:
+                    baseline = replay(zero)
+                    separated = {track: replay(audio).astype(np.float64) - baseline for track, audio in parts.items()}
+                    _add(separated, monitor, baseline)
+                else:
+                    separated = {track: replay(audio) for track, audio in parts.items()}
                 if _matches(_total(separated.values(), reference.shape), reference):
                     return separated
                 # Separate float32 passes can lose precision when tracks nearly cancel.
             order = [track for track in self.tracks if track in parts]
-            baseline = replay(zero)
+            if baseline is None:
+                baseline = replay(zero)
             _check(replay(self._aligned(stage.inputs[0], latency)), reference, label + " full replay")
             for sequence in (order, order[::-1]):
                 running = np.zeros(reference.shape, dtype=np.float64)
@@ -229,7 +248,7 @@ class Attribution:
                     current = reference if i == len(sequence) else replay(running)
                     _add(result, track, (current.astype(np.float64) - previous) * .5)
                     previous = current
-        if (parts or not separable) and np.any(baseline):
+        if np.any(baseline):
             # A sidechain's audible Listen output belongs to the detector track.
             # A device's own startup signal is shared by its active or routed inputs.
             recipients = (monitor,) if monitor else order or owners

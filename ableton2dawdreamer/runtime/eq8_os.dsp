@@ -1,15 +1,9 @@
 import("stdfaust.lib");
 import("eq8_curves.lib");
+oversample = library("oversample2.lib");
 // An LTI cascade needs just one interpolation filter. Supply its even and odd
 // samples to each section and retain the even output after the last section.
-// Odd polyphase coefficients from the matched Live oversampled high-pass,
-// low-pass and bell impulse responses. The even phase is a pure delay.
-upsample(x) = x@16,sum(k,16,coeff(k)*(x@(15-k)+x@(16+k))) with {
-    coeff(k) = ba.selectn(16,k,(0.6340470426, -0.2045990176, 0.1150026108, -0.0744143600,
-        0.0506416569, -0.0349589528, 0.0240113870, -0.0162013088,
-        0.0106310664, -0.0067187194, 0.0040460757, -0.0022908256,
-        0.0011959477, -0.0005578873, 0.0002191227, -0.0000619044));
-};
+upsample = oversample.upsample;
 section(mode,gain,f,q) = tick ~ (_,_) : !,!,_,_ with {
     A = pow(10,gain/40);
     hz = tan(f*ma.PI/(2*ma.SR));

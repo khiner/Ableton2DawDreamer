@@ -34,11 +34,15 @@ Portable export writes the arrangement and asset references without copying samp
 | --- | --- |
 | MIDI effects | Pitch, Velocity, Scale, Chord, Note Length, Random, Arpeggiator, Note Echo |
 | Instruments | Operator, Drift, Simpler, Drum Sampler, [stereo sfizz VST3](#sfizz) |
-| Audio effects | Utility, EQ Eight, EQ Three, Channel EQ, Auto Filter, Auto Pan-Tremolo, Delay, Filter Delay, Chorus-Ensemble, Phaser-Flanger, Shifter, Reverb, Compressor, Gate, Limiter, Redux, Saturator, Overdrive |
+| Audio effects | Utility, EQ Eight, EQ Three, Channel EQ, Auto Filter, Auto Pan-Tremolo, Delay, Filter Delay, Chorus-Ensemble, Phaser-Flanger, Shifter, Reverb, Resonators, Compressor, Glue Compressor, Gate, Limiter, Redux, Saturator, Overdrive, Pedal |
 
 Device support depends on the saved controls. Turn off **Legacy Mode** in Operator and enable **Flat Response** in EQ Three. The converter supports the stock Max for Live Note Echo patch verified in Live 12.4.16, with **Sync** on or off. Turn off its MPE switch and leave the device unautomated. Operator supports clip pitch bend, channel pressure, and CC1 on supported routes. Drift supports clip channel pressure and CC1 on supported routes.
 
-Arrangement automation supports mixer level and pan, post-fader send levels, and selected controls on Operator, Utility, Channel EQ, Auto Filter, Delay, Filter Delay, and Reverb. Compressor, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Shifter’s MIDI mode accepts **Pre FX** or **Post FX** from a MIDI track.
+Arrangement automation supports mixer level and pan, post-fader send levels, and selected controls on Operator, Utility, Channel EQ, Auto Filter, Delay, Filter Delay, Reverb, Glue Compressor, Resonators, and Pedal. Compressor, Glue Compressor, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Shifter’s MIDI mode accepts **Pre FX** or **Post FX** from a MIDI track.
+
+- **Glue Compressor** supports threshold, ratio, attack, release including Auto, range, makeup, Dry/Wet, Soft Clip, and sidechain EQ. Listen and Oversampling use their saved settings.
+- **Resonators** supports both modes, all five voices with per-voice enable, tuning and gain, the input filter, Constant, Decay, Color, Width, Dry/Wet, and output gain. **Use Current Scale** follows the active audio or MIDI clip’s saved scale and uses the saved Set scale between clips. Overlapping clips must share a scale when this setting is on. Clips with Scale disabled use the chromatic note controls. Resonators also reads the Set’s saved periodic tuning.
+- **Pedal** supports Overdrive, Distortion and Fuzz, gain, output, the three EQ bands, Mid Frequency, Sub, and Dry/Wet. Oversampling uses its saved setting.
 
 ## Prepare a Live Set
 
@@ -75,9 +79,9 @@ python converted/render.py mix-with-tail.wav --tail 8 --stems taps
 
 The renderer writes stereo float WAVs from Arrangement beat zero. `--mix-stems DIR` writes track contributions that sum to the mix. To combine tracks, pass a JSON object mapping track IDs to stem names, such as `{"MidiTrack12": "Keys", "MidiTrack999": "Keys"}`, to `--stem-groups`. Use `--stems DIR` instead for separate post-fader track, return, and Main taps.
 
-Mix stems include sends and Main processing. Shared Compressors and Gates apply the full bus’s gain to each contribution, including any external sidechain blend. Other nonlinear stages share the differences between successive input prefixes in arrangement order and reverse order.
+Mix stems include sends and Main processing. Shared Compressors and Gates apply the full bus’s gain to each contribution, including any external sidechain blend. Glue Compressor uses the same approach with **Soft Clip** off. Other nonlinear stages share the differences between successive input prefixes in arrangement order and reverse order.
 
-`--tail SECONDS` sets how long to render after the last clip or scheduled note. Use `--frames N` for an exact length. Some settings, including fully wet frozen Delay and unbounded Note Echo, require an explicit end.
+The default render length includes estimated effect tails. `--tail SECONDS` sets how long to render after the last clip or scheduled note. Use `--frames N` for an exact length. Some settings, including fully wet frozen Delay and unbounded Note Echo, require an explicit end.
 
 ## Run the tests
 

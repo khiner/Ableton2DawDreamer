@@ -114,3 +114,25 @@ def checked_tempo(tempo):
     if not math.isfinite(tempo) or tempo <= 0:
         raise ValueError(f"invalid project tempo {tempo}")
     return tempo
+
+
+class Parameter:
+    """A saved knob or switch and its matching Arrangement event type."""
+
+    def __init__(self, path, reader, *bounds):
+        self.path = path
+        self.reader = reader
+        self.bounds = bounds
+
+    def read(self, device):
+        return self.reader(device, self.path, *self.bounds)
+
+
+def automation_targets(parameters):
+    events = {flag: "BoolEvent", integer: "EnumEvent"}
+    return {p.path: (label, events[p.reader]) if p.reader in events else label
+            for label, p in parameters.items()}
+
+
+def read_controls(device, parameters):
+    return {name: p.read(device) for name, p in parameters.items()}

@@ -12,9 +12,10 @@ import soundfile as sf
 
 from . import ROOT, audio_clips, dsp_file, eq8_source, instruments, operator_controllers, operator_oversample, operator_voices, sfizz, shifter_midi
 from . import mix_stems as stem_export
-from .automation import automate, operator_lane_stride
+from .automation import automate, control_values, effect_automation_block, operator_lane_stride
 from .cli import add_render_options, load_json, render_options
 from .midi import UnboundedNoteEcho, apply_midi
+from .resonators_source import tuned_source
 from .routing import enabled_inserts, track_order
 from .tails import effect_latency, effect_tail
 
@@ -51,10 +52,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     estimate_tail = tail is None and frames is None
     tempo = song["tempo"]
     effects = [effect for strip in [*tracks, *returns, main_strip] for _, effect in enabled_inserts(strip)]
-    # DawDreamer samples Faust control lanes at host-block boundaries. A
-    # shorter block keeps moving filter cutoffs and delay times on their lane.
-    automated_inserts = any(effect.get("automation") for effect in effects)
-    host_block = 16 if automated_inserts else 128
+    host_block = effect_automation_block(effects, tempo, rate)
     engine = daw.RenderEngine(rate, host_block)
     engine.set_bpm(tempo)
     graph = []
@@ -118,12 +116,13 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         automate(processor, name, kind, params, automation, tempo=tempo, rate=rate, sample_rate=rate)
         return processor
 
-    def dsp(name, kind, sources, controls, automation=None, added_latency=0, *, shared=None, detector=None):
-        processor = make_effect(engine, name, kind, len(sources), controls, automation)
+    def dsp(name, kind, sources, controls, automation=None, added_latency=0, *,
+            shared=None, detector=None, dsp_source=None):
+        processor = make_effect(engine, name, kind, len(sources), controls, automation, dsp_source=dsp_source)
         output = connect(processor, sources, sources[0].end, added_latency)
         if shared is not None:
             stem_export.watch(*sources, output)
-            shared.append(stem_export.Stage(kind, controls, automation, tuple(sources), output, detector))
+            shared.append(stem_export.Stage(kind, controls, automation, tuple(sources), output, detector, dsp_source))
         return output
 
     taps = {}
@@ -135,6 +134,8 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         source = signal
         tail_seconds = 0.0
         for i, effect in enabled_inserts(track):
+            controls = effect["controls"]
+            lanes = effect.get("automation")
             inputs = [source]
             detector = effect.get("sidechain")
             if detector:
@@ -150,11 +151,13 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 control = playback(name + "-midi", tuning)
                 midi_controls.append((control.processor, tuning))
                 inputs.append(control)
-            source = dsp(name, effect["kind"], inputs, effect["controls"],
-                         effect.get("automation"), effect_latency(effect, rate),
-                         shared=shared, detector=detector["track"] if detector else None)
+            source = dsp(name, effect["kind"], inputs, controls, lanes, effect_latency(effect, rate),
+                         shared=shared, detector=detector["track"] if detector else None,
+                         dsp_source=tuned_source(effect["tuning"]) if "tuning" in effect else None)
             if estimate_tail:
-                if detector and effect["controls"].get("listen") and effect["controls"].get("detector_mix", 1):
+                if (detector and any(control_values(controls, lanes, "listen"))
+                        and any(control_values(controls, lanes, "detector_mix", 1))
+                        and any(control_values(controls, lanes, "detector_gain", 1))):
                     # Listen makes the detector audible, including its own tail.
                     tail_seconds = max(tail_seconds, inputs[1].end - signal.end)
                 tail_seconds += effect_tail(effect, rate)

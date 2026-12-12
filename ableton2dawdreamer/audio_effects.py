@@ -1,6 +1,9 @@
 """Dispatch saved Live audio effects to their device parsers."""
 
-from . import fx_delaylimit, fx_eqshift, temporal, tonal
+from . import fx_delaylimit, fx_eqshift, glue, pedal, resonators, temporal, tonal
+
+_AUTOMATED = {"GlueCompressor": glue, "Pedal": pedal, "Resonator": resonators}
+AUTOMATION = {tag: module.AUTOMATION for tag, module in _AUTOMATED.items()}
 
 _PARSERS = {
     "Delay": temporal.delay,
@@ -20,9 +23,12 @@ _PARSERS = {
     **fx_eqshift.PARSERS,
     "PhaserNew": temporal.flanger,
     "Overdrive": tonal.overdrive,
+    **{tag: module.parse_effect for tag, module in _AUTOMATED.items()},
 }
 
 
-def parse_effect(dev, tempo):
+def parse_effect(dev, tempo, *, automation=None):
     parser = _PARSERS.get(dev.tag)
+    if dev.tag == "GlueCompressor":
+        return parser(dev, tempo, automation=automation)
     return parser(dev, tempo) if parser is not None else None

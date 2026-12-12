@@ -1,0 +1,98 @@
+import("stdfaust.lib");
+
+// Move each filtered sample behind the input phases still to be processed.
+rotate(n) = route(n,n,1,n,par(i,n-1,(i+2,i+1)));
+oneState(1,tick) = tick~_ : !,_;
+oneState(n,tick) = clock~_ : !,si.bus(n) with {
+    clock = seq(phase,n,(tick,si.bus(n-1) : _,rotate(n)));
+};
+rc(phases,hz,highpass) = oneState(phases,tick) with {
+    g = tan(ma.PI*hz/(phases*ma.SR));
+    a = g/(1+g);
+    tick(state,x) = 2*y-state,y+highpass*(x-2*y) with {
+        y = state+a*(x-state);
+    };
+};
+lowpass(phases,hz) = rc(phases,hz,0);
+highpass(phases,hz) = rc(phases,hz,1);
+lowShelf(phases,hz,amount) =
+    si.bus(phases) <: si.bus(phases),(lowpass(phases,hz) : each(phases,*(amount-1))) :> si.bus(phases);
+
+each(phases,fn) = par(i,phases,fn);
+softClip(knee,limit,x) = hardClip(limit,x)/pow(1+pow(d,knee),1/knee) with {
+    magnitude = abs(x)/limit;
+    d = min(magnitude,1/max(1,magnitude));
+};
+hardClip(limit,x) = min(limit,max(-limit,x));
+
+overdrive(phases,gain) = si.bus(phases) <: clean,saturated :> si.bus(phases)
+with {
+    clean = highpass(phases,25.7) : lowpass(phases,3690) : each(phases,*(.536));
+    drive = (4.14+139*gain)*exp(0-.308*gain);
+    saturated = highpass(phases,933/(1+.0844*gain))
+              : lowpass(phases,5360+1077*pow(1-gain,3))
+              : each(phases,*(drive) : softClip(1.567,.1645)) : lowpass(phases,1030);
+};
+
+matchedLP(phases,hz) = oneState(phases,tick) with {
+    c = exp(0-2*ma.PI*hz/(phases*ma.SR));
+    tick(state,x) = y,y with { y = x+c*(state-x); };
+};
+
+distort(phases,gain) = si.bus(phases) <: direct,boost :> si.bus(phases)
+    : lowpass(phases,6546) : each(phases,hardClip(.18216))
+    : highpass(phases,17.6) : matchedLP(phases,6500) : matchedLP(phases,13000)
+with {
+    drive = 2.853+101.12*gain+94.85*gain*gain+641.5*pow(gain,6);
+    direct = lowpass(phases,1397) : each(phases,*(.465+.8935*gain));
+    boost = highpass(phases,997) : each(phases,*(drive) : softClip(2,.4535));
+};
+
+fuzz(phases,gain) = si.bus(phases) <: direct,boost :> si.bus(phases)
+    : oneState(phases,bias) : highpass(phases,47) : lowShelf(phases,535,.551)
+    : lowShelf(phases,14600,4.11)
+with {
+    raw = .701+3.866*gain;
+    drive = exp(4.268*gain-.755*gain*gain);
+    direct = each(phases,*(raw));
+    boost = highpass(phases,145) : each(phases,*(drive-raw) : softClip(1.5,.162+.0932*gain));
+    release = exp(-1/(.004*phases*ma.SR));
+    bias(state,x) = env,softClip(11.55,.062,x-offset) with {
+        env = max(abs(x),state*release);
+        offset = .545*env*env/(env+.00612);
+    };
+};
+
+circuit(phases,mode,gain) = si.bus(phases) <: drive,dist,fz :> si.bus(phases)
+with {
+    drive = overdrive(phases,gain) : each(phases,*(mode==0));
+    dist = distort(phases,gain) : each(phases,*(mode==1));
+    fz = fuzz(phases,gain) : each(phases,*(mode==2));
+};
+
+active = nentry("active",1,0,1,1);
+mode = nentry("mode",0,0,2,1);
+gain = hslider("gain",0,0,1,.0001);
+level = ba.db2linear(hslider("output_db",0,-20,20,.0001));
+bass = hslider("bass",0,-1,1,.0001);
+mid = hslider("mid",0,-1,1,.0001);
+treble = hslider("treble",0,-1,1,.0001);
+midShift = nentry("mid_shift",1,0,2,1);
+sub = checkbox("sub");
+wet = hslider("wet",1,0,1,.0001);
+
+// The tone circuit changes center, width and gain with knob travel.
+adapt(x,half,full) = x*(4*half-full+(2*full-4*half)*abs(x));
+midChoice(low,center,high) = ba.selectn(3,midShift,(low,center,high));
+midHz = midChoice(515,1010,1784)+abs(mid)*midChoice(6.5,35.4,54.8);
+midQ = midChoice(.82,.354,.182)+abs(mid)*midChoice(.622,.27,.142);
+tone = fi.svf.bell(86.39+6*abs(bass),.334+.647*abs(bass),adapt(bass,7.486,13.467))
+     : fi.svf.bell(midHz,midQ,adapt(mid,midChoice(5.008,4.533,4.286),midChoice(7.979,7.206,6.803)))
+     : fi.svf.hs(591+1378*abs(treble),.394+.0565*abs(treble),adapt(treble,7.82,14.751))
+     : fi.svf.ls(320,.487,7.959*sub);
+
+channel(phases, before, after, latency, x) = select2(active,dry,(1-wet)*dry+wet*level*processed)
+with {
+    dry = x@latency;
+    processed = x : before : circuit(phases,mode,gain) : after : tone;
+};

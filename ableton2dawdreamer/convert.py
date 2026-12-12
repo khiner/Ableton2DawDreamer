@@ -17,8 +17,9 @@ import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 
+from . import resonators
 from .audio_clips import append_audio_clip, audio_clip_bounds
-from .audio_effects import parse_effect
+from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, parse_effect
 from .fx_delaylimit import filter_delay_automation
 from .fx_eqshift import shifter_midi_source
 from .live_xml import fixed_tempo, require, value
@@ -44,8 +45,8 @@ CLIP_CONTROLLERS = {
 SFIZZ_CLIP_CONTROLLERS = {PITCH_BEND: "pitch_bend", "opHostChannelPressure": "channel_pressure"}
 
 
-def clip_scale(clip):
-    enabled = value(clip, "IsInKey", "false")
+def clip_scale(clip, *, field="IsInKey"):
+    enabled = value(clip, field, "false")
     if enabled == "false":
         return None
     if enabled != "true":
@@ -60,6 +61,29 @@ def clip_scale(clip):
     if scale_id not in CLIP_SCALES:
         raise ValueError(f"unsupported clip scale ID {scale_id!r}")
     return root, CLIP_SCALES[scale_id]
+
+
+def bind_resonator_scales(effects, live, clips, audio_bounds):
+    scaled = [fx for fx in effects if fx["controls"].get("use_scale")
+              or any(point[1] for point in fx.get("automation", {}).get("use_scale", ()))]
+    if not scaled:
+        return
+    contexts = []
+    for clip in clips:
+        if clip.tag == "MidiClip":
+            start, end = (float(value(clip, field)) for field in ("CurrentStart", "CurrentEnd"))
+        elif clip in audio_bounds:
+            start, end = audio_bounds[clip]
+        else:
+            continue
+        contexts.append((start, end, clip_scale(clip)))
+    fallback = clip_scale(live, field="InKey")
+    lanes = resonators.resonator_scale_lanes(fallback, sorted(contexts, key=lambda c: c[:2]))
+    for effect in scaled:
+        for control, points in lanes.items():
+            effect["controls"][control] = points[0][1]
+            if len(points) > 1:
+                effect.setdefault("automation", {})[control] = points
 
 
 def clip_segments(clip):
@@ -248,13 +272,14 @@ class ConversionError(ValueError):
 
 # Static mappings from saved device parameters to editable renderer controls.
 AUTOMATION_FIELDS = {
+    **DEVICE_AUTOMATION,
     "TrackSendHolder": {"Send": "level"},
     "Mixer": {"Volume": "level", "Pan": "pan"},
     "StereoGain": {"Gain": "level", "Balance": "balance", "StereoWidth": "width"},
-    "Reverb": {"FreezeOn": "freeze"},
+    "Reverb": {"FreezeOn": ("freeze", "BoolEvent")},
     "AutoFilter2": {"Filter_Frequency": "hz", "Filter_Resonance": "resonance"},
     "ChannelEq": {"MidFrequency": "hz", "LowShelfGain": "low", "MidGain": "mid",
-                  "HighShelfGain": "high", "Gain": "level", "HighpassOn": "highpass"},
+                  "HighShelfGain": "high", "Gain": "level", "HighpassOn": ("highpass", "BoolEvent")},
     "Operator": {"Globals/Volume": "opVolume", "Globals/Panorama": "opPan",
                  "Filter/Frequency": "opCutoff", "Filter/Resonance": "opResonance",
                  **{f"Operator.{i}/{field}": f"{control}{i}" for i in range(4)
@@ -265,7 +290,7 @@ AUTOMATION_FIELDS = {
 
 def automation_fields(device):
     if device.tag == "Delay":
-        fields = {"Feedback": "feedback", "DryWet": "wet", "Freeze": "freeze",
+        fields = {"Feedback": "feedback", "DryWet": "wet", "Freeze": ("freeze", "BoolEvent"),
                   "Modulation_AmountTime": "time_amount", "Modulation_AmountFilter": "filter_amount"}
         if value(device, "DelayLine_SyncL") == "false":
             fields["DelayLine_TimeL"] = "seconds"
@@ -276,14 +301,15 @@ def automation_fields(device):
         taps = [i for i in range(1, 4) if value(device, f"On{i}") == "true"]
         fields = {"DryVolume": "dry"}
         for i in taps:
+            suffix = "" if len(taps) == 1 else f"_{i}"
             tap_fields = {"Pan": "pan", "Volume": "level", "Feedback": "feedback"}
             if value(device, f"FilterOn{i}") == "true":
                 tap_fields.update(MidFreq="hz", BandWidth="octaves")
             if value(device, f"DelayTimeSwitch{i}") == "false":
                 tap_fields["DelayTime"] = "milliseconds"
             else:
-                tap_fields.update(BeatDelayEnum="sync_division", BeatDelayOffset="sync_offset")
-            suffix = "" if len(taps) == 1 else f"_{i}"
+                fields[f"BeatDelayEnum{i}"] = ("sync_division" + suffix, "EnumEvent")
+                tap_fields["BeatDelayOffset"] = "sync_offset"
             fields.update({f"{field}{i}": control + suffix for field, control in tap_fields.items()})
         return fields
     return AUTOMATION_FIELDS.get(device.tag, {})
@@ -317,13 +343,11 @@ def automation(track):
         target = value(envelope, "EnvelopeTarget/PointeeId")
         if target not in targets:
             raise ValueError(f"unsupported track automation target {target}")
-        owner, control = targets[target]
-        label = f"{owner.tag}/{control}"
+        owner, binding = targets[target]
+        control, expected = binding if isinstance(binding, tuple) else (binding, "FloatEvent")
         is_filter_delay = owner.tag == "FilterDelay"
-        is_switch = control in ("highpass", "freeze")
-        expected = "BoolEvent" if is_switch else "FloatEvent"
-        if is_filter_delay and control.startswith("sync_division"):
-            expected = "EnumEvent"
+        is_switch = expected == "BoolEvent"
+        label = f"{owner.tag}/{control}"
         is_free_time = is_filter_delay and control.partition("_")[0] == "milliseconds"
         is_operator_feedback = owner.tag == "Operator" and control.startswith("opFeedback")
         points = []
@@ -346,6 +370,8 @@ def automation(track):
             setting = float(raw == "true") if is_switch else float(raw)
             if not math.isfinite(beat) or not math.isfinite(setting):
                 raise ValueError(f"nonfinite automation for {label}")
+            if isinstance(binding, tuple) and expected == "EnumEvent" and not setting.is_integer():
+                raise ValueError(f"invalid enum value {raw} for {label}")
             if is_operator_feedback:
                 setting /= 100
             if is_free_time and not 1 <= setting <= 999:
@@ -428,13 +454,16 @@ def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0,
     name = item["name"]
     is_midi = track.tag == "MidiTrack"
     for device in track.findall(DEVICES + "*"):
-        enabled = value(device, "On", "true") != "false"
+        device_lanes = lanes.get(device)
+        enabled = value(device, "On", "true") != "false" or bool(device_lanes and "active" in device_lanes)
         label = value(device, "UserName", "") or ("Note Echo" if is_stock_note_echo(device) else device.tag)
         before_instrument = is_midi and "instrument" not in item
         try:
-            if (parsed := parse_effect(device, tempo)) is not None:
+            if (parsed := parse_effect(device, tempo, automation=device_lanes)) is not None:
                 if before_instrument:
                     raise ValueError("audio effect before instrument")
+                if device.tag in DEVICE_AUTOMATION and not (device_lanes and "active" in device_lanes):
+                    parsed["controls"].pop("active", None)
                 item["effects"].append(parsed)
             elif not before_instrument:
                 raise ValueError(f"unsupported {device.tag} or device order")
@@ -447,8 +476,8 @@ def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0,
                     raise ValueError(f"unsupported {device.tag} or device order")
                 item["instrument"] = parsed
             parsed.update(name=label, enabled=enabled)
-            if device in lanes:
-                parsed["automation"] = lanes[device]
+            if device_lanes:
+                parsed["automation"] = device_lanes
                 if device.tag == "FilterDelay":
                     filter_delay_automation(device, parsed, tempo)
         except (KeyError, ValueError, OSError) as error:
@@ -456,6 +485,22 @@ def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0,
                 errors.append(f"{name}, {device.tag} [{device.get('Id')}] ({label}): {error}")
     if is_midi and "instrument" not in item and not shifter_source:
         errors.append(f"{name}: missing supported instrument")
+
+
+def detector_tracks(strip):
+    # Keep muted or unrouted source tracks available for pre-fader detection.
+    switched = {value(envelope, "EnvelopeTarget/PointeeId", "") for envelope in
+                strip.findall("AutomationEnvelopes/Envelopes/AutomationEnvelope")
+                if envelope.find('Automation/Events/BoolEvent[@Value="true"]') is not None}
+    for device in strip.findall(DEVICES + "*"):
+        sc = device.find("SideChain")
+        if sc is None:
+            continue
+        target = sc.find("OnOff/AutomationTarget") if device.tag == "GlueCompressor" else None
+        if value(sc, "OnOff", "false") == "true" or (target is not None and target.get("Id") in switched):
+            route = value(sc, "RoutedInput/Routable/Target", "").split("/")
+            if len(route) == 3 and route[1].startswith("Track."):
+                yield route[1][6:]
 
 
 def _clip_error(track_name, clip, error):
@@ -482,7 +527,7 @@ def parse(path, *, asset_root=None):
         raise ConversionError(f"{value(main, 'Name/EffectiveName', main.tag)}: {error}") from error
     global_groove = float(value(main, MIXER + "/GlobalGrooveAmount", "0"))
     tracks = list(saved_tracks)
-    detector_ids = set()
+    detector_ids = {source for strip in [*tracks, main] for source in detector_tracks(strip)}
     shifter_sources = set()
     for strip in [*tracks, main]:
         for shifter in strip.findall(DEVICES + "Shifter"):
@@ -492,16 +537,13 @@ def parse(path, *, asset_root=None):
             except ValueError:
                 # The owning strip reports invalid device settings in read_devices.
                 pass
-        for sc in strip.findall(DEVICES + "*/SideChain"):
-            if value(sc, "OnOff", "false") == "true":
-                route = value(sc, "RoutedInput/Routable/Target", "").split("/")
-                if len(route) == 3 and route[1].startswith("Track."):
-                    detector_ids.add(route[1][6:])
     track_names = {t.get("Id"): value(t, "Name/EffectiveName", t.tag) for t in tracks}
     audio_track_ids = {"MidiTrack" + t.get("Id", ""): "AudioTrack" + t.get("Id", "")
                        for t in tracks if t.tag == "AudioTrack"}
     returns = [t for t in tracks if t.tag == "ReturnTrack"]
     song = {"tempo": tempo, "end": 0, "tracks": [], "returns": []}
+    tuning_system = live.find("TuningSystems/TuningSystem")
+    tuning = None
     errors = []
     active_returns = set()
     if len(track_names) != len(tracks):
@@ -581,6 +623,14 @@ def parse(path, *, asset_root=None):
                 if "sidechain" in effect:
                     detector = effect["sidechain"]
                     detector["track"] = audio_track_ids.get(detector["track"], detector["track"])
+            resonant_effects = [fx for fx in item["effects"] if fx["kind"] == "resonators"]
+            if resonant_effects and tuning_system is not None:
+                if tuning is None:
+                    tuning = resonators.resonator_tuning(tuning_system)
+                for effect in resonant_effects:
+                    effect["tuning"] = tuning
+            elif resonant_effects:
+                bind_resonator_scales(resonant_effects, live, clips, audio_bounds)
             if not kind or not clips:
                 continue
             include_scale = is_midi and any(device["enabled"] and device.get("use_current_scale")

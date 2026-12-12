@@ -2,11 +2,13 @@
 
 import cmath
 import math
+from functools import partial
 from itertools import product
 
 import numpy as np
 
 from . import eq8_source
+from .automation import control_values
 
 
 # Q curves measured from EQ Eight and Auto Filter. test_filter_curves checks
@@ -182,6 +184,57 @@ def _filter_delay_tail(c, rate, lanes, suffix):
     return taps * frames / rate
 
 
+def _degree_note(root, mask, degree):
+    intervals = [pc for pc in range(12) if int(mask) & (1 << pc)]
+    octave, step = divmod(math.floor(degree), len(intervals))
+    next_interval = intervals[step + 1] if step + 1 < len(intervals) else 12
+    return 48 + root + 12*octave + intervals[step] + (degree % 1)*(next_interval - intervals[step])
+
+
+def _resonators_tail(values, rate, tuning):
+    if not any(values("wet", .5)):
+        return 0.0
+    root = min(values("scale_root"))
+    masks = set(values("scale_mask"))
+    scale_states = tuple(values("use_scale"))
+    keys = tuple(values("note", 48))
+    low, high = min(keys), max(keys)
+    degree = min(values("note_degree"))
+    pitches = []
+    for voice in range(1, 6):
+        if not any(values(f"on{voice}")) or not any(values(f"gain{voice}", 1)):
+            continue
+        tune = min(values(f"tune{voice}")) / 100
+        offsets = tuple(values(f"pitch{voice}")) if voice > 1 else (0,)
+        if tuning:
+            notes = tuning["pitches"]
+            first = tuning["first"]
+            start = max(0, min(len(notes) - 1, math.floor(low + min(offsets)) - first))
+            end = max(0, min(len(notes) - 1, math.ceil(high + max(offsets)) - first))
+            pitches.append(min(notes[start:end + 1]) + tune)
+            continue
+        if any(scale_states):
+            steps = min(values(f"pitch_degree{voice}")) if voice > 1 else 0
+            pitches.extend(_degree_note(root, mask, degree + steps) + tune for mask in masks if mask)
+        if not all(scale_states) or 0 in masks:
+            pitches.append(low + min(offsets) + tune)
+    if not pitches:
+        return 0.0
+    minimum = 69 + 12 * math.log2(rate / (16384 * 440))
+    key = min(109, max(minimum, min(pitches)))
+    hz = 440 * 2 ** ((key - 69) / 12)
+    decay = max(values("decay", 50)) / 100
+    t60 = max(3.6 if constant else 2.77 * math.sqrt(233.0819 / hz)
+              for constant in values("constant")) * decay**2 * (1 + 1.17 * math.exp(-decay / .093))
+    prefilter = (_butterworth_frames(rate, min(values("filter_hz", 500)), 2) / rate
+                 if any(values("filter_on")) else 0)
+    damping = math.exp(2.65 + .045 * max(0, 54 - key))
+    poles = sum(_pole_frames(1 - 2 / (1 + 2*samples)) for samples in (damping, .113*damping))
+    # Two periods cover the read head and feedback delay. Budget 120 dB
+    # of decay from the longest possible pole, including parameter lanes.
+    return prefilter + 2 / hz + 2*t60 + (_one_pole_frames(rate, 297) + poles) / rate
+
+
 def effect_latency(effect, rate):
     """Intrinsic processor latency in frames, for host delay compensation."""
     if not effect.get("enabled", True):
@@ -189,6 +242,10 @@ def effect_latency(effect, rate):
     kind = effect["kind"]
     if kind == "eq8_os" or (kind == "saturator" and effect["controls"].get("hq")):
         return 16
+    if kind.startswith("glue") and kind.endswith("_os"):
+        return 32
+    if kind == "pedal_hq":
+        return 64
     if kind in ("compressor", "compressor_sidechain", "gate", "gate_sidechain"):
         return round(rate * effect["controls"].get("lookahead_ms", 0) / 1000)
     if kind == "limiter":
@@ -204,6 +261,21 @@ def effect_tail(effect, rate):
         return 0.0
     c = effect.get("controls", {})
     lanes = effect.get("automation", {})
+    values = partial(control_values, c, lanes)
+    if kind in ("pedal", "pedal_hq"):
+        return .55 if any(values("wet", 1)) else 0.0
+    if kind == "resonators":
+        return _resonators_tail(values, rate, effect.get("tuning"))
+    if kind.startswith("glue"):
+        frames = 31 if kind.endswith("_os") else 0
+        if not any(values("listen")) or not any(values("detector_eq")):
+            return frames / rate
+        frequencies = tuple(values("detector_hz", 200))
+        q = max(2, *values("detector_q", 2**-.5))
+        db = max(map(abs, values("detector_db")))
+        frames += max(_svf_frames(rate, hz, q, mode, gain) for hz in (min(frequencies), max(frequencies))
+                      for mode in {1, 2, 3, 4, 5, 6} for gain in (-db, db))
+        return frames / rate
     if kind == "overdrive":
         if not c["mix"]:
             return 0.0

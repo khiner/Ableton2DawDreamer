@@ -1,0 +1,12 @@
+import("stdfaust.lib");
+
+// Half-band interpolation: the even phase is a pure delay.
+oddFir(x) = sum(k,16,coeff(k)*(x@(15-k)+x@(16+k))) with {
+    coeff(k) = ba.selectn(16,k,(0.6340470426, -0.2045990176, 0.1150026108, -0.0744143600,
+        0.0506416569, -0.0349589528, 0.0240113870, -0.0162013088,
+        0.0106310664, -0.0067187194, 0.0040460757, -0.0022908256,
+        0.0011959477, -0.0005578873, 0.0002191227, -0.0000619044));
+};
+
+upsample(x) = x@16,oddFir(x);
+downsample(even, odd) = .5*(even@16+oddFir(odd)');
