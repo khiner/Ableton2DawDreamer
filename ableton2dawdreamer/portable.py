@@ -7,6 +7,7 @@ import re
 
 from .convert import parse, project_output, write_json
 from .runtime.cli import render_settings
+from .runtime.racks import strips
 from .sample_assets import project_root
 
 
@@ -29,8 +30,9 @@ def _asset_fields(song):
     for track in song["tracks"]:
         for clip in track.get("audio_clips", ()):
             yield clip, "sample"
-        if "instrument" in track:
-            yield from instrument_fields(track["instrument"])
+        for strip in strips(track):
+            if "instrument" in strip:
+                yield from instrument_fields(strip["instrument"])
 
 
 def _resolve(path):

@@ -1,0 +1,52 @@
+import("stdfaust.lib");
+bypass = library("effect_bypass.lib");
+
+active = nentry("active",1,0,1,1);
+mode = nentry("mode",0,0,2,1);
+drive = ba.db2linear(hslider("drive_db",0,-15,15,.001));
+level = ba.db2linear(hslider("output_db",0,-15,15,.001));
+bias = hslider("bias",0,0,1,.00001);
+envelope = hslider("envelope",0,-3,3,.00001);
+attack = hslider("attack_ms",5,1,400,.001)*.001;
+release = hslider("release_ms",35,1,1500,.001)*.001;
+tone = hslider("tone",0,-1,1,.00001);
+wet = hslider("wet",1,0,1,.00001);
+
+// A and C share a rounded knee. B folds back on the positive side.
+knee(width,x) = min(0,x+width) + width*(.5*u - .5*u*u + .125*u*u*u*u - .125)
+with {
+    u = min(1,max(-1,x/width));
+};
+tubeB(x) = min(0,x+.2) + (1-z)*(1-z)*(-.2+z*(.8-.24*z))
+with {
+    z = min(1,max(0,(x+.2)/1.2));
+};
+curve(x) = ba.selectn(3,mode,(knee(.2,x),tubeB(x),knee(1,x)));
+
+// Four shelving sections tilt the spectrum before clipping. The reciprocal
+// filter restores the original response wherever the tube is linear.
+tilt(amount) = shelf(8.1) : shelf(197.7) : shelf(upper) : shelf(nearNyquist)
+with {
+    upper = 7545 + (48000-ma.SR)*.457;
+    nearNyquist = .5*ma.SR - (1163 - (48000-ma.SR)*.11);
+    gain = ba.db2linear(3.75*amount);
+    shelf(hz) = fi.tf1((gain+g)*scale,(g-gain)*scale,(gain*g-1)*scale)
+    with {
+        g = tan(ma.PI*hz/ma.SR);
+        scale = 1/(1+g*gain);
+    };
+};
+dcBlock = seq(i,2,fi.zero(1) : fi.pole(1-44.1/ma.SR));
+
+channel(shape,latency,x) = (1-blend)*dry+blend*mixed
+with {
+    dry = x@latency;
+    blend = bypass.wetMix(active,latency);
+    mixed = (1-wet)*dry+wet*level*processed;
+    colored = tilt(0-tone,x);
+    detected = si.onePoleSwitching(attack,release,abs(colored));
+    resting = 1.3*(bias-.5);
+    position = resting+envelope*detected;
+    response(s) = curve(resting)-curve(position-s);
+    processed = tilt(tone,shape(response,colored*drive)/drive) : dcBlock;
+};

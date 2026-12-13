@@ -1,0 +1,11 @@
+import("stdfaust.lib");
+
+// Start at the saved switch position, then ramp from the previous value.
+sweep(state,seconds) = update ~ _ with {
+    step = 1.0/max(1,int(seconds*ma.SR+.5));
+    update(prev) = ba.if(ba.time==0,state,max(0,min(1,prev+step*(2*state'-1))));
+};
+
+wetMix(active,latency) = .5*(1-cos(ma.PI*sweep(aligned,.001))) with {
+    aligned = select2(ba.time<latency,active@latency,ba.sAndH(ba.time==0,active));
+};

@@ -1,12 +1,8 @@
 import("stdfaust.lib");
 
-// Move each filtered sample behind the input phases still to be processed.
-rotate(n) = route(n,n,1,n,par(i,n-1,(i+2,i+1)));
-oneState(1,tick) = tick~_ : !,_;
-oneState(n,tick) = clock~_ : !,si.bus(n) with {
-    clock = seq(phase,n,(tick,si.bus(n-1) : _,rotate(n)));
-};
-rc(phases,hz,highpass) = oneState(phases,tick) with {
+poly = library("polyphase.lib");
+
+rc(phases,hz,highpass) = poly.filter(phases,1,tick) with {
     g = tan(ma.PI*hz/(phases*ma.SR));
     a = g/(1+g);
     tick(state,x) = 2*y-state,y+highpass*(x-2*y) with {
@@ -34,7 +30,7 @@ with {
               : each(phases,*(drive) : softClip(1.567,.1645)) : lowpass(phases,1030);
 };
 
-matchedLP(phases,hz) = oneState(phases,tick) with {
+matchedLP(phases,hz) = poly.filter(phases,1,tick) with {
     c = exp(0-2*ma.PI*hz/(phases*ma.SR));
     tick(state,x) = y,y with { y = x+c*(state-x); };
 };
@@ -49,7 +45,7 @@ with {
 };
 
 fuzz(phases,gain) = si.bus(phases) <: direct,boost :> si.bus(phases)
-    : oneState(phases,bias) : highpass(phases,47) : lowShelf(phases,535,.551)
+    : poly.filter(phases,1,bias) : highpass(phases,47) : lowShelf(phases,535,.551)
     : lowShelf(phases,14600,4.11)
 with {
     raw = .701+3.866*gain;

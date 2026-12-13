@@ -247,7 +247,7 @@ class SfizzMidiTests(unittest.TestCase):
         clip = track.find(".//MidiClip")
         stock = clip_controller_lanes(track, clip)
         item = {"instrument": {"kind": "sfizz"}}
-        add_controller_lanes(item, track, clip, 120)
+        add_controller_lanes(item, track, clip)
         lanes = item["instrument"]["midi_controllers"]
         self.assertEqual(lanes, {"pitch_bend": stock["opHostPitchBend"],
                                  "channel_pressure": stock["opHostChannelPressure"], "cc1": stock["opHostModWheel"]})
@@ -272,7 +272,7 @@ class SfizzMidiTests(unittest.TestCase):
             for beat, level in [(0, first), (0.5, first), (0.5, second)]:
                 ET.SubElement(events, "FloatEvent", Time=str(beat), Value=str(level))
         item = {"instrument": {"kind": "sfizz"}}
-        add_controller_lanes(item, track, clip, 120)
+        add_controller_lanes(item, track, clip)
         lanes = item["instrument"]["midi_controllers"]
         self.assertEqual(set(lanes), {"pitch_bend", "cc1", "cc4", "cc24", "cc64", "cc119"})
         self.assertEqual(lanes["cc64"][:7], [[3, 1], [3.25, 1], [3.25, 0], [3.75, 0],
@@ -288,7 +288,7 @@ class SfizzMidiTests(unittest.TestCase):
         for reserved in (622, 630):
             target.set("Value", str(reserved))
             with self.assertRaisesRegex(ValueError, "unsupported clip envelope target"):
-                add_controller_lanes(item, track, clip, 120)
+                add_controller_lanes(item, track, clip)
         for label in ("cc120", "cc127", "cc131"):
             with self.assertRaisesRegex(ValueError, f"unsupported sfizz MIDI controller {label}"):
                 controller_events({label: [[0, 1]]}, 120, 48000)

@@ -1,5 +1,7 @@
 import("stdfaust.lib");
 halfband = library("oversample2.lib");
+poly = library("polyphase.lib");
+bypass = library("effect_bypass.lib");
 
 active = nentry("active",1,0,1,1);
 threshold = hslider("threshold_db",0,-40,0,.001);
@@ -24,17 +26,12 @@ detectorHz = hslider("detector_hz",200,30,15000,.001);
 detectorQ = hslider("detector_q",.70710678,.1,12,.0001);
 detectorDb = hslider("detector_db",0,-15,15,.001);
 
-sweep(state,seconds) = update ~ _ with {
-    step = 1.0/max(1,int(seconds*ma.SR+.5));
-    update(prev) = ba.if(ba.time==0,state,max(0,min(1,prev+step*(2*state'-1))));
-};
-
-activeWeight = .5-.5*cos(ma.PI*sweep(active,.001));
+activeWeight = bypass.wetMix(active,0);
 running = active | (activeWeight > 0);
 
 key(program,external) = dry*program + wetKey*external with {
     angle = ma.PI*detectorMix/2;
-    extent = sweep(checkbox("detector_external"),.0015);
+    extent = bypass.sweep(checkbox("detector_external"),.0015);
     fade = extent*extent*(3-2*extent);
     internalGain = ba.if(detectorMix == 1,0,cos(angle));
     dry = 1-fade+fade*internalGain;
@@ -55,11 +52,8 @@ eqTick(rate,delay,prevS,prevT,x) = enabled*(2*v-s),enabled*(2*w-t),ba.if(enabled
         w, v, x-k*v-w));
 };
 
-eqNative = (eqTick(ma.SR,0) ~ (_,_)) : !,!,_;
-eqOS = (ticks ~ (_,_)) : !,!,_,_ with {
-    tick = eqTick(2*ma.SR,16);
-    ticks = tick,_ : _,_,ro.cross(2) : tick,_ : _,_,ro.cross(2);
-};
+eqNative = poly.filter(1,2,eqTick(ma.SR,0));
+eqOS = poly.filter(2,2,eqTick(2*ma.SR,16));
 
 target(level) = min(max(0,cap),slope*shape) with {
     cap = range-.91*(1-exp(-2.3*range));

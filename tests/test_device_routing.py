@@ -12,7 +12,7 @@ import numpy as np
 import soundfile as sf
 
 from ableton2dawdreamer.runtime.automation import automate, effect_automation_block
-from ableton2dawdreamer.runtime.render import render
+from ableton2dawdreamer.runtime.render import erosion_clocks, render
 from tests.live_set_xml import envelope, insert, read, save, set_value
 from tests.test_mix_stems import strip
 from tests.test_render import ROOT, convert_cli, render_cli
@@ -38,28 +38,50 @@ def audio_track(folder, name, rate, signal, *, muted=False):
 
 
 class DeviceRoutingTests(unittest.TestCase):
+    def check_auto_tail(self, song, folder, rate):
+        render(song, folder / "auto.wav", rate)
+        automatic = sf.read(folder / "auto.wav")[0]
+        render(song, folder / "extended.wav", rate, frames=len(automatic) + rate)
+        extended = sf.read(folder / "extended.wav")[0]
+        np.testing.assert_array_equal(automatic, extended[:len(automatic)])
+        self.assertLess(np.abs(extended[len(automatic):]).max(), 1e-6)
+        return automatic
+
+    def control_probe(self, rate, effects, dsp, frames, block=None):
+        tempo = 60 * rate / 64
+        host = daw.RenderEngine(rate, block or effect_automation_block(effects, tempo, rate))
+        processor = host.make_faust_processor("probe")
+        processor.set_dsp_string(dsp)
+        params = {p["label"]: p for p in processor.get_parameters_description()}
+        for effect in effects:
+            automate(processor, "probe", effect["kind"], params, effect["automation"],
+                     tempo=tempo, rate=rate, sample_rate=rate)
+        self.assertTrue(host.load_graph([(processor, [])]))
+        self.assertTrue(host.render((frames+1)/rate))
+        return host.get_audio()[:, :frames]
+
     def test_enum_and_scale_automation_holds_both_channels_until_the_knot(self):
         for rate in (44100, 48000):
             with self.subTest(rate=rate):
-                tempo = 60*rate/64
                 lanes = dict(scale_root=[[0, 2], [31/64, 9]], scale_mask=[[0, 2741], [47/64, 1453]])
                 mode = {"mode": [[0, 0], [63/64, 2]]}
                 effects = [dict(kind=kind, automation=points) for kind, points in
                            (("resonators", lanes), ("pedal_hq", mode))]
-                host = daw.RenderEngine(rate, effect_automation_block(effects, tempo, rate))
-                p = host.make_faust_processor("steps")
-                p.set_dsp_string('process = nentry("scale_root",0,0,11,1), nentry("scale_mask",0,0,4095,1), '
-                                 'nentry("mode",0,0,2,1);')
-                params = {parameter["label"]: parameter for parameter in p.get_parameters_description()}
-                for effect in effects:
-                    automate(p, "steps", effect["kind"], params, effect["automation"],
-                             tempo=tempo, rate=rate, sample_rate=rate)
-                self.assertTrue(host.load_graph([(p, [])]))
-                self.assertTrue(host.render(81/rate))
-                audio = host.get_audio()[:, :80]
+                audio = self.control_probe(rate, effects,
+                    'process = nentry("scale_root",0,0,11,1), nentry("scale_mask",0,0,4095,1), '
+                    'nentry("mode",0,0,2,1);', 80)
                 np.testing.assert_array_equal(audio[0], np.repeat([2, 9], [31, 49]))
                 np.testing.assert_array_equal(audio[1], np.repeat([2741, 1453], [47, 33]))
                 np.testing.assert_array_equal(audio[2], np.repeat([0, 2], [63, 17]))
+
+    def test_drum_buss_damping_automation_uses_geometric_midpoint(self):
+        for rate in (44100, 48000):
+            with self.subTest(rate=rate):
+                effect = dict(kind="drum_buss", automation={"damp_hz": [[0, 500], [1, 20000]]})
+                audio = self.control_probe(rate, [effect], 'process = hslider("damp_hz",500,500,20000,.001);',
+                                           65, block=1)
+                np.testing.assert_allclose(audio[0, [0, 32, 64]], [500, np.sqrt(500*20000), 20000],
+                                           atol=.001, rtol=0)
 
     def test_automated_combined_bus_and_detector_in_moved_project(self):
         tree = read(ROOT / "examples/Sine Send.als")
@@ -201,16 +223,109 @@ class DeviceRoutingTests(unittest.TestCase):
                         **{f"on{i}": int(i == 2) for i in range(1, 6)}),
                         tuning=dict(first=-12, pitches=list(range(-24, 97))))]
                     song = dict(tempo=120, end=0, tracks=[track], returns=[], main=main)
-                    render(song, folder / "auto.wav", rate)
-                    automatic = sf.read(folder / "auto.wav")[0]
+                    automatic = self.check_auto_tail(song, folder, rate)
                     self.assertGreater(np.abs(automatic[:, 0]).max(), .01)
                     np.testing.assert_array_equal(automatic[:, 1], 0)
-                    render(song, folder / "extended.wav", rate, frames=len(automatic) + rate)
-                    extended = sf.read(folder / "extended.wav")[0]
-                    np.testing.assert_array_equal(automatic, extended[:len(automatic)])
-                    self.assertLess(np.abs(extended[len(automatic):]).max(), 1e-6)
 
-    def test_pedal_hq_dry_aligns_with_parallel_input(self):
+    def test_automated_drum_buss_tube_erosion_return(self):
+        tree = read(ROOT / "examples/Sine Send.als")
+        shared = tree.find("LiveSet/Tracks/ReturnTrack")
+        shared.find("DeviceChain/DeviceChain/Devices").clear()
+        drum = insert(shared, "DrumBuss", dict(On=False, EnableCompression=False, DriveAmount=.23,
+                      DriveType=0, CrunchAmount=.11, DampingFrequency=8000, TransientShaping=.2,
+                      BoomFrequency=51, BoomAmount=.24, BoomDecay=.65, BoomAudition=False,
+                      InputTrim=.8, OutputGain=.7, DryWet=.68))
+        tube = insert(shared, "Tube", dict(On=False, Type=0, PreDrive=3, PostDrive=-2, Bias=.28, AutoBias=1,
+                      AutoBiasAttack=5, AutoBiasRelease=35, Tone=.3, DryWet=.58, Oversampling=1))
+        erosion = insert(shared, "Erosion2", dict(On=False, Amount=.45, Frequency=2700, FilterWidth=.7,
+                         NoiseBlend=1, StereoWidth=.8))
+        for target, device in enumerate((drum, tube, erosion), 80001):
+            envelope(shared, device, "On", target, "BoolEvent", [(-1, False), (.611, True), (2.41, False), (3, True)])
+        envelope(shared, drum, "InputTrim", 80004, "FloatEvent", [(-1, .8), (.8, .8), (4, .45)])
+        envelope(shared, tube, "Type", 80005, "EnumEvent", [(-1, 0), (2.1, 2)])
+        envelope(shared, erosion, "Frequency", 80006, "FloatEvent", [(-1, 2700), (4, 8100)])
+
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            project, song = moved_project(folder, tree)
+            effects = song["returns"][0]["effects"]
+            self.assertEqual([fx["kind"] for fx in effects], ["drum_buss", "dynamic_tube_hq", "erosion"])
+            for effect, label in zip(effects, ("trim", "mode", "frequency_hz"), strict=True):
+                self.assertTrue(effect["enabled"])
+                self.assertEqual(set(effect["automation"]), {"active", label})
+            for rate in (44100, 48000):
+                with self.subTest(rate=rate):
+                    output, taps, parts = folder / "mix.wav", folder / f"taps-{rate}", folder / f"parts-{rate}"
+                    render_cli(project, output, rate, "--stems", taps, "--mix-stems", parts, cwd=folder)
+                    audio = sf.read(output)[0]
+                    returned = sf.read(taps / (song["returns"][0]["id"] + ".wav"))[0]
+                    stems = [sf.read(parts / (track["id"] + ".wav"))[0] for track in song["tracks"]]
+                    self.assertGreater(np.max(abs(returned)), .005)
+                    np.testing.assert_allclose(sum(stems), audio, atol=1e-5, rtol=2e-5)
+                    render_cli(project, folder / "repeat.wav", rate, cwd=folder)
+                    np.testing.assert_array_equal(audio, sf.read(folder / "repeat.wav")[0])
+
+    def test_low_drum_buss_audition_tail_matches_an_extended_render(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            for rate in (44100, 48000):
+                with self.subTest(rate=rate):
+                    frames = round(.15 * rate)
+                    signal = .6 * np.sin(2*np.pi*30*np.arange(frames)/rate) * np.hanning(frames)
+                    track = audio_track(folder, "boom", rate, signal)
+                    track["effects"] = [dict(kind="drum_buss", controls=dict(boom=1, boom_hz=30, decay=1,
+                                                                           audition=1, wet=1))]
+                    song = dict(tempo=120, end=0, tracks=[track], returns=[], main=strip("Main"))
+                    automatic = self.check_auto_tail(song, folder, rate)
+                    self.assertGreater(np.abs(automatic[frames:]).max(), .001)
+
+    def test_erosion_zero_amount_and_bypass_with_latency_compensation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            for rate in (44100, 48000):
+                with self.subTest(rate=rate):
+                    signal = np.zeros((384, 2))
+                    signal[[47, 155, 173, 193, 213, 283], :] = [.4, -.6]
+                    track = audio_track(folder, "impulses", rate, signal)
+                    song = dict(tempo=120, end=0, tracks=[track], returns=[], main=strip("Main"))
+
+                    def run(*effects):
+                        track["effects"] = effects
+                        output = folder / "mix.wav"
+                        render(song, output, rate, frames=len(signal))
+                        return sf.read(output)[0]
+
+                    erosion = dict(kind="erosion", controls=dict(amount=0))
+                    dry = run()
+                    np.testing.assert_array_equal(run(dict(erosion, enabled=False)), dry)
+                    np.testing.assert_array_equal(run(dict(erosion, controls=dict(amount=0, active=0))), dry)
+                    expected = dry if rate == 48000 else sum(weight * np.roll(dry, delay, axis=0) for delay, weight in
+                                                           zip((-1, 0, 1, 2), (-.064, .912, .168, -.016)))
+                    np.testing.assert_allclose(run(erosion), expected, atol=5e-6, rtol=0)
+
+                    erosion["automation"] = {"active": [[0, 0], [2*181/rate, 1]]}
+                    aligned = run(erosion)
+                    np.testing.assert_array_equal(aligned[:181], dry[:181])
+                    if rate == 44100:
+                        self.assertGreater(np.max(abs(aligned[200:240] - dry[200:240])), .001)
+                    pedal = dict(kind="pedal_hq", controls=dict(wet=0))
+                    np.testing.assert_array_equal(run(pedal, erosion), aligned)
+
+    def test_silent_mixer_paths_do_not_reset_the_main_erosion_clock(self):
+        silent = [[0, 0], [8, 0]]
+        source = strip("source") | dict(audio_clips=[dict(start=5, end=6)])
+        send = strip("send", direct=False) | dict(audio_clips=[dict(start=2, end=7)], sends={"muted": .8, "return": .8},
+                                                  send_automation={"return": silent})
+        muted_track = strip("muted-track") | dict(audio_clips=[dict(start=1, end=7)], automation={"level": silent})
+        tracks = [source, send, muted_track]
+        schedules = {track["id"]: (track, []) for track in tracks}
+        for muted in (strip("muted", level=0), strip("muted") | {"automation": {"level": silent}}):
+            clocks = dict(erosion_clocks(schedules, tracks, [muted, strip("return")], strip("main"), 100))
+            self.assertNotIn("return", clocks)
+            self.assertEqual(clocks["muted"], [[0, 0], [2, 1]])
+            self.assertEqual(clocks["main"], [[0, 0], [5, 1]])
+
+    def test_hq_dry_aligns_with_parallel_input(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             for rate in (44100, 48000):
@@ -220,12 +335,14 @@ class DeviceRoutingTests(unittest.TestCase):
                         signal = np.zeros((192, 2))
                         signal[79, channel] = .625
                         tracks.append(audio_track(folder, name, rate, signal))
-                    tracks[1]["effects"] = [dict(kind="pedal_hq", controls=dict(wet=0))]
                     song = dict(tempo=120, end=0, tracks=tracks, returns=[], main=strip("Main"))
                     output = folder / "aligned.wav"
-                    render(song, output, rate, frames=192)
                     expected = np.zeros((192, 2))
                     expected[79] = .625
-                    audio = sf.read(output)[0]
-                    np.testing.assert_array_equal(np.nonzero(audio), np.nonzero(expected))
-                    np.testing.assert_allclose(audio, expected, atol=2e-7, rtol=0)
+                    for kind in ("pedal_hq", "dynamic_tube_hq"):
+                        with self.subTest(kind=kind):
+                            tracks[1]["effects"] = [dict(kind=kind, controls=dict(wet=0))]
+                            render(song, output, rate, frames=192)
+                            audio = sf.read(output)[0]
+                            np.testing.assert_array_equal(np.nonzero(audio), np.nonzero(expected))
+                            np.testing.assert_allclose(audio, expected, atol=2e-7, rtol=0)

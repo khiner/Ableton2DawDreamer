@@ -17,14 +17,15 @@ import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 
-from . import resonators
+from . import racks, resonators
+from .runtime.racks import instruments as rack_instruments, post_fx, strips as rack_strips
 from .audio_clips import append_audio_clip, audio_clip_bounds
 from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, parse_effect
 from .fx_delaylimit import filter_delay_automation
 from .fx_eqshift import shifter_midi_source
 from .live_xml import fixed_tempo, require, value
 from .runtime.instruments import validate_instrument_notes
-from .runtime.midi import UnboundedNoteEcho, apply_midi
+from .runtime.midi import UnboundedNoteEcho
 from .runtime.routing import track_order
 from .instruments import parse_instrument
 from .operator_oscillators import parse_operator_fm
@@ -171,30 +172,33 @@ def _append_controller_lane(lanes, key, points, *, zero_at_start=True):
     lane.extend(points)
 
 
-def add_controller_lanes(item, track, clip, tempo, *, shifter_source=False):
-    instrument = item.get("instrument", {})
-    is_sfizz = instrument.get("kind") == "sfizz"
-    if is_sfizz and any(value(clip, field, "-1") != "-1"
-                        for field in ("BankSelectCoarse", "BankSelectFine", "ProgramChange")):
+def add_controller_lanes(item, track, clip, *, shifter_source=False):
+    # Controller messages reach each instrument, independently of note zones.
+    patches = list(rack_instruments(rack_strips(item)))
+    kinds = {patch["kind"] for patch in patches}
+    if "sfizz" in kinds and any(value(clip, field, "-1") != "-1"
+                                for field in ("BankSelectCoarse", "BankSelectFine", "ProgramChange")):
         raise ValueError("sfizz clip MIDI bank and program changes are unsupported")
-    lanes = clip_controller_lanes(track, clip, sfizz=is_sfizz)
+    lanes = clip_controller_lanes(track, clip, sfizz=kinds == {"sfizz"})
     if shifter_source and PITCH_BEND in lanes:
         _append_controller_lane(item.setdefault("midi_controllers", {}), "bend", lanes[PITCH_BEND])
     if not lanes:
         return
-    if is_sfizz:
+    if not patches and not (shifter_source and lanes.keys() <= {PITCH_BEND}):
+        raise ValueError("clip MIDI controllers require a supported instrument")
+    for patch in patches:
+        bind_controller_lanes(patch, lanes)
+
+
+def bind_controller_lanes(instrument, lanes):
+    kind = instrument["kind"]
+    if kind == "sfizz":
         controllers = instrument.setdefault("midi_controllers", {})
         for key, points in lanes.items():
             _append_controller_lane(controllers, SFIZZ_CLIP_CONTROLLERS.get(key, key), points, zero_at_start=False)
         return
-    if instrument.get("kind") == "operator":
-        op = track.find(DEVICES + "Operator")
-        instrument.update(parse_operator_fm(op, tempo))
-    kind = instrument.get("kind")
     if kind not in ("operator_fm", "drift"):
-        if shifter_source and not instrument and lanes.keys() <= {PITCH_BEND}:
-            return
-        raise ValueError("clip MIDI controllers require a supported Operator or Drift patch")
+        raise ValueError(f"unsupported clip MIDI controllers for {kind}")
     controls = instrument["controls"]
     for key, points in lanes.items():
         _, source, drift_source = CLIP_CONTROLLERS[key]
@@ -274,6 +278,7 @@ class ConversionError(ValueError):
 AUTOMATION_FIELDS = {
     **DEVICE_AUTOMATION,
     "TrackSendHolder": {"Send": "level"},
+    "MixerDevice": {"Volume": "level", "Panorama": "pan"},
     "Mixer": {"Volume": "level", "Pan": "pan"},
     "StereoGain": {"Gain": "level", "Balance": "balance", "StereoWidth": "width"},
     "Reverb": {"FreezeOn": ("freeze", "BoolEvent")},
@@ -315,12 +320,20 @@ def automation_fields(device):
     return AUTOMATION_FIELDS.get(device.tag, {})
 
 
+def device_owners(track):
+    for device in track.findall(DEVICES + "*"):
+        yield device
+        if device.tag in racks.RACKS:
+            yield from device.iterfind(".//Devices/*")
+            yield from device.iterfind(".//MixerDevice")
+
+
 def automation(track):
     """Bind arrangement envelopes by their saved automation target IDs."""
     targets = {}
     note_echo_targets = set()
     lanes = {}
-    for owner in [*track.findall(MIXER), *track.findall(SEND_HOLDERS), *track.findall(DEVICES + "*")]:
+    for owner in [*track.findall(MIXER), *track.findall(SEND_HOLDERS), *device_owners(track)]:
         if is_stock_note_echo(owner):
             device_targets = owner.findall("On/AutomationTarget")
             if value(owner, "On", "true") == "true":
@@ -450,10 +463,17 @@ def read_mixer(track, name, lanes):
 
 
 def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0,
-                 shifter_source=False, asset_root=None):
+                 shifter_source=False, asset_root=None, clip_envelopes=False):
     name = item["name"]
-    is_midi = track.tag == "MidiTrack"
-    for device in track.findall(DEVICES + "*"):
+    is_midi = "midi" in item
+    devices = {"InstrumentBranch": racks.BRANCH_DEVICES, "DrumBranch": racks.BRANCH_DEVICES,
+               "ReturnBranch": racks.RETURN_DEVICES}.get(track.tag, DEVICES)
+
+    def read_chain(branch, chain):
+        read_devices(branch, chain, path, tempo, errors, lanes, global_groove=global_groove,
+                     asset_root=asset_root, clip_envelopes=clip_envelopes)
+
+    for device in track.findall(devices + "*"):
         device_lanes = lanes.get(device)
         enabled = value(device, "On", "true") != "false" or bool(device_lanes and "active" in device_lanes)
         label = value(device, "UserName", "") or ("Note Echo" if is_stock_note_echo(device) else device.tag)
@@ -469,8 +489,13 @@ def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0,
                 raise ValueError(f"unsupported {device.tag} or device order")
             elif (parsed := parse_midi(device, tempo, global_groove=global_groove)) is not None:
                 item["midi"].append(parsed)
+            elif device.tag in racks.RACKS:
+                parsed = racks.read_rack(device, item, lanes, read_chain) if enabled else dict(
+                    kind=racks.RACKS[device.tag], chains=[], returns=[])
+                item["instrument"] = parsed
             else:
-                parsed = (parse_operator_fm(device, tempo, lanes[device]) if device in lanes and device.tag == "Operator"
+                parsed = (parse_operator_fm(device, tempo, lanes.get(device, ()))
+                          if device.tag == "Operator" and (clip_envelopes or device in lanes)
                           else parse_instrument(device, path, tempo, asset_root=asset_root))
                 if parsed is None:
                     raise ValueError(f"unsupported {device.tag} or device order")
@@ -492,7 +517,7 @@ def detector_tracks(strip):
     switched = {value(envelope, "EnvelopeTarget/PointeeId", "") for envelope in
                 strip.findall("AutomationEnvelopes/Envelopes/AutomationEnvelope")
                 if envelope.find('Automation/Events/BoolEvent[@Value="true"]') is not None}
-    for device in strip.findall(DEVICES + "*"):
+    for device in device_owners(strip):
         sc = device.find("SideChain")
         if sc is None:
             continue
@@ -530,7 +555,7 @@ def parse(path, *, asset_root=None):
     detector_ids = {source for strip in [*tracks, main] for source in detector_tracks(strip)}
     shifter_sources = set()
     for strip in [*tracks, main]:
-        for shifter in strip.findall(DEVICES + "Shifter"):
+        for shifter in (d for d in device_owners(strip) if d.tag == "Shifter"):
             try:
                 if value(shifter, "On", "true") != "false" and (route := shifter_midi_source(shifter)):
                     shifter_sources.add(route["track"])
@@ -617,13 +642,15 @@ def parse(path, *, asset_root=None):
             else:
                 song["returns"].append(item)
             read_devices(track, item, path, tempo, errors, lanes, global_groove=global_groove,
-                         shifter_source=shifter_source, asset_root=asset_root)
+                         shifter_source=shifter_source, asset_root=asset_root,
+                         clip_envelopes=is_midi and any(c.find("Envelopes/Envelopes/*") is not None for c in clips))
             # Saved sidechain routes identify a track number without its type.
-            for effect in item["effects"]:
+            effects = [fx for strip in rack_strips(item) for fx in strip["effects"]]
+            for effect in effects:
                 if "sidechain" in effect:
                     detector = effect["sidechain"]
                     detector["track"] = audio_track_ids.get(detector["track"], detector["track"])
-            resonant_effects = [fx for fx in item["effects"] if fx["kind"] == "resonators"]
+            resonant_effects = [fx for fx in effects if fx["kind"] == "resonators"]
             if resonant_effects and tuning_system is not None:
                 if tuning is None:
                     tuning = resonators.resonator_tuning(tuning_system)
@@ -634,7 +661,7 @@ def parse(path, *, asset_root=None):
             if not kind or not clips:
                 continue
             include_scale = is_midi and any(device["enabled"] and device.get("use_current_scale")
-                                            for device in item["midi"])
+                                            for strip in rack_strips(item) for device in strip.get("midi", ()))
             order = (lambda c: float(value(c, "CurrentStart"))) if is_midi else audio_bounds.__getitem__
             clip_failures = (ValueError,) if is_midi else (ValueError, OSError)
             for clip in sorted(clips, key=order):
@@ -642,7 +669,7 @@ def parse(path, *, asset_root=None):
                     if is_midi:
                         if clip.tag != "MidiClip":
                             raise ValueError(f"unsupported {clip.tag}")
-                        add_controller_lanes(item, track, clip, tempo, shifter_source=shifter_source)
+                        add_controller_lanes(item, track, clip, shifter_source=shifter_source)
                         item["notes"].extend(clip_notes(clip, include_scale=include_scale))
                     else:
                         append_audio_clip(item["audio_clips"], clip, path, tempo, *audio_bounds[clip])
@@ -658,10 +685,10 @@ def parse(path, *, asset_root=None):
         if instrument and instrument["enabled"]:
             try:
                 try:
-                    notes = apply_midi(item["notes"], item["midi"], tempo, end_beat=end)
+                    notes = post_fx(item, item["notes"], tempo, end)
                 except UnboundedNoteEcho:
-                    notes = apply_midi(item["notes"], item["midi"], tempo, end_beat=end, echo_end_beat=end)
-                validate_instrument_notes(instrument, notes, tempo)
+                    notes = post_fx(item, item["notes"], tempo, end, echo_end=end)
+                validate_instrument_notes(instrument, notes, tempo, end_beat=end)
             except ValueError as error:
                 errors.append(f"{item['name']}: {error}")
     if not has_arrangement_clip:
@@ -725,9 +752,9 @@ def _copy_asset(project, source, relative):
 def convert(source, output, *, asset_root=None):
     song = parse(source, asset_root=asset_root)
     with project_output(output) as project:
-        strips = [*song["tracks"], *song["returns"], song["main"]]
+        strips = list(rack_strips(*song["tracks"], *song["returns"], song["main"]))
         required = {"mixer", *(effect["kind"] for strip in strips for effect in strip["effects"])}
-        instruments = [track["instrument"] for track in song["tracks"] if "instrument" in track]
+        instruments = list(rack_instruments(strips))
         sources = [source for instrument in instruments for source in instrument.get("sample_layers", [instrument])]
         for device in sources:
             if device["kind"] != "sfizz":

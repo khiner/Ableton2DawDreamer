@@ -33,6 +33,7 @@ class Stage(NamedTuple):
     output: Signal
     detector: str | None
     dsp_source: str | None
+    frame_offset: int
 
 
 def watch(*signals):
@@ -76,7 +77,7 @@ def _linear(stage):
     # Signal-independent coefficients can still vary with time or automation.
     kind, c, lanes, *_ = stage
     lanes = lanes or {}
-    if kind in {"mixer", "utility", "eq8", "eq8_os", "eq_three", "channel_eq", "reverb", "resonators"}:
+    if kind in {"mixer", "utility", "eq8", "eq8_os", "eq_three", "channel_eq", "reverb", "resonators", "erosion"}:
         return True
     if kind == "delay":
         # Freeze and modulation can change the first-signal-dependent clock.
@@ -184,7 +185,7 @@ class Attribution:
         for i, source in enumerate(fixed):
             nodes.append((host.make_playback_processor(f"control-{i}", self._aligned(source, latency)), []))
         effect = self.make_effect(host, stage.output.processor.get_name(), stage.kind, len(nodes),
-                                  stage.controls, stage.automation, dsp_source=dsp_source)
+                                  stage.controls, stage.automation, dsp_source=dsp_source, frame_offset=stage.frame_offset)
         nodes.append((effect, [p.get_name() for p, _ in nodes]))
         if not host.load_graph(nodes):
             raise RuntimeError(f"{effect.get_name()}: could not load mix-stem replay")

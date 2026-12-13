@@ -5,14 +5,17 @@ import math
 from operator import index
 from pathlib import Path
 from typing import NamedTuple
+from zlib import crc32
 
 import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
-from . import ROOT, audio_clips, dsp_file, eq8_source, instruments, operator_controllers, operator_oversample, operator_voices, sfizz, shifter_midi
+from . import ROOT, audio_clips, dsp_file, eq8_source, instruments, operator_controllers, operator_oversample, operator_voices, racks, sfizz, shifter_midi
 from . import mix_stems as stem_export
-from .automation import automate, control_values, effect_automation_block, operator_lane_stride
+from .automation import (
+    LATENCY_ALIGNED_AUTOMATION, automate, control_values, effect_automation_block, mixer_has_gain, operator_lane_stride,
+)
 from .cli import add_render_options, load_json, render_options
 from .midi import UnboundedNoteEcho, apply_midi
 from .resonators_source import tuned_source
@@ -24,6 +27,42 @@ class Signal(NamedTuple):
     processor: daw.ProcessorBase
     end: float  # Last audible time in seconds, before latency compensation.
     latency: int = 0  # Accumulated processor latency in project-rate frames.
+
+
+def clip_and_note_ranges(track, parts):
+    if "audio_clips" in track:
+        return [(clip["start"], clip["end"]) for clip in track["audio_clips"]]
+    return [(note[2], note[2] + note[3]) for _, _, notes, _ in parts for note in notes]
+
+
+def erosion_clocks(schedules, tracks, returns, main, frames_per_beat):
+    ranges = {key: clip_and_note_ranges(track, parts) for key, (track, parts) in schedules.items()}
+    # A bus hears the union of routed clips and notes, even inside silent source PCM.
+    def has_level(strip):
+        return mixer_has_gain(strip["level"], strip.get("automation", {}).get("level"))
+
+    audible = [track for track in tracks if has_level(track)]
+    main_ranges = [span for track in audible if track["direct"] for span in ranges[track["id"]]]
+    for bus in returns:
+        key = bus["id"]
+        routed = [span for track in audible
+                  if mixer_has_gain(track["sends"].get(key, 0), track.get("send_automation", {}).get(key))
+                  for span in ranges[track["id"]]]
+        ranges[key] = routed
+        if bus["direct"] and has_level(bus):
+            main_ranges.extend(routed)
+    ranges[main["id"]] = main_ranges
+    for key, spans in ranges.items():
+        resets, stop = [[0, 0]], 0
+        for start, end in sorted(spans):
+            begin, finish = (audio_clips.timeline_frame(beat, frames_per_beat) for beat in (start, end))
+            if finish <= begin:
+                continue
+            if begin > stop:
+                resets.append([begin / frames_per_beat, 1 - resets[-1][1]])
+            stop = max(stop, finish)
+        if len(resets) > 1:
+            yield key, resets
 
 
 def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
@@ -51,10 +90,10 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         mix_stems = stem_export.destination(mix_stems, output, stems)
     estimate_tail = tail is None and frames is None
     tempo = song["tempo"]
-    effects = [effect for strip in [*tracks, *returns, main_strip] for _, effect in enabled_inserts(strip)]
-    host_block = effect_automation_block(effects, tempo, rate)
-    engine = daw.RenderEngine(rate, host_block)
-    engine.set_bpm(tempo)
+    # Erosion derives reset automation per render. Copy inserts before adding lanes.
+    inserts = {strip["id"]: [(i, fx.copy()) for i, fx in enabled_inserts(strip)]
+               for strip in racks.strips(*tracks, *returns, main_strip)}
+    effects = [fx for stages in inserts.values() for _, fx in stages]
     graph = []
     recorded = {}
 
@@ -87,7 +126,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         processor = engine.make_add_processor(name, [gain for _, gain in edges])
         return connect(processor, [s for s, _ in edges], max((s.end for s, _ in active), default=0), align=bool(active))
 
-    def make_effect(host, name, kind, input_count, controls, automation, *, dsp_source=None):
+    def make_effect(host, name, kind, input_count, controls, automation, *, dsp_source=None, frame_offset=0):
         processor = host.make_faust_processor(name)
         processor.compile_flags = [*processor.compile_flags, "-I", str(ROOT)]
         if dsp_source is not None:
@@ -113,18 +152,25 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 raise ValueError(f"{name}: {key}={value} outside [{low}, {high}]")
             if not processor.set_parameter(param["index"], value):
                 raise ValueError(f"{name}: could not set {key}={value}")
-        automate(processor, name, kind, params, automation, tempo=tempo, rate=rate, sample_rate=rate)
+        # Erosion has controls at both the write head and the compensated read head.
+        output_offset = effect_latency({"kind": kind}, rate) if kind == "erosion" else 0
+        automate(processor, name, kind, params, automation, tempo=tempo, rate=rate, sample_rate=rate,
+                 frame_offset=frame_offset, output_offset=output_offset)
         return processor
 
     def dsp(name, kind, sources, controls, automation=None, added_latency=0, *,
             shared=None, detector=None, dsp_source=None):
-        processor = make_effect(engine, name, kind, len(sources), controls, automation, dsp_source=dsp_source)
+        frame_offset = max(signal.latency for signal in sources) if kind in LATENCY_ALIGNED_AUTOMATION else 0
+        processor = make_effect(engine, name, kind, len(sources), controls, automation, dsp_source=dsp_source,
+                                frame_offset=frame_offset)
         output = connect(processor, sources, sources[0].end, added_latency)
         if shared is not None:
             stem_export.watch(*sources, output)
-            shared.append(stem_export.Stage(kind, controls, automation, tuple(sources), output, detector, dsp_source))
+            shared.append(stem_export.Stage(kind, controls, automation, tuple(sources), output, detector, dsp_source,
+                                             frame_offset))
         return output
 
+    output_ids = {strip["id"] for strip in (*tracks, *returns, main_strip)}
     taps = {}
     midi_taps = {}
     midi_controls = []
@@ -133,7 +179,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         key = track["id"]
         source = signal
         tail_seconds = 0.0
-        for i, effect in enabled_inserts(track):
+        for i, effect in inserts[key]:
             controls = effect["controls"]
             lanes = effect.get("automation")
             inputs = [source]
@@ -141,6 +187,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             if detector:
                 inputs.append(taps[detector["track"], detector["tap"]])
             name = f"{key}-effect-{i}"
+            if effect["kind"] == "erosion":
+                # Independent noise per insert, repeatable across mix-stem passes.
+                controls = controls | {"stream": crc32(name.encode()) & 0x7fffff}
             if "midi_source" in effect:
                 midi = effect["midi_source"]
                 notes, bend = midi_taps[midi["track"], midi["tap"]]
@@ -165,7 +214,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         taps[key, "PostFxOut"] = source
         mixer = dsp(key + "-mixer", "mixer", [source], {"level": track["level"], "pan": track["pan"]},
                     track.get("automation"), shared=shared)
-        if stems is not None:
+        if stems is not None and key in output_ids:
             mixer.processor.record = True
             recorded[key] = mixer
         taps[key, "PostMixerOut"] = mixer
@@ -179,49 +228,67 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     clip_end = max((clip["end"] for track in tracks for clip in track.get("audio_clips", [])), default=0)
     arrangement_end = max(song["end"], clip_end)
     music_end = arrangement_end * seconds_per_beat
-    for track in tracks:
-        key = track["id"]
-        parts = []
-        schedules[key] = track, parts
-        if "audio_clips" in track:
-            continue
-        patch = track.get("instrument")
-        enabled = patch is None or patch.get("enabled", True)
-        post_fx = (key, "PostFxOut")
-        notes = []
-        bounded_echo = False
-        sfizz_track = patch is not None and patch["kind"] == "sfizz"
-        if enabled or post_fx in routed_midi:
-            try:
-                notes = apply_midi(track["notes"], track["midi"], tempo, end_beat=arrangement_end,
-                                   include_release_velocity=sfizz_track)
-            except UnboundedNoteEcho as error:
-                if estimate_tail:
-                    raise UnboundedNoteEcho(f"{track['name']}: {error}") from None
-                bounded_echo = True
-                stop = arrangement_end + tail / seconds_per_beat if tail is not None else frames / (rate * seconds_per_beat)
-                notes = apply_midi(track["notes"], track["midi"], tempo, end_beat=arrangement_end,
-                                   echo_end_beat=stop, include_release_velocity=sfizz_track)
-        bend = track.get("midi_controllers", {}).get("bend")
-        if (key, "PreFxOut") in routed_midi:
-            midi_taps[key, "PreFxOut"] = apply_midi(track["notes"], [], tempo), bend
-        if post_fx in routed_midi:
-            midi_taps[post_fx] = [note[:4] for note in notes] if sfizz_track else notes, bend
-        if patch is None:
-            continue
-        if not enabled:
-            notes = []
+    leaves = {}
+    children = {}
+
+    def schedule(track, notes, echo_end):
+        key, patch = track["id"], track["instrument"]
+        if "chains" in patch:
+            routed = list(racks.branches(patch, notes, tempo, arrangement_end, echo_end))
+            children[key] = routed
+            return [part for chain, selected, _ in routed for part in schedule(chain, selected, echo_end)]
         if "sample_layers" in patch:
             layers = ((f"{key}-layer-{i}", layer, active) for i, layer in enumerate(patch["sample_layers"])
                       if (active := instruments.layer_notes(layer, notes)))
         else:
             layers = [(key, patch, notes)]
+        parts = []
         for name, part, active in layers:
             instruments.validate_instrument_notes(part, active, tempo)
             end = max((n[2] + n[3] for n in active), default=0) * seconds_per_beat
             parts.append((name, part, active, end))
-            if not bounded_echo:
-                music_end = max(music_end, end)
+        leaves[key] = parts
+        return parts
+
+    for track in tracks:
+        key = track["id"]
+        if "audio_clips" in track:
+            schedules[key] = track, []
+            continue
+        patch = track.get("instrument")
+        enabled = patch is None or patch.get("enabled", True)
+        post_fx = (key, "PostFxOut")
+        notes = []
+        echo_end = None
+        while True:
+            try:
+                if enabled or post_fx in routed_midi:
+                    notes = racks.post_fx(track, track["notes"], tempo, arrangement_end, echo_end)
+                parts = schedule(track, notes if enabled else [], echo_end) if patch else []
+                break
+            except UnboundedNoteEcho as error:
+                if estimate_tail or echo_end is not None:
+                    raise UnboundedNoteEcho(f"{track['name']}: {error}") from None
+                echo_end = arrangement_end + tail / seconds_per_beat if tail is not None else frames / (rate * seconds_per_beat)
+        schedules[key] = track, parts
+        bend = track.get("midi_controllers", {}).get("bend")
+        if (key, "PreFxOut") in routed_midi:
+            midi_taps[key, "PreFxOut"] = apply_midi(track["notes"], [], tempo), bend
+        if post_fx in routed_midi:
+            midi_taps[post_fx] = [note[:4] for note in notes], bend
+        if echo_end is None:
+            music_end = max(music_end, max((part[3] for part in parts), default=0))
+    if any(effect["kind"] == "erosion" for effect in effects):
+        for key, clock in erosion_clocks(schedules, tracks, returns, main_strip, rate * seconds_per_beat):
+            for _, effect in inserts[key]:
+                if effect["kind"] == "erosion":
+                    effect["automation"] = dict(effect.get("automation", {}), clock_reset=clock)
+    host_block = effect_automation_block(effects, tempo, rate)
+    if any(effect["kind"] in LATENCY_ALIGNED_AUTOMATION and effect.get("automation") for effect in effects):
+        # Keep delayed automation knots on a host boundary as well.
+        host_block = math.gcd(host_block, *(effect_latency(effect, rate) for effect in effects))
+    engine = daw.RenderEngine(rate, host_block)
+    engine.set_bpm(tempo)
     # Give isolated voices enough read-ahead for the decimator and for every
     # lookahead window that could affect the requested prefix of the mix.
     render_limit = None
@@ -233,6 +300,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     def instrument_source(track_name, part, release, host, nodes, sample_rate, bend=None, drift_controllers=None):
         key, instrument, notes, note_end = part
         kind = instrument["kind"]
+        if kind == "analog" and not instrument.get("mono_schedule"):
+            # Never allocate more independent synth voices than note attacks.
+            instrument = dict(instrument, voices=min(instrument["voices"], max(1, len(notes))))
         controls = instrument["controls"]
 
         def voice(name, **options):
@@ -390,20 +460,59 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             return playback(key, np.ascontiguousarray(audio, dtype=np.float32), end)
         return Signal(instrument_source(track_name, part, release, engine, graph, rate), end)
 
+    def choked(key, signal, notes, cuts):
+        # Cut even a one-shot sample which ignores MIDI note-off. Open again
+        # at the next strike, leaving effects after the instrument ringing.
+        events = sorted([(n[2], True) for n in notes] + [(cut, False) for cut in cuts])
+        gate = np.zeros(math.ceil(signal.end * rate) + 1, dtype=np.float32)
+        fade = rate * .001
+        for i, (beat, opened) in enumerate(events):
+            frame = math.ceil(beat * seconds_per_beat * rate)
+            stop = math.ceil(events[i+1][0] * seconds_per_beat * rate) if i+1 < len(events) else len(gate)
+            if opened:
+                gate[frame:stop] = 1
+            elif i and events[i-1][1]:
+                ramp = gate[frame:min(stop, frame + round(fade))]
+                ramp[:] = 1 - np.arange(len(ramp)) / fade
+        control = playback(key + "-gate", np.stack((gate, gate)))
+        return dsp(key + "-choke", "choke", [signal, control], {},
+                   dsp_source="process(l,r,a,b) = l*a,r*b;")
+
+    def play(track):
+        key = track["id"]
+        if key in children:
+            rack = track["instrument"]
+            inputs = []
+            sends = {bus["id"]: [] for bus in rack["returns"]}
+            for chain, notes, cuts in children[key]:
+                signal = play(chain)
+                if cuts:
+                    signal = choked(chain["id"], signal, notes, cuts)
+                signal = strip(chain, signal, notes[0][2])
+                weight = racks.selector_gain(rack, chain)
+                inputs.append((signal, weight))
+                for bus, level in chain["sends"].items():
+                    sends[bus].append((signal, weight * level))
+            for bus in rack["returns"]:
+                if routes := sends[bus["id"]]:
+                    inputs.append((strip(bus, mix(bus["id"], routes)), 1))
+            return mix(key, inputs)
+        inputs = []
+        for part in leaves.get(key, ()):
+            name, patch, _, _ = part
+            signal = synthesize(track["name"], part)
+            if name != key and patch.get("pan"):
+                signal = dsp(name + "-pan", "mixer", [signal], {"level": 1, "pan": patch["pan"]})
+            inputs.append((signal, 1))
+        return inputs[0][0] if len(inputs) == 1 else mix(key, inputs)
+
     for key in track_order(song):
         track, parts = schedules[key]
         if "audio_clips" in track:
             audio, end = audio_clips.track_audio(track["audio_clips"], root, rate, tempo)
             track_input, midi_start = playback(key, audio, end), 0
         else:
-            inputs = []
-            for part in parts:
-                name, patch, _, _ = part
-                signal = synthesize(track["name"], part)
-                if name != key and patch.get("pan"):
-                    signal = dsp(name + "-pan", "mixer", [signal], {"level": 1, "pan": patch["pan"]})
-                inputs.append((signal, 1))
-            track_input = inputs[0][0] if len(inputs) == 1 else mix(key, inputs)
+            track_input = play(track)
             midi_start = min((note[2] for _, _, notes, _ in parts for note in notes), default=0)
         strip(track, track_input, midi_start)
 

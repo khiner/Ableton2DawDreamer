@@ -1,0 +1,9 @@
+import("stdfaust.lib");
+
+// Carry the filter state through each phase in time order. After each tick
+// move the output behind the remaining inputs, then feed back only the state.
+filter(1,states,tick) = tick ~ si.bus(states) : par(i,states,!),_;
+filter(n,states,tick) = seq(i,n,advance) ~ si.bus(states) : par(i,states,!),si.bus(n) with {
+    rotate = route(n,n,1,n,par(i,n-1,(i+2,i+1)));
+    advance = tick,si.bus(n-1) : si.bus(states),rotate;
+};

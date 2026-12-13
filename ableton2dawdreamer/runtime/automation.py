@@ -5,7 +5,32 @@ import math
 import numpy as np
 
 
-FAUST_DISCRETE_EFFECTS = {"glue", "glue_sc", "glue_os", "glue_sc_os", "pedal", "pedal_hq", "resonators"}
+LATENCY_ALIGNED_AUTOMATION = {"drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion"}
+FAUST_DISCRETE_EFFECTS = LATENCY_ALIGNED_AUTOMATION | {
+    "glue", "glue_sc", "glue_os", "glue_sc_os", "pedal", "pedal_hq", "resonators",
+}
+MIXER_ENVELOPE_FLOOR_DB = -69.9999
+LOG_CONTROLS = {
+    "utility": {"level"},
+    "channel_eq": {"hz", "low", "mid", "high", "level"},
+    "auto_filter": {"hz"},
+    "resonators": {"filter_hz"},
+    "drum_buss": {"boom_hz", "damp_hz", "gain"},
+    "erosion": {"frequency_hz"},
+    "dynamic_tube": {"attack_ms", "release_ms"},
+    "operator_fm": {"opCutoff"},
+    "filter_delay": {"level", "dry", "hz"},
+}
+
+
+def erosion_strides(frames, values):
+    # A frequency sweep advances by 0.1% of the log knob range per
+    # update, with at least 200 samples between updates.
+    for span, start, end in zip(np.diff(frames), values, values[1:]):
+        if not (0 < start and 0 < end and math.isfinite(start + end + span)):
+            raise ValueError("invalid Erosion frequency sweep")
+        steps = 1000 * abs(math.log(end / start)) / math.log(18000 / 20)
+        yield max(200, round(span / max(1, steps)))
 
 
 def effect_automation_block(effects, tempo, rate):
@@ -18,9 +43,13 @@ def effect_automation_block(effects, tempo, rate):
             continue
         block = min(block, 16)
         if effect["kind"] in FAUST_DISCRETE_EFFECTS:
-            for points in lanes.values():
-                knots = (math.ceil(p[0] * frames_per_beat) for p in points if math.isfinite(p[0]))
+            for label, points in lanes.items():
+                frames = (p[0] * frames_per_beat for p in points if math.isfinite(p[0]))
+                knots = (round(frame) if label == "clock_reset" else math.ceil(frame) for frame in frames)
                 block = math.gcd(block, *knots)
+                if effect["kind"] == "erosion" and label == "frequency_hz":
+                    frames = np.ceil([p[0] * frames_per_beat for p in points])
+                    block = math.gcd(block, *erosion_strides(frames, [p[1] for p in points]))
         if block == 1:
             break
     return block
@@ -29,6 +58,13 @@ def effect_automation_block(effects, tempo, rate):
 def control_values(controls, lanes, key, default=0):
     yield controls.get(key, default)
     yield from (point[1] for point in (lanes or {}).get(key, ()))
+
+
+def mixer_has_gain(level, points):
+    if not points:
+        return level > 0
+    floor = 10 ** (MIXER_ENVELOPE_FLOOR_DB / 20)
+    return any(point[1] > floor for point in points)
 
 
 def smooth_operator_lane(curve, rate):
@@ -55,7 +91,7 @@ def mixer_level_curve(frames, values, positions, send, smooth_rate=None):
         db -= 3.2 * np.maximum(0, 1 - travel / .045) ** 2
     db[0] = -70
     point_db = 20 * np.log10(np.maximum(.0003162277571, values))
-    point_travel = np.where(point_db <= -69.9999, 0, np.interp(point_db, db, travel))
+    point_travel = np.where(point_db <= MIXER_ENVELOPE_FLOOR_DB, 0, np.interp(point_db, db, travel))
     position = np.interp(positions, frames, point_travel)
     if smooth_rate:
         position = smooth_operator_lane(position, smooth_rate)
@@ -138,11 +174,14 @@ def controller_curve(events, slew_frames=0):
     return curve
 
 
-def automate(processor, name, kind, params, automation, *, tempo, rate, sample_rate, bend=None, drift_controllers=None):
+def automate(processor, name, kind, params, automation, *, tempo, rate, sample_rate,
+             bend=None, drift_controllers=None, frame_offset=0, output_offset=0):
     if not automation:
         return
     operator = kind == "operator_fm"
     filter_delay = kind.startswith("filter_delay")
+    family = kind.removesuffix("_sidechain").removesuffix("_hq").removesuffix("_multi")
+    logarithmic = LOG_CONTROLS.get(family, ())
     for key, points in automation.items():
         if operator and key not in params and key in PRUNABLE_OPERATOR_CONTROLS:
             continue
@@ -165,14 +204,20 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
                 or values.min() < param["min"] or values.max() > param["max"]):
             raise ValueError(f"{name}: invalid automation for {key}")
         stride = operator_lane_stride(key, rate) if operator else 0
-        frames = beats * (60 * (rate if stride else sample_rate) / tempo)
+        frames = beats * (60 * (rate if stride else sample_rate) / tempo) + frame_offset
+        frequency_lane = kind == "erosion" and key == "frequency_hz"
+        if key == "clock_reset":
+            frames = np.rint(frames)
+        elif output_offset and key != "active" and not frequency_lane:
+            frames += output_offset
         updates = None
-        if stride:
+        if stride or frequency_lane:
             oversampling = sample_rate // rate
             frames = np.ceil(frames).astype(np.int64) * oversampling
-            stride *= oversampling
-            moving = [np.arange(left + stride, right, stride) for left, right, first, last
-                      in zip(frames, frames[1:], values, values[1:]) if first != last]
+            strides = (erosion_strides(frames, values) if frequency_lane
+                       else [stride * oversampling] * (len(frames) - 1))
+            moving = [np.arange(left + step, right, step) for left, right, first, last, step
+                      in zip(frames, frames[1:], values, values[1:], strides) if first != last]
             # Interpolate these actual update frames before holding each value.
             updates = np.unique(np.concatenate(([0], frames, *moving)))
         filter_control = key.partition("_")[0] if filter_delay else None
@@ -187,23 +232,20 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
                     boundary = frame // 16 * 16
                     frames[i:i+2] = np.clip(boundary, frames[max(0, i-1)], frames[min(len(frames)-1, i+2)])
         positions = envelope_positions(frames, points, updates)
-        log_curve = ((kind == "utility" and key == "level")
-                     or (kind == "channel_eq" and key in {"hz", "low", "mid", "high", "level"})
-                     or (kind.startswith("auto_filter") and key == "hz")
-                     or (kind == "resonators" and key == "filter_hz")
-                     or (operator and key == "opCutoff")
-                     or filter_control in {"level", "dry", "hz"})
         oscillator_level = operator and key.startswith("opLevel")
         if (kind in ("mixer", "send") and key == "level") or oscillator_level or (operator and key == "opVolume"):
             curve = mixer_level_curve(frames, values, positions, kind == "send" or oscillator_level,
                                       sample_rate if operator else None)
+        elif kind == "drum_buss" and key == "trim":
+            # Input Trim shares Live's send-fader taper but bottoms out at −70 dB.
+            curve = np.maximum(param["min"], mixer_level_curve(frames, values, positions, True))
         elif ((kind, key) in {("channel_eq", "highpass"), ("delay", "freeze"), ("reverb", "freeze")}
               or (filter_delay and key.startswith("sync_division"))
               or (kind in FAUST_DISCRETE_EFFECTS and param["isDiscrete"])):
             curve = values[np.maximum(0, np.searchsorted(frames, positions, side="right") - 1)]
         elif filter_delay and (filter_control == "milliseconds" or key.startswith("sync_offset")):
             curve = filter_delay_time_curve(frames, values, positions, sample_rate, sync_offset=key.startswith("sync_offset"))
-        elif log_curve and np.all(values > 0):
+        elif (filter_control or key) in logarithmic and np.all(values > 0):
             curve = np.exp(np.interp(positions, frames, np.log(values)))
         else:
             curve = np.interp(positions, frames, values)

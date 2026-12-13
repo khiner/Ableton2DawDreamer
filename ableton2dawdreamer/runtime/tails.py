@@ -246,6 +246,10 @@ def effect_latency(effect, rate):
         return 32
     if kind == "pedal_hq":
         return 64
+    if kind == "dynamic_tube_hq":
+        return 4
+    if kind == "erosion":
+        return int(.002 * rate)
     if kind in ("compressor", "compressor_sidechain", "gate", "gate_sidechain"):
         return round(rate * effect["controls"].get("lookahead_ms", 0) / 1000)
     if kind == "limiter":
@@ -262,6 +266,26 @@ def effect_tail(effect, rate):
     c = effect.get("controls", {})
     lanes = effect.get("automation", {})
     values = partial(control_values, c, lanes)
+    if kind == "erosion":
+        if not any(values("active", 1)):
+            return 0.0
+        compensated = effect_latency(effect, rate)
+        if any(values("amount", .2)):
+            return (math.ceil(.004 * rate) + 2 - compensated) / rate
+        return 2 / rate if .002 * rate != compensated else 0.0
+    if kind in ("dynamic_tube", "dynamic_tube_hq"):
+        if not any(values("wet", 1)):
+            return 0.0
+        release = max(values("release_ms", 35))
+        return .5 + .016 * release if any(values("envelope")) else .5
+    if kind == "drum_buss":
+        boom = max(values("boom"))
+        if boom and (any(values("wet", 1)) or any(values("audition"))):
+            hz = min(values("boom_hz", 50))
+            # Decay changes the output envelope, not the resonator poles.
+            q = 1 / (1 / 67 + 2.18 * (1 - boom)**4.09)
+            return max(.25, .2 + 17 * q / (math.pi * hz))
+        return .25
     if kind in ("pedal", "pedal_hq"):
         return .55 if any(values("wet", 1)) else 0.0
     if kind == "resonators":

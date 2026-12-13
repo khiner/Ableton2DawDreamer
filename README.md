@@ -33,16 +33,28 @@ Portable export writes the arrangement and asset references without copying samp
 | Category | Devices |
 | --- | --- |
 | MIDI effects | Pitch, Velocity, Scale, Chord, Note Length, Random, Arpeggiator, Note Echo |
-| Instruments | Operator, Drift, Simpler, Drum Sampler, [stereo sfizz VST3](#sfizz) |
-| Audio effects | Utility, EQ Eight, EQ Three, Channel EQ, Auto Filter, Auto Pan-Tremolo, Delay, Filter Delay, Chorus-Ensemble, Phaser-Flanger, Shifter, Reverb, Resonators, Compressor, Glue Compressor, Gate, Limiter, Redux, Saturator, Overdrive, Pedal |
+| Instruments | Analog, Operator, Drift, Simpler, Drum Sampler, [stereo sfizz VST3](#sfizz) |
+| Racks | Instrument Rack, Drum Rack |
+| Audio effects | Utility, EQ Eight, EQ Three, Channel EQ, Auto Filter, Auto Pan-Tremolo, Delay, Filter Delay, Chorus-Ensemble, Phaser-Flanger, Shifter, Reverb, Resonators, Compressor, Glue Compressor, Gate, Limiter, Redux, Saturator, Overdrive, Pedal, Drum Buss, Dynamic Tube, Erosion |
 
 Device support depends on the saved controls. Turn off **Legacy Mode** in Operator and enable **Flat Response** in EQ Three. The converter supports the stock Max for Live Note Echo patch verified in Live 12.4.16, with **Sync** on or off. Turn off its MPE switch and leave the device unautomated. Operator supports clip pitch bend, channel pressure, and CC1 on supported routes. Drift supports clip channel pressure and CC1 on supported routes.
 
-Arrangement automation supports mixer level and pan, post-fader send levels, and selected controls on Operator, Utility, Channel EQ, Auto Filter, Delay, Filter Delay, Reverb, Glue Compressor, Resonators, and Pedal. Compressor, Glue Compressor, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Shifter’s MIDI mode accepts **Pre FX** or **Post FX** from a MIDI track.
+**Analog** models both oscillator, filter and amplifier paths, hard sync, sub-oscillators, noise, envelopes, LFOs, unison, mono note priority and glide. Use static patches without clip controllers. Check levels on patches with strong resonance or fast pitch sweeps. Oscillator phase, formants and random modulation can differ from Live.
+
+**Instrument Rack** supports parallel chains, key and velocity zones with fades, and a fixed chain selector. **Drum Rack** supports pad receive and play notes, All Notes, choke groups and internal returns. Chains can contain supported MIDI effects, an instrument or nested rack, and audio effects.
+
+Clip controllers pass through nested racks when every instrument in the rack supports the controller. For example, Operator and Drift can share a mod wheel envelope, but Drift does not accept pitch bend. Racks export saved settings without live links to macros or variations. Leave macros and the chain selector unautomated. Clear solos before converting because chain solos apply only within their rack.
+
+Arrangement automation supports mixer level and pan, post-fader send levels, and selected controls on Operator, Utility, Channel EQ, Auto Filter, Delay, Filter Delay, Reverb, Glue Compressor, Resonators, Pedal, Drum Buss, Dynamic Tube, and Erosion. Compressor, Glue Compressor, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Shifter’s MIDI mode accepts **Pre FX** or **Post FX** from a MIDI track.
 
 - **Glue Compressor** supports threshold, ratio, attack, release including Auto, range, makeup, Dry/Wet, Soft Clip, and sidechain EQ. Listen and Oversampling use their saved settings.
 - **Resonators** supports both modes, all five voices with per-voice enable, tuning and gain, the input filter, Constant, Decay, Color, Width, Dry/Wet, and output gain. **Use Current Scale** follows the active audio or MIDI clip’s saved scale and uses the saved Set scale between clips. Overlapping clips must share a scale when this setting is on. Clips with Scale disabled use the chromatic note controls. Resonators also reads the Set’s saved periodic tuning.
 - **Pedal** supports Overdrive, Distortion and Fuzz, gain, output, the three EQ bands, Mid Frequency, Sub, and Dry/Wet. Oversampling uses its saved setting.
+- **Drum Buss** supports compression, all three drive types, Crunch, Damp, Transients, Boom and Boom Audition, input trim, output gain, and Dry/Wet. Hard drive, compression, transient shaping, and Boom response can differ from Live.
+- **Dynamic Tube** supports Types A, B, and C, Drive, Bias, Envelope with Attack and Release, Tone, output gain, and Dry/Wet. Hi-Quality uses its saved setting.
+- **Erosion** supports the current Live device (`Erosion2`) with Amount, Frequency, Filter Width, sine/noise blend, and stereo width. The renderer uses repeatable noise, and moving Frequency can differ from Live.
+
+Drum Buss, Dynamic Tube, and Erosion support 30 Arrangement automation lanes, including device On/Off.
 
 ## Prepare a Live Set
 
