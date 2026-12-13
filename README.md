@@ -71,15 +71,26 @@ Unsupported settings produce conversion diagnostics with the relevant track, cli
 
 ### sfizz
 
-In Live, add the stereo VST3 version of [sfizz 1.2.3](https://github.com/sfztools/sfizz-ui/releases/tag/1.2.3). Open the plug-in, load your instrument’s `.sfz` file, and save the Set. If the patch is already loaded, just save. Leave the instrument library’s folders where they are until you export, including any `.scl` tuning file you loaded. If you write your own SFZ map, use relative paths for its samples and includes.
+In Live, load your `.sfz` in **sfizz 1.2.3 stereo VST3** and save the Set. Install the same plug-in on each rendering machine.
 
-If `convert.py` reports that a map’s dependencies leave its folder, pass `--asset-root` with the enclosing library directory. Clip pitch bend, channel pressure, and CC0–119 are supported. MPE and plug-in parameter automation are not. To render, pass the matching bundle with `--sfizz-plugin` and set the length with `--tail` or `--frames`. On Linux, build sfizz with `PLUGIN_VST3=ON`.
-
-For a comparison against Live’s audio export, use a 512-sample buffer in Live’s Audio settings. This matches the renderer’s sfizz block size when the track has no clip controller events. Controller-bearing tracks use blocks aligned to the controller events.
+**macOS** — Save the [unsigned package](https://github.com/sfztools/sfizz-ui/releases/download/1.2.3/sfizz-1.2.3-macos.pkg) to Downloads, then install the VST3 for your account.
 
 ```sh
-python converted/render.py mix.wav --tail 2 --sfizz-plugin /path/to/sfizz.vst3
+tmp=$(mktemp -d) &&
+pkgutil --expand-full "$HOME/Downloads/sfizz-1.2.3-macos.pkg" "$tmp/sfizz" &&
+ditto "$tmp/sfizz/sfz-tools-sfizz-vst3-bundle.pkg/Payload/sfizz.vst3" "$HOME/Library/Audio/Plug-Ins/VST3/sfizz.vst3"
 ```
+
+Set the plug-in path in each new shell before rendering or running native tests.
+
+```sh
+export A2DD_SFIZZ_PLUGIN="$HOME/Library/Audio/Plug-Ins/VST3/sfizz.vst3"
+python converted/render.py mix.wav --tail 2 --sfizz-plugin "$A2DD_SFIZZ_PLUGIN"
+```
+
+- Keep samples, includes and `.scl` tunings in place through export. Use relative paths in SFZ maps and pass `--asset-root` to `convert.py` for dependencies outside the map folder.
+- Clip pitch bend, channel pressure and CC0–119 are supported. MPE and plug-in automation are unsupported.
+- Specify `--tail` or `--frames`. For clips without controller events, a 512-sample Live buffer matches the renderer.
 
 ## Render a mix and stems
 
@@ -97,4 +108,4 @@ The default render length includes estimated effect tails. `--tail SECONDS` sets
 
 ## Run the tests
 
-From the repository root, run `python -m pip install -r tests/requirements.txt && python -m unittest discover`. Regression fixtures are in `tests/fixtures/`. Set `A2DD_SFIZZ_PLUGIN` to the bundle path to include native sfizz tests.
+From the repository root, run `python -m pip install -r tests/requirements.txt && python -m unittest discover`. Regression fixtures are in `tests/fixtures/`. [Set `A2DD_SFIZZ_PLUGIN`](#sfizz) to enable native sfizz tests. Run those alone with `python -m unittest -v tests.test_sfizz.SfizzNativeTests`.
