@@ -1,0 +1,85 @@
+import("stdfaust.lib");
+
+unit(x) = max(0,min(1,x));
+knob(x) = min(128*x,1+126*x)/127;
+ratio(st) = pow(2,st/12);
+// Within each octave the measured tuning curve is cubic. Match the
+// first two derivatives of 2^x at zero and meet the octave at x=1.
+frequency(st) = 261.62*pow(2,octave)*(1+x*(a+x*(b+x*(1-a-b)))) with {
+    octave = floor(st/12);
+    x = st/12-octave;
+    a = log(2);
+    b = a*a/2;
+};
+loss(decay) = 162 * pow(700,0-knob(unit(decay)));
+
+// Normal modes are damped rotations. Varying the angle retunes a ringing
+// mode without changing its stored energy, even during fast pitch sweeps.
+// Read halfway through the excitation step to avoid a direct DC term.
+mode(f,attenuation,x) = (tick ~ (_,_):_,!) - .5*x with {
+    theta = 2*ma.PI*f/ma.SR;
+    pole = exp(0-attenuation/ma.SR);
+    c = pole*cos(theta);
+    s = pole*sin(theta);
+    tick(a,b) = c*a-s*b+x,s*a+c*b;
+};
+
+// Interpolate the standing wave between adjacent contact points. A surface
+// uses a square grid, with a fixed contact position on the second axis.
+projection(n,size,span,position) = a + ma.frac(point)*(b-a) with {
+    step = max(0,ceil(floor(127*position+.5)/4.0)-.5);
+    point = size*(.5-span*step/127);
+    angle = ma.PI*n/size;
+    a = sin(angle*floor(point));
+    b = sin(angle*(floor(point)+1));
+};
+solid(count,geometry,hz,decay,material,stretch,brightness,hit,listen,x) =
+    sum(i,count,geometry(i) : partial) with {
+    partial(mult,n,m) = mode(f,attenuation,strike*x)*pickup with {
+        harmonic = pow(mult,1+stretch*stretch*stretch);
+        f = hz*harmonic;
+        // Damping tilts about the low or high end of the overtone series.
+        slope = pow(max(1,32/harmonic),max(0,material))*pow(harmonic,max(0,0-material));
+        response = 1+.27*sin(2*ma.PI*min(.5,f/ma.SR));
+        attenuation = decay*slope*response;
+        size = 1+select2(m>0,count,ceil(sqrt(count)));
+        contact(span,x) = projection(n,size,span,x)*
+                          select2(m>0,1,projection(m,size,span,.25));
+        strike = contact(.9,hit);
+        tilt = pow(harmonic/4,brightness);
+        level = (744.0/ma.SR)*response*tilt;
+        pickup = (f < (5.0/12)*ma.SR)*level*contact(.98,listen);
+    };
+};
+
+// The vent controls one reflection filter. Its high-frequency gain falls
+// from nearly unity to zero as the opening grows, while DC reflects at -1.
+bore(shape,hz,decay,radius,opening,x) = signal : fi.zero(1) : fi.pole(exp(0-2*ma.PI*30/ma.SR)) with {
+    tube = shape==6;
+    period = min(8188,max(4,ma.SR/max(8,hz)/(1+tube)));
+    vent = select2(tube,opening,1);
+    aperture = .005+.995*(min(.5,128*vent/127)+max(0,(128*vent-64.5)/127));
+    theta = 2*atan(aperture);
+    k = 430*pow(80,min(1,128*radius/127))*sin(theta)/ma.SR;
+    gain = cos(theta);
+    reflect = fi.tf1((gain-k)/(1+k), (0-gain-k)/(1+k), (k-1)/(1+k));
+    // Interpolate each direction independently. Feedback adds one sample
+    // on the return leg. A pipe takes twice as long to return as a tube.
+    leg = period*.5+.75;
+    outward = de.fdelay4(4100,leg);
+    returning = de.fdelay4(4100,leg-1);
+    damping = .999*exp(0-decay*period/((2-tube)*ma.SR));
+    sign = 2*tube-1;
+    signal = (257/max(16,hz))*x : outward
+             : (+ : reflect : *(sign)) ~ (returning : outward : *(damping)) : *(-1);
+};
+
+lfo(wave,hz,offset,t) = ba.selectn(7,wave,(
+    sin(2*ma.PI*z),1-2*(z>=.5),1-4*abs(z-.5),2*z-1,1-2*z,held,rounded)) with {
+    z = ma.frac(offset+hz*t);
+    held = ba.sAndH((z<z')|(t==0),no.noise);
+    rounded = held : si.smooth(exp(0-4*hz/ma.SR));
+};
+
+// Residual high-frequency excitation outside the modal bank.
+bleed(amount,hz,x) = (x : fi.svf.hp(min(.46*ma.SR,70*hz),36))*.026*(pow(100,amount)-1)/99;

@@ -1,7 +1,7 @@
 """Read static EQ Three and Shifter controls from saved Live devices."""
 
 from .live_xml import SYNC_BEATS as SHIFTER_LFO_BEATS
-from .live_xml import exact_choice, flag, integer, number, require, sidechain_track, value
+from .live_xml import exact_choice, flag, integer, number, midi_sidechain, require, value
 
 SHIFTER_DELAY_BEATS = SHIFTER_LFO_BEATS[::-1]
 
@@ -20,22 +20,9 @@ def _eq_three(dev, tempo):
     return dict(kind="eq_three", controls=fields)
 
 
-SHIFTER_MIDI_TARGET = "MidiSideChain/RoutedInput/Routable/Target"
-
-
-def shifter_midi_source(dev):
-    if dev.tag != "Shifter" or value(dev, "Global_PitchMode") != "1":
-        return None
-    route = value(dev, SHIFTER_MIDI_TARGET)
-    source = sidechain_track(route, "MidiIn", "PreFxOut", "PostFxOut")
-    if source is None:
-        raise ValueError(f"Shifter/Global_PitchMode = 1 with {SHIFTER_MIDI_TARGET} = {route} (requires a MIDI track source)")
-    return source
-
-
 def _shifter(dev, tempo):
     midi_mode = integer(dev, "Global_PitchMode", 1)
-    route = shifter_midi_source(dev) if midi_mode else None
+    route = midi_sidechain(dev) if midi_mode else None
     mode = value(dev, "Global_ShifterMode")
     if mode not in ("0", "1", "2"):
         raise ValueError(f"Shifter/Global_ShifterMode = {mode}")

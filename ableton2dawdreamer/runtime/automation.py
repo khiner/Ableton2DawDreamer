@@ -4,8 +4,10 @@ import math
 
 import numpy as np
 
+from .midi import CLIP_CONTROLLERS
 
-LATENCY_ALIGNED_AUTOMATION = {"drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion"}
+
+LATENCY_ALIGNED_AUTOMATION = {"corpus", "drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion"}
 FAUST_DISCRETE_EFFECTS = LATENCY_ALIGNED_AUTOMATION | {
     "glue", "glue_sc", "glue_os", "glue_sc_os", "pedal", "pedal_hq", "resonators",
 }
@@ -140,10 +142,13 @@ def filter_delay_time_curve(frames, values, positions, rate, *, sync_offset=Fals
     return np.interp(positions, frames, values) if sync_offset else curve
 
 
-# Faust specializes away host inputs and oscillator controls on inaudible routes.
-PRUNABLE_OPERATOR_CONTROLS = {"opHostPitchBend", "opHostModWheel", "opHostChannelPressure",
-                              "opCutoff", "opResonance"} | {
-    f"op{field}{i}" for field in ("Level", "Feedback", "Coarse", "Fine") for i in range(4)
+# Specialization removes disabled voices, unused modulation and MIDI-overridden tuning.
+PRUNABLE_CONTROLS = {
+    "operator_fm": CLIP_CONTROLLERS.keys() | {"opCutoff", "opResonance"} | {
+        f"op{field}{i}" for field in ("Level", "Feedback", "Coarse", "Fine") for i in range(4)
+    },
+    "collision": CLIP_CONTROLLERS.keys() | {"malletVolume", "malletStiffness", "noiseVolume", "volume1", "volume2", "level"},
+    "corpus": {"frequency"},
 }
 
 
@@ -183,10 +188,10 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
     family = kind.removesuffix("_sidechain").removesuffix("_hq").removesuffix("_multi")
     logarithmic = LOG_CONTROLS.get(family, ())
     for key, points in automation.items():
-        if operator and key not in params and key in PRUNABLE_OPERATOR_CONTROLS:
-            continue
         param = params.get(key)
         if param is None:
+            if key in PRUNABLE_CONTROLS.get(kind, ()):
+                continue
             raise ValueError(f"{name}: unknown {kind} automation control {key}")
         events = drift_controllers.get(key) if drift_controllers else None
         pitch_bend = events is None and key == "opHostPitchBend" and bend is not None

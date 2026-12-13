@@ -1,5 +1,6 @@
 """Dispatch saved Live audio effects to their device parsers."""
 
+from .physical import corpus
 from . import drum_buss, dynamic_tube, erosion, fx_delaylimit, fx_eqshift, glue, pedal, resonators, temporal, tonal
 
 _AUTOMATED = {"GlueCompressor": glue, "Pedal": pedal, "Resonator": resonators,
@@ -7,6 +8,7 @@ _AUTOMATED = {"GlueCompressor": glue, "Pedal": pedal, "Resonator": resonators,
 AUTOMATION = {tag: module.AUTOMATION for tag, module in _AUTOMATED.items()}
 
 _PARSERS = {
+    "Corpus": corpus,
     "Delay": temporal.delay,
     "Reverb": temporal.reverb,
     "Chorus2": temporal.chorus,

@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 
 from .analog import analog
+from .physical import collision
 from .live_xml import SYNC_BEATS, flag, integer, number, require, value
 from .operator_envelopes import LEVEL_STAGES, OPERATOR_SYNC_BEATS, SILENT_LEVEL, stage_controls, synced_seconds
 from .operator_global import require_modern_operator
@@ -587,6 +588,8 @@ def drum(d, set_path):
 
 
 def parse_instrument(dev, set_path, tempo, *, asset_root=None):
+    if dev.tag == "Collision":
+        return collision(dev, tempo)
     if dev.tag == "UltraAnalog":
         return analog(dev, tempo)
     if dev.tag == "Operator":

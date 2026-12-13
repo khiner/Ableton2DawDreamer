@@ -1,5 +1,6 @@
 """Runtime resources shared by the installed wheel and generated projects."""
 
+import math
 from pathlib import Path
 import re
 
@@ -10,3 +11,21 @@ def dsp_file(kind):
     if not isinstance(kind, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", kind):
         raise ValueError(f"expected a DSP name, not a path: {kind!r}")
     return ROOT / (kind + ".dsp")
+
+
+def patch_source(kind, controls, automation=(), extra=()):
+    """Bind saved knobs as Faust constants, keeping only automated controls live."""
+    pattern = r"([a-zA-Z]+)([1-4]?)" if kind == "analog" else r"([a-zA-Z]+)([12]*)"
+    definitions = []
+    for key, value in controls.items():
+        match = re.fullmatch(pattern, key)
+        if not match or not isinstance(value, (float, int)) or not math.isfinite(value):
+            raise ValueError(f"invalid {kind} control {key}")
+        name, indices = match.groups()
+        if key in automation:
+            low = -1 if key in ("detune", "opHostPitchBend") else 0
+            value = f'hslider("{key}",{value},{low},1,.0001)'
+        args = f"({','.join(indices)})" if indices else ""
+        definitions.append(f"{name}{args} = {value};")
+    definitions.extend(extra)
+    return "p = environment {\n" + "\n".join(definitions) + "\n};\n" + dsp_file(kind).read_text()

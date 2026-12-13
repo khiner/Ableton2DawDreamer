@@ -6,6 +6,14 @@ from operator import itemgetter
 from random import Random
 
 
+PITCH_BEND = "opHostPitchBend"
+# Each entry names Live's controller target, Operator route and optional Drift source.
+CLIP_CONTROLLERS = {
+    PITCH_BEND: (0, "Bend", None),
+    "opHostChannelPressure": (1, "Pressure", 6),
+    "opHostModWheel": (3, "Wheel", 5),
+}
+
 _onset = itemgetter(2)
 
 

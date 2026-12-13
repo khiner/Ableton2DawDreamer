@@ -7,7 +7,7 @@ from itertools import product
 
 import numpy as np
 
-from . import eq8_source
+from . import eq8_source, physical
 from .automation import control_values
 
 
@@ -266,6 +266,8 @@ def effect_tail(effect, rate):
     c = effect.get("controls", {})
     lanes = effect.get("automation", {})
     values = partial(control_values, c, lanes)
+    if kind == "corpus":
+        return physical.ringout(max(values("decay")), c["shape"]) if any(values("wet")) else 0
     if kind == "erosion":
         if not any(values("active", 1)):
             return 0.0

@@ -1,11 +1,12 @@
 """Construct polyphonic Faust instruments in a relocated render project."""
 
 import math
-import re
+from itertools import pairwise
 from pathlib import Path
 from ctypes import c_float
 
-from . import ROOT, dsp_file, operator_source, operator_voices, racks
+from . import ROOT, dsp_file, operator_source, patch_source, physical, racks, voice_schedule
+from .midi import CLIP_CONTROLLERS, UnboundedNoteEcho
 
 
 def piecewise(value, points, outputs):
@@ -72,7 +73,7 @@ def operator_carrier_tail(controls, notes=None):
     key_scale = max(2 ** (3 * controls["opEnvKeyTime"] * (70-key)/64) for key in key_range)
     time_scale = 2 ** (3 * controls["opEnvTime"])
     longest = 0
-    for i in operator_voices.active_carriers(controls):
+    for i in voice_schedule.active_carriers(controls):
         velocity_scale = max(2 ** (8 * (.55-v/127) * controls[f"opVelocityTime{i}"])
                              for v in velocity_range)
         seconds = controls[f"opRelease{i}"] * time_scale
@@ -121,10 +122,11 @@ def sample_retrigger_tail(controls, velocity, held_seconds):
 
 def instrument_tail(device, root, lowest_pitch=0, *, notes=None, sample_rate=None):
     controls = device["controls"]
+    if device["kind"] == "collision":
+        return physical.collision_tail(controls)
     if device["kind"] == "operator_fm":
         matrix_time = abs(controls.get("opMatrixKeyTime", 0)) + abs(controls.get("opMatrixVelocityTime", 0))
-        for source, lane in (("Pressure", "opHostChannelPressure"), ("Bend", "opHostPitchBend"),
-                             ("Wheel", "opHostModWheel")):
+        for lane, (_, source, _) in CLIP_CONTROLLERS.items():
             points = device.get("automation", {}).get(lane, ())
             amount = controls.get(f"opMatrix{source}Time", 0)
             values = [0, *(value for _, value in points)]
@@ -233,7 +235,6 @@ def layer_notes(layer, notes):
 def validate_instrument_notes(device, notes, tempo=60, *, end_beat=None):
     """Check beat-timed note schedules. A tempo of 60 makes each beat one second."""
     if "chains" in device:
-        from .midi import UnboundedNoteEcho
         try:
             active = list(racks.branches(device, notes, tempo, end_beat, None))
         except UnboundedNoteEcho:
@@ -241,7 +242,7 @@ def validate_instrument_notes(device, notes, tempo=60, *, end_beat=None):
         for chain, selected, _ in active:
             validate_instrument_notes(chain["instrument"], selected, tempo, end_beat=end_beat)
         return
-    if device.get("mono_schedule") or device["kind"] in ("operator", "operator_fm", "sfizz"):
+    if device.get("mono_schedule") or device["kind"] in ("operator", "operator_fm", "collision", "sfizz"):
         return
     if "sample_layers" in device:
         for layer in device["sample_layers"]:
@@ -273,19 +274,13 @@ def mono_control_buffer(notes, tempo, rate, settings, tail):
     import numpy as np
 
     seconds_per_beat = 60 / tempo
-    events = {}
-    for index, (pitch, velocity, start, duration) in enumerate(notes):
-        begin = round(start * seconds_per_beat * rate)
-        end = max(begin + 1, round((start + duration) * seconds_per_beat * rate))
-        events.setdefault(begin, ([], []))[1].append((index, pitch, velocity))
-        events.setdefault(end, ([], []))[0].append(index)
-    stop = max(events, default=0) + math.ceil(tail * rate) + 1
+    events = voice_schedule.mono_events(notes, lambda beat: round(beat * seconds_per_beat * rate),
+                                        settings.get("priority", 2))
+    stop = max(events) + math.ceil(tail * rate) + 1
     lanes = np.zeros((3, stop), dtype=np.float32)
     glide = round(settings["glide"] * rate)
     curve = settings.get("glide_curve", 1)
     linear_hz = settings.get("linear_hz", False)
-    priority = settings.get("priority", 2)
-    held = {}
     current = None
     previous_velocity = 0
     played = False
@@ -296,22 +291,12 @@ def mono_control_buffer(notes, tempo, rate, settings, tail):
 
     origin = target_pitch = position = hz(60) if linear_hz else 60
     slide_start = 0
-    boundaries = sorted({0, stop, *events})
-    for start, end in zip(boundaries, boundaries[1:]):
-        offs, ons = events.get(start, ((), ()))
-        for note in offs:
-            held.pop(note, None)
-        overlapping = current is not None and bool(held)
-        for index, pitch, velocity in ons:
-            held[index] = (pitch, velocity)
-        if held and priority != 2:
-            target = (max if priority == 0 else min)(held, key=lambda i: held[i][0])
-        else:
-            target = next(reversed(held), None)
+    for start, end in pairwise([*events, stop]):
+        target, overlapping = events[start]
         retrigger = False
         transition = target != current and target is not None
         if transition:
-            pitch, previous_velocity = held[target]
+            _, pitch, previous_velocity = target
             glide_from_previous = overlapping or (settings.get("always") and played)
             target_pitch = hz(pitch) if linear_hz else pitch
             origin = position if glide and glide_from_previous else target_pitch
@@ -395,25 +380,15 @@ def sample_glide_buffers(notes, tempo, rate, settings, tail, *, retrigger_contro
         yield lanes
 
 
-def analog_source(source, device):
-    """Bind saved knobs as constants so Faust can omit unused oscillators and filters."""
-    definitions = []
-    for key, value in device["controls"].items():
-        match = re.fullmatch(r"([a-zA-Z]+)([1-4]?)", key)
-        if not match or not isinstance(value, (float, int)) or not math.isfinite(value):
-            raise ValueError(f"invalid Analog parameter {key}")
-        label, index = match.groups()
-        target = f"{label}({index})" if index else label
-        definitions.append(f"{target} = {value};")
+def analog_source(device):
     glide = float(device.get("poly_glide", 0))
-    definitions.append(f"glide = {glide};")
     if device.get("mono_schedule"):
         entry = "process(f,v,g) = synth(f,v,g,0);"
     elif glide:
         entry = "process(prior) = synth(freq,gain,gate,prior);"
     else:
         entry = "process = synth(freq,gain,gate,0);"
-    return "p = environment {\n" + "\n".join(definitions) + "\n};\n" + source + entry
+    return patch_source("analog", device["controls"] | {"glide": glide}) + entry
 
 
 def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=False):
@@ -438,7 +413,7 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
     proc.group_voices = proc.num_voices > 1
     # A stereo FM voice can go quiet during release and become audible again.
     # Dynamic Faust voices may reclaim it during that quiet interval.
-    proc.dynamic_voices = kind not in ("operator_fm", "analog")
+    proc.dynamic_voices = kind not in ("operator_fm", "analog", "collision")
     params = dict(device["controls"])
     drift_mode = device.get("drift_voice_mode")
     if drift_mode or (kind == "drift" and device.get("mono_schedule")):
@@ -514,22 +489,20 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
         if sample_dsp == "sample":
             params.update(drum=int(kind == "drum_sampler"), edgeFrames=0.01 * sample_rate, sourceRate=sample_rate)
         kind = sample_dsp
-    elif kind not in ("operator", "operator_fm", "drift", "analog"):
+    elif kind not in ("operator", "operator_fm", "drift", "analog", "collision"):
         raise ValueError(f"unknown instrument {kind}")
     proc.release_length = instrument_tail(device, root, sample_rate=sample_rate)
     dsp = dsp_file(kind)
     explicit = device.get("explicit_voice")
-    specialize_source = (kind in ("drift", "operator_fm") or (kind == "operator" and explicit)
-                         or drum_triggers or (kind == "sample_gate" and scheduled))
-    source = dsp.read_text(encoding="utf-8") if specialize_source else ""
+    source = None
     if kind == "operator" and explicit:
-        source = source.replace("process = operatorVoice(freq,gain,gate);",
-                                "process(f,v,g,a) = operatorVoice(f,v,g) : _,! : *(a) <: _,_;")
+        source = dsp.read_text().replace("process = operatorVoice(freq,gain,gate);",
+                                         "process(f,v,g,a) = operatorVoice(f,v,g) : _,! : *(a) <: _,_;")
     elif kind == "drift":
         # Let Faust eliminate the dependency graph for absent routes.
         disabled = [f"matrixAmount({slot}) = 0;\n    " for slot in range(1, 4)
                     if f"matrixAmount{slot}" not in params]
-        source = source.replace("matrixAmount(i) =", "".join(disabled) + "matrixAmount(i) =")
+        source = dsp.read_text().replace("matrixAmount(i) =", "".join(disabled) + "matrixAmount(i) =")
         entry = None
         if drift_mode in ("unison", "stereo"):
             entry = f"process = {drift_mode}Stack(freq,gain,gate) : *(1024),*(1024);"
@@ -541,12 +514,13 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
         if entry:
             source = source.replace("process = driftVoice(freq,gain,gate,polyPhaseReset);", entry)
     elif drum_triggers:
+        source = dsp.read_text()
         start = source.index("process = trigger*freq")
         finish = source.index("readHead(hz,vel,noteFrames)", start)
         source = source[:start] + "process = readHead;\n" + source[finish:]
     elif kind == "sample_gate" and scheduled:
-        source = source.replace("process = playableVoice(freq,gain,gate,0) : *(voiceScale),*(voiceScale);",
-                                "process(f,v,g) = playableVoice(f,v,g,1);")
+        source = dsp.read_text().replace("process = playableVoice(freq,gain,gate,0) : *(voiceScale),*(voiceScale);",
+                                         "process(f,v,g) = playableVoice(f,v,g,1);")
     elif kind == "operator_fm":
         global_library = (ROOT / "operator_global.lib").read_text(encoding="utf-8")
         glide = device.get("poly_glide")
@@ -556,7 +530,7 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
             global_library, params, device.get("automation", {}),
             neutral_unrouted_hosts=neutral_unrouted_hosts,
         )
-        source = source.replace('library("operator_global.lib")', f"environment {{\n{global_dsp}\n}}")
+        source = dsp.read_text().replace('library("operator_global.lib")', f"environment {{\n{global_dsp}\n}}")
         entry = "process = voice(freq,gain,gate);"
         if explicit:
             signature, voice = ("f,v,g,a,prev", "voiceGlide(f,v,g,prev)") if glide else ("f,v,g,a", "voice(f,v,g)")
@@ -569,10 +543,13 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
                                "process(previous) = voiceGlide(freq,gain,gate,previous);")
             source = source.replace(entry, scheduled_voice, 1)
         source = operator_source.specialize(source, params, device.get("automation", {}))
-    if kind == "analog":
-        proc.set_dsp_string(analog_source(dsp.read_text(), device))
+    elif kind == "analog":
+        source = analog_source(device)
         params.clear()
-    elif specialize_source:
+    elif kind == "collision":
+        source = physical.source(kind, params, device.get("automation"), explicit=explicit)
+        params.clear()
+    if source is not None:
         proc.set_dsp_string(source)
     else:
         proc.set_dsp(str(dsp))

@@ -90,6 +90,25 @@ def sidechain_track(route, protocol, *taps):
         return {"track": "MidiTrack" + track, "tap": "PostMixerOut" if tap == "TrackOut" else tap}
 
 
+def midi_sidechain(dev):
+    """Read the MIDI tap used for pitch or gate, if enabled."""
+    if dev.tag == "Corpus":
+        if not (flag(dev, "MidiPitch") or flag(dev, "MidiGate")):
+            return None
+        path = "SideChain/RoutedInput/Routable/Target"
+    elif dev.tag == "Shifter" and value(dev, "Global_PitchMode") == "1":
+        path = "MidiSideChain/RoutedInput/Routable/Target"
+    else:
+        return None
+    target = value(dev, path)
+    if dev.tag == "Corpus" and target == "MidiIn/None":
+        return None
+    source = sidechain_track(target, "MidiIn", "PreFxOut", "PostFxOut")
+    if source is None:
+        raise ValueError(f"{dev.tag}/{path} = {target} (requires a MIDI track source)")
+    return source
+
+
 def sidechain_source(device):
     route = value(device, "SideChain/RoutedInput/Routable/Target")
     source = sidechain_track(route, "AudioIn", "PostFxOut", "PostMixerOut", "TrackOut")

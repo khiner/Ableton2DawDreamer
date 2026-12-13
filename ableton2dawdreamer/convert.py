@@ -22,10 +22,9 @@ from .runtime.racks import instruments as rack_instruments, post_fx, strips as r
 from .audio_clips import append_audio_clip, audio_clip_bounds
 from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, parse_effect
 from .fx_delaylimit import filter_delay_automation
-from .fx_eqshift import shifter_midi_source
-from .live_xml import fixed_tempo, require, value
+from .live_xml import fixed_tempo, midi_sidechain, require, value
 from .runtime.instruments import validate_instrument_notes
-from .runtime.midi import UnboundedNoteEcho
+from .runtime.midi import CLIP_CONTROLLERS, PITCH_BEND, UnboundedNoteEcho
 from .runtime.routing import track_order
 from .instruments import parse_instrument
 from .operator_oscillators import parse_operator_fm
@@ -36,13 +35,6 @@ from .sample_assets import SAMPLE_EXTENSIONS, sample_info
 DEVICES = "DeviceChain/DeviceChain/Devices/"
 MIXER = "DeviceChain/Mixer"
 SEND_HOLDERS = MIXER + "/Sends/TrackSendHolder"
-PITCH_BEND = "opHostPitchBend"
-# Each entry names Live's controller target, Operator route and optional Drift source.
-CLIP_CONTROLLERS = {
-    PITCH_BEND: (0, "Bend", None),
-    "opHostChannelPressure": (1, "Pressure", 6),
-    "opHostModWheel": (3, "Wheel", 5),
-}
 SFIZZ_CLIP_CONTROLLERS = {PITCH_BEND: "pitch_bend", "opHostChannelPressure": "channel_pressure"}
 
 
@@ -172,7 +164,7 @@ def _append_controller_lane(lanes, key, points, *, zero_at_start=True):
     lane.extend(points)
 
 
-def add_controller_lanes(item, track, clip, *, shifter_source=False):
+def add_controller_lanes(item, track, clip, *, midi_key_source=False):
     # Controller messages reach each instrument, independently of note zones.
     patches = list(rack_instruments(rack_strips(item)))
     kinds = {patch["kind"] for patch in patches}
@@ -180,11 +172,11 @@ def add_controller_lanes(item, track, clip, *, shifter_source=False):
                                 for field in ("BankSelectCoarse", "BankSelectFine", "ProgramChange")):
         raise ValueError("sfizz clip MIDI bank and program changes are unsupported")
     lanes = clip_controller_lanes(track, clip, sfizz=kinds == {"sfizz"})
-    if shifter_source and PITCH_BEND in lanes:
+    if midi_key_source and PITCH_BEND in lanes:
         _append_controller_lane(item.setdefault("midi_controllers", {}), "bend", lanes[PITCH_BEND])
     if not lanes:
         return
-    if not patches and not (shifter_source and lanes.keys() <= {PITCH_BEND}):
+    if not patches and not (midi_key_source and lanes.keys() <= {PITCH_BEND}):
         raise ValueError("clip MIDI controllers require a supported instrument")
     for patch in patches:
         bind_controller_lanes(patch, lanes)
@@ -197,7 +189,7 @@ def bind_controller_lanes(instrument, lanes):
         for key, points in lanes.items():
             _append_controller_lane(controllers, SFIZZ_CLIP_CONTROLLERS.get(key, key), points, zero_at_start=False)
         return
-    if kind not in ("operator_fm", "drift"):
+    if kind not in ("operator_fm", "drift", "collision"):
         raise ValueError(f"unsupported clip MIDI controllers for {kind}")
     controls = instrument["controls"]
     for key, points in lanes.items():
@@ -209,9 +201,12 @@ def bind_controller_lanes(instrument, lanes):
                 continue
             key = "driftHost" + source
         else:
-            prefix = "opMatrix" + source
+            if kind == "collision":
+                prefix, bend = key.removeprefix("opHost") + "Target", "bendRange"
+            else:
+                prefix, bend = "opMatrix" + source, "opBendRange"
             routed = any(v for k, v in controls.items() if k.startswith(prefix))
-            if not routed and not (key == PITCH_BEND and controls.get("opBendRange")):
+            if not routed and not (key == PITCH_BEND and controls.get(bend)):
                 continue
         _append_controller_lane(instrument.setdefault("automation", {}), key, points)
 
@@ -277,6 +272,11 @@ class ConversionError(ValueError):
 # Static mappings from saved device parameters to editable renderer controls.
 AUTOMATION_FIELDS = {
     **DEVICE_AUTOMATION,
+    "Corpus": {"Frequency": "frequency", "DryWet": "wet", "Drive": "drive",
+               "StereoWidth": "width", "Decay": "decay", "Detune": "detune"},
+    "Collision": {"Volume": "level", "Mallet/Volume": "malletVolume",
+                  "Mallet/Stiffness": "malletStiffness", "Noise/Volume": "noiseVolume",
+                  "Resonator1/Volume": "volume1", "Resonator2/Volume": "volume2"},
     "TrackSendHolder": {"Send": "level"},
     "MixerDevice": {"Volume": "level", "Panorama": "pan"},
     "Mixer": {"Volume": "level", "Pan": "pan"},
@@ -463,7 +463,7 @@ def read_mixer(track, name, lanes):
 
 
 def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0,
-                 shifter_source=False, asset_root=None, clip_envelopes=False):
+                 midi_key_source=False, asset_root=None, clip_envelopes=False):
     name = item["name"]
     is_midi = "midi" in item
     devices = {"InstrumentBranch": racks.BRANCH_DEVICES, "DrumBranch": racks.BRANCH_DEVICES,
@@ -508,16 +508,22 @@ def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0,
         except (KeyError, ValueError, OSError) as error:
             if enabled:
                 errors.append(f"{name}, {device.tag} [{device.get('Id')}] ({label}): {error}")
-    if is_midi and "instrument" not in item and not shifter_source:
+    if is_midi and "instrument" not in item and not midi_key_source:
         errors.append(f"{name}: missing supported instrument")
 
 
-def detector_tracks(strip):
+def collect_sidechains(strip, detector_ids, midi_key_sources):
     # Keep muted or unrouted source tracks available for pre-fader detection.
     switched = {value(envelope, "EnvelopeTarget/PointeeId", "") for envelope in
                 strip.findall("AutomationEnvelopes/Envelopes/AutomationEnvelope")
                 if envelope.find('Automation/Events/BoolEvent[@Value="true"]') is not None}
     for device in device_owners(strip):
+        try:
+            if value(device, "On", "true") != "false" and (source := midi_sidechain(device)):
+                midi_key_sources.add(source["track"])
+        except ValueError:
+            # read_devices reports invalid settings with their track and device names.
+            pass
         sc = device.find("SideChain")
         if sc is None:
             continue
@@ -525,7 +531,7 @@ def detector_tracks(strip):
         if value(sc, "OnOff", "false") == "true" or (target is not None and target.get("Id") in switched):
             route = value(sc, "RoutedInput/Routable/Target", "").split("/")
             if len(route) == 3 and route[1].startswith("Track."):
-                yield route[1][6:]
+                detector_ids.add(route[1][6:])
 
 
 def _clip_error(track_name, clip, error):
@@ -552,16 +558,9 @@ def parse(path, *, asset_root=None):
         raise ConversionError(f"{value(main, 'Name/EffectiveName', main.tag)}: {error}") from error
     global_groove = float(value(main, MIXER + "/GlobalGrooveAmount", "0"))
     tracks = list(saved_tracks)
-    detector_ids = {source for strip in [*tracks, main] for source in detector_tracks(strip)}
-    shifter_sources = set()
+    detector_ids, midi_key_sources = set(), set()
     for strip in [*tracks, main]:
-        for shifter in (d for d in device_owners(strip) if d.tag == "Shifter"):
-            try:
-                if value(shifter, "On", "true") != "false" and (route := shifter_midi_source(shifter)):
-                    shifter_sources.add(route["track"])
-            except ValueError:
-                # The owning strip reports invalid device settings in read_devices.
-                pass
+        collect_sidechains(strip, detector_ids, midi_key_sources)
     track_names = {t.get("Id"): value(t, "Name/EffectiveName", t.tag) for t in tracks}
     audio_track_ids = {"MidiTrack" + t.get("Id", ""): "AudioTrack" + t.get("Id", "")
                        for t in tracks if t.tag == "AudioTrack"}
@@ -599,7 +598,7 @@ def parse(path, *, asset_root=None):
                      if value(c, "Disabled", "false") != "true"]
             muted = value(track, MIXER + "/Speaker", "true") == "false"
             detector_source = track.get("Id") in detector_ids
-            shifter_source = track.tag + track.get("Id", "") in shifter_sources
+            midi_key_source = track.tag + track.get("Id", "") in midi_key_sources
             audible = not muted or detector_source
             if kind and audible:
                 mode = value(track, "DeviceChain/MainSequencer/MonitoringEnum", "1")
@@ -611,12 +610,12 @@ def parse(path, *, asset_root=None):
                     origin = f" from {track_names[source]}" if source in track_names else ""
                     label = "MIDI" if is_midi else "audio"
                     raise ValueError(f"active monitored {label} input {route}{origin}")
-            if kind and not (clips or detector_source or shifter_source):
+            if kind and not (clips or detector_source or midi_key_source):
                 continue
             if track.tag == "ReturnTrack" and track.get("Id") not in active_returns:
                 continue
             lanes = automation(track)
-            if track is not main and not (audible or shifter_source):
+            if track is not main and not (audible or midi_key_source):
                 continue
             if not kind and track.tag not in ("MainTrack", "MasterTrack", "ReturnTrack"):
                 raise ValueError(f"unsupported {track.tag}")
@@ -628,7 +627,7 @@ def parse(path, *, asset_root=None):
                     errors.append(f"{name}: output routing {route}")
                 item["sends"] = {}
                 active_sends = read_sends(track, returns, lanes, pre, item, errors) if audible else set()
-                if not (item["direct"] or active_sends or detector_source or shifter_source):
+                if not (item["direct"] or active_sends or detector_source or midi_key_source):
                     continue
                 active_returns.update(active_sends)
             if kind:
@@ -642,7 +641,7 @@ def parse(path, *, asset_root=None):
             else:
                 song["returns"].append(item)
             read_devices(track, item, path, tempo, errors, lanes, global_groove=global_groove,
-                         shifter_source=shifter_source, asset_root=asset_root,
+                         midi_key_source=midi_key_source, asset_root=asset_root,
                          clip_envelopes=is_midi and any(c.find("Envelopes/Envelopes/*") is not None for c in clips))
             # Saved sidechain routes identify a track number without its type.
             effects = [fx for strip in rack_strips(item) for fx in strip["effects"]]
@@ -669,7 +668,7 @@ def parse(path, *, asset_root=None):
                     if is_midi:
                         if clip.tag != "MidiClip":
                             raise ValueError(f"unsupported {clip.tag}")
-                        add_controller_lanes(item, track, clip, shifter_source=shifter_source)
+                        add_controller_lanes(item, track, clip, midi_key_source=midi_key_source)
                         item["notes"].extend(clip_notes(clip, include_scale=include_scale))
                     else:
                         append_audio_clip(item["audio_clips"], clip, path, tempo, *audio_bounds[clip])

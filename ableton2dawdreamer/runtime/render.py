@@ -11,7 +11,8 @@ import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
-from . import ROOT, audio_clips, dsp_file, eq8_source, instruments, operator_controllers, operator_oversample, operator_voices, racks, sfizz, shifter_midi
+from . import (ROOT, audio_clips, dsp_file, eq8_source, instruments, midi_sidechain,
+               operator_controllers, operator_oversample, physical, racks, sfizz, voice_schedule)
 from . import mix_stems as stem_export
 from .automation import (
     LATENCY_ALIGNED_AUTOMATION, automate, control_values, effect_automation_block, mixer_has_gain, operator_lane_stride,
@@ -131,6 +132,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         processor.compile_flags = [*processor.compile_flags, "-I", str(ROOT)]
         if dsp_source is not None:
             processor.set_dsp_string(dsp_source)
+        elif kind == "corpus":
+            processor.set_dsp_string(physical.source(kind, controls, automation, midi=input_count == 2))
+            controls = {}
         elif kind in ("eq8", "eq8_os"):
             controls = eq8_source.configure(processor, kind, controls)
         else:
@@ -194,9 +198,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 midi = effect["midi_source"]
                 notes, bend = midi_taps[midi["track"], midi["tap"]]
                 notes = [note for note in notes if note[2] >= midi_start]
-                count = shifter_midi.buffer_frames(notes, bend, rate, tempo, midi["glide"])
-                tuning = shifter_midi.tuning(notes, bend, rate, tempo, glide=midi["glide"],
-                                             bend_range=midi["bend_range"], frames=count)
+                tuning = midi_sidechain.tuning(effect["kind"], midi, notes, bend, rate, tempo)
                 control = playback(name + "-midi", tuning)
                 midi_controls.append((control.processor, tuning))
                 inputs.append(control)
@@ -300,7 +302,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     def instrument_source(track_name, part, release, host, nodes, sample_rate, bend=None, drift_controllers=None):
         key, instrument, notes, note_end = part
         kind = instrument["kind"]
-        if kind == "analog" and not instrument.get("mono_schedule"):
+        if kind == "collision":
+            notes = physical.collision_notes(notes, sample_rate, tempo, instrument["controls"])
+        if kind in ("analog", "collision") and not instrument.get("mono_schedule"):
             # Never allocate more independent synth voices than note attacks.
             instrument = dict(instrument, voices=min(instrument["voices"], max(1, len(notes))))
         controls = instrument["controls"]
@@ -334,7 +338,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             nodes.append((mixer, voices))
             return mixer
 
-        if kind == "operator_fm" and not controls.get("opFilter") and not operator_voices.active_carriers(controls):
+        if kind == "operator_fm" and not controls.get("opFilter") and not voice_schedule.active_carriers(controls):
             return connect_voice(host.make_playback_processor(key, np.zeros((2, 1), dtype=np.float32)))
         scheduled = instrument.get("mono_schedule")
         if kind == "drum_sampler":
@@ -349,14 +353,14 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             return voice_bank(buffers, "glide", sample_host_voices=True)
 
         poly_glide = instrument.get("poly_glide")
-        slots = operator_voices.allocate(instrument, notes, tempo, sample_rate, release)
+        slots = voice_schedule.allocate(instrument, notes, tempo, sample_rate, release)
         glide = instruments.poly_glide_buffer(notes, tempo, sample_rate) if poly_glide else None
         if slots:
             limit_frames = None if render_limit is None else math.ceil(render_limit * sample_rate)
 
             def slot_buffers():
                 for slot in slots:
-                    buffer = operator_voices.control_buffer(slot, sample_rate, release, limit_frames)
+                    buffer = voice_schedule.control_buffer(slot, sample_rate, release, limit_frames)
                     if glide is not None:
                         lane = glide[0, :buffer.shape[1]]
                         buffer = np.vstack((buffer, np.pad(lane, (0, buffer.shape[1] - len(lane)))))

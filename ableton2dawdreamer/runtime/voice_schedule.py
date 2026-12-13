@@ -1,6 +1,32 @@
-"""Schedule recycled Operator voices and preserve note-on and release timing."""
+"""Resolve held notes and schedule recycled synth voices."""
 import math
+from operator import itemgetter
 from typing import NamedTuple
+
+
+def mono_events(notes, frame, priority):
+    """Resolve each frame as a unit so simultaneous releases never retune a note."""
+    changes = {}
+    for i, (key, velocity, start, duration) in enumerate(notes):
+        begin = frame(start)
+        end = max(begin + 1, frame(start + duration))
+        changes.setdefault(begin, ([], []))[1].append((i, key, velocity))
+        changes.setdefault(end, ([], []))[0].append(i)
+    held = {}
+    events = {0: (None, False)}
+    for time, (offs, ons) in sorted(changes.items()):
+        for i in offs:
+            del held[i]
+        overlap = bool(held)
+        for note in ons:
+            held[note[0]] = note
+        if priority == 2:  # last note
+            target = next(reversed(held.values()), None)
+        else:
+            choose = max if priority == 0 else min
+            target = choose(held.values(), key=itemgetter(1), default=None)
+        events[time] = target, overlap
+    return events
 
 
 class Trigger(NamedTuple):
@@ -21,6 +47,8 @@ def release_occupancy(device, key, velocity, duration, bound):
     c = device["controls"]
     if device["kind"] == "operator":
         return min(bound, c["release"])
+    if device["kind"] != "operator_fm":
+        return bound
     if (device.get("automation") or device.get("filter_tail_seconds")
             or any(c.get(f"opMatrix{source}Time") for source in ("Pressure", "Key", "Velocity"))
             or c.get("opPitchBTarget") == 23 or c.get("opLfoSecondaryTarget") == 23):
@@ -43,13 +71,13 @@ def release_occupancy(device, key, velocity, duration, bound):
 
 
 def allocate(device, notes, tempo, rate, release):
-    if device["kind"] not in ("operator", "operator_fm") or device.get("mono_schedule"):
+    if device["kind"] not in ("operator", "operator_fm", "collision") or device.get("mono_schedule"):
         return []
     scale = 60 * rate / tempo
     slots = []
     # A native FM voice kept alive across quiet envelope stages can lose the
     # next attack after the allocator reuses it. Drive recycled voices directly.
-    explicit = device["kind"] == "operator_fm" and len(notes) > device["voices"]
+    explicit = device["kind"] != "operator" and len(notes) > device["voices"]
     retrigger = device.get("retrigger", True)
     for key, velocity, start, duration in sorted(notes, key=lambda n: n[2]):
         begin = round(start * scale)
