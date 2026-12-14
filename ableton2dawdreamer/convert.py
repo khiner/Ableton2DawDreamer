@@ -2,7 +2,6 @@
 
 import argparse
 from contextlib import contextmanager
-from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from itertools import count
 import gzip
@@ -12,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+from random import Random
 import re
 import shutil
 import tempfile
@@ -19,12 +19,15 @@ import xml.etree.ElementTree as ET
 
 from . import macros, racks, resonators
 from .runtime.racks import instruments as rack_instruments, post_fx, strips as rack_strips
-from .audio_clips import append_audio_clip, audio_clip_bounds
+from .audio_clips import append_audio_clip
 from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, parse_effect
 from .fx_delaylimit import filter_delay_automation
-from .live_xml import fixed_tempo, integer, midi_sidechain, number, sidechain_track, value
+from .grooves import groove_pool
+from .live_xml import (automation_point, clip_bounds, clip_envelopes, enabled_notes, fixed_tempo, integer, loop_settings,
+                       midi_sidechain, number, sidechain_track, value)
 from .runtime.instruments import validate_instrument_notes
-from .runtime.midi import CLIP_CONTROLLERS, PITCH_BEND, UnboundedNoteEcho
+from .runtime.midi import CLIP_CONTROLLERS, PITCH_BEND, UnboundedNoteEcho, retrigger
+from .runtime.parameters import envelope_value
 from .runtime.physical import STRIKE_CONTROLLERS
 from .runtime.routing import routing_plan
 from .instruments import ELECTRIC_KNOBS, parse_instrument
@@ -72,25 +75,18 @@ def bind_resonator_scales(effects, live, clips):
                 effect.setdefault("automation", {})[control] = points
 
 
-def clip_segments(clip):
-    start = float(value(clip, "CurrentStart"))
-    end = float(value(clip, "CurrentEnd"))
-    left = float(value(clip, "Loop/LoopStart"))
-    right = float(value(clip, "Loop/LoopEnd"))
-    position = left + float(value(clip, "Loop/StartRelative"))
-    loop = value(clip, "Loop/LoopOn") == "true"
-    if not all(map(math.isfinite, (start, end, left, right, position))) or end < start or start < 0:
-        raise ValueError("invalid arrangement clip bounds")
-    if loop and (right <= left or position >= right):
-        raise ValueError("invalid clip loop")
-    cursor = start
+def clip_segments(bounds, loop):
+    cursor, end = bounds
+    position = loop["offset"]
     while cursor < end:
-        length = min(end - cursor, right - position) if loop else end - cursor
+        length = end - cursor
+        if loop["loop"]:
+            length = min(length, loop["loop_end"] - position)
         if cursor + length <= cursor:
             raise ValueError("clip loop cannot advance at this beat position")
         yield cursor, position, length
         cursor += length
-        position = left
+        position = loop["loop_start"]
 
 
 def clip_controller_lanes(track, clip, *, sfizz=False):
@@ -98,48 +94,26 @@ def clip_controller_lanes(track, clip, *, sfizz=False):
     if sfizz:
         # Live reserves slots 0 and 1 for bend and pressure; CCn is slot n + 2.
         indexes.update((cc + 2, f"cc{cc}") for cc in range(120))
-    targets = {}
-    for index, label in indexes.items():
-        target = track.find(f"DeviceChain/MainSequencer/MidiControllers/ControllerTargets.{index}")
-        if target is not None:
-            targets[target.get("Id")] = label
+    fields = {f"MidiControllers/ControllerTargets.{i}": label for i, label in indexes.items()}
     result = {}
-    for envelope in clip.findall("Envelopes/Envelopes/*"):
-        label = targets.get(value(envelope, "EnvelopeTarget/PointeeId"))
-        if label is None or envelope.find("LoopSlot/Value/*") is not None:
-            raise ValueError("unsupported clip envelope target or independent envelope loop")
-        if label in result:
-            raise ValueError(f"duplicate clip envelope for {label}")
+    lanes = clip_envelopes(track, clip, fields)
+    if not lanes:
+        return result
+    bounds = clip_bounds(clip)
+    loop = loop_settings(clip)
+    for label, lane in lanes.items():
         low, high, scale = (-8192, 8191, 8192) if label == PITCH_BEND else (0, 127, 127)
-        times, values = [], []
-        for event in envelope.findall("Automation/Events/*"):
-            if event.tag != "FloatEvent" or any(k.startswith("CurveControl") for k in event.attrib):
-                raise ValueError(f"unsupported envelope curve for {label}")
-            time, setting = float(event.attrib["Time"]), float(event.attrib["Value"])
-            if not math.isfinite(time) or not low <= setting <= high or (times and time < times[-1]):
+        events = lane["points"]
+        for event in events:
+            if not low <= event[1] <= high:
                 raise ValueError(f"invalid clip envelope point for {label}")
-            times.append(time)
-            values.append(setting / scale)
-        if not times:
-            continue
-
-        def at(time, *, left_limit=False):
-            right = (bisect_left if left_limit else bisect_right)(times, time)
-            if right == 0:
-                return values[0]
-            if right == len(times):
-                return values[-1]
-            left = right - 1
-            fraction = (time - times[left]) / (times[right] - times[left])
-            return values[left] + fraction * (values[right] - values[left])
-
+            event[1] /= scale
         points = []
-        for cursor, position, length in clip_segments(clip):
+        for cursor, position, length in clip_segments(bounds, loop):
             end = position + length
-            points.append([cursor, at(position)])
-            points.extend([cursor + beat - position, v] for beat, v in zip(times, values)
-                          if position < beat < end)
-            points.append([cursor + length, at(end, left_limit=True)])
+            points.append([cursor, envelope_value(events, position)])
+            points.extend([cursor + beat - position, v] for beat, v in events if position < beat < end)
+            points.append([cursor + length, envelope_value(events, end, left_limit=True)])
         if points:
             result[label] = points
     return result
@@ -204,58 +178,77 @@ def bind_controller_lanes(instrument, lanes):
         _append_controller_lane(instrument.setdefault("automation", {}), key, points)
 
 
-def clip_notes(clip, *, include_scale=False):
+def clip_events(clip, groove, loop_start, scale, seed):
+    """Apply the groove once, before drawing probability and velocity on each pass."""
+    lanes = defaultdict(list)
+    for pitch, note in enabled_notes(clip):
+        probability = float(note.get("Probability", 1))
+        deviation = float(note.get("VelocityDeviation", 0))
+        velocity = float(note.attrib["Velocity"])
+        release_velocity = float(note.get("OffVelocity", 64))
+        beat = float(note.attrib["Time"])
+        duration = float(note.attrib["Duration"])
+        if not (0 <= pitch <= 127 and 1 <= velocity <= 127 and 0 <= release_velocity <= 127
+                and 0 <= probability <= 1 and -127 <= deviation <= 127
+                and math.isfinite(beat) and 0 < duration < math.inf):
+            raise ValueError(f"invalid MIDI event on pitch {pitch}")
+        if groove:
+            beat, duration, velocity = groove.apply(pitch, beat, duration, velocity, seed, loop_start)
+        extra = (release_velocity,) if release_velocity != 64 or scale is not None else ()
+        if scale is not None:
+            extra += (scale,)
+        lanes[pitch].append((pitch, velocity, beat, duration, probability, deviation, *extra))
+    for lane in lanes.values():
+        if groove:
+            # Quantized ties favor longer gates, then the later source hit.
+            lane.reverse()
+            lane.sort(key=lambda n: (n[2], -n[3]))
+        else:
+            lane.sort(key=lambda n: n[2])
+
+    # Initially tied pitches ascend. Each new hit queues behind those already waiting.
+    sequence = count()
+    return list(heapq.merge(*(lanes[p] for p in sorted(lanes)), key=lambda n: (n[2], next(sequence))))
+
+
+def clip_notes(clip, *, include_scale=False, grooves=None, seed=0):
     if value(clip, "Disabled", "false") == "true":
         return []
-    if value(clip, "GrooveSettings/GrooveId", "-1") != "-1":
-        raise ValueError("clip groove")
+    groove_id = value(clip, "GrooveSettings/GrooveId", "-1")
+    groove = None
+    if groove_id != "-1":
+        if grooves is None:
+            raise ValueError(f"missing Groove Pool entry {groove_id}")
+        groove = grooves(groove_id)
+    if clip.find("Notes/NoteProbabilityGroups/*") is not None:
+        raise ValueError("grouped note probability")
     if clip.find("Notes/PerNoteEventStore/EventLists/*") is not None:
         raise ValueError("per-note expression")
     scale = clip_scale(clip) if include_scale else None
-    lanes = defaultdict(list)
-    for key in clip.findall("Notes/KeyTracks/KeyTrack"):
-        pitch = int(value(key, "MidiKey"))
-        for note in key.findall("Notes/MidiNoteEvent"):
-            if note.get("IsEnabled", "true") == "false":
-                continue
-            if float(note.get("Probability", 1)) != 1 or float(note.get("VelocityDeviation", 0)):
-                raise ValueError("randomized MIDI note")
-            velocity = float(note.attrib["Velocity"])
-            release_velocity = float(note.get("OffVelocity", 64))
-            beat = float(note.attrib["Time"])
-            duration = float(note.attrib["Duration"])
-            if not (
-                0 <= pitch <= 127
-                and 1 <= velocity <= 127
-                and 0 <= release_velocity <= 127
-                and math.isfinite(beat)
-                and math.isfinite(duration)
-                and duration > 0
-            ):
-                raise ValueError(f"invalid MIDI event on pitch {pitch}")
-            extra = (release_velocity,) if release_velocity != 64 or scale is not None else ()
-            if scale is not None:
-                extra += (scale,)
-            lanes[pitch].append((pitch, velocity, beat, duration, *extra))
-    # Initially tied pitches ascend. A lane advancing to another onset
-    # goes behind any lanes already waiting there.
-    sequence = count()
-
-    def ordered_lane(notes):
-        for note in sorted(notes, key=lambda n: n[2]):
-            yield note[2], next(sequence), note
-
-    streams = (ordered_lane(lanes[pitch]) for pitch in sorted(lanes))
-    events = [note for _, _, note in heapq.merge(*streams)]
+    bounds = clip_bounds(clip)
+    loop = loop_settings(clip)
+    events = clip_events(clip, groove, loop["loop_start"], scale, seed)
+    rng = Random(seed)
     notes = []
-    for cursor, position, length in clip_segments(clip):
-        for pitch, vel, beat, duration, *extra in events:
+    # Pickups whose releases lie beyond the loop are never revisited.
+    loop_end = loop["loop_end"] if loop["loop"] else math.inf
+    for cursor, position, length in clip_segments(bounds, loop):
+        for pitch, vel, beat, duration, probability, deviation, *extra in events:
             offset = beat - position
-            if offset < 0 < offset + duration:
-                raise ValueError(f"note {pitch} already sounding at trim or loop start {position}")
-            if 0 <= offset < length:
-                notes.append((pitch, vel, cursor + offset, min(duration, length - offset), *extra))
-    return notes
+            # Ignore rounding dust at the exclusive end of a partial loop.
+            if offset < -1e-10 or offset >= length - 1e-10:
+                continue
+            offset = max(0, offset)
+            if probability < 1 and rng.random() >= probability:
+                continue
+            if deviation:
+                vel = rng.uniform(vel, min(127, max(1, vel + deviation)))
+            if beat < loop["loop_start"] and beat + duration > loop_end + 1e-10:
+                duration = bounds[1] - (cursor + offset)
+            else:
+                duration = min(duration, length - offset)
+            notes.append((pitch, vel, cursor + offset, duration, *extra))
+    return retrigger(notes) if groove else notes
 
 
 class ConversionError(ValueError):
@@ -359,40 +352,17 @@ def automation(track):
         if target not in targets:
             raise ValueError(f"unsupported track automation target {target}")
         owner, control, expected = targets[target]
-        is_switch = expected == "BoolEvent"
         label = f"{owner.tag}/{control}"
-        is_free_time = owner.tag == "FilterDelay" and control.partition("_")[0] == "milliseconds"
-        points = []
-        for event in events:
-            if event.tag != expected:
-                raise ValueError(f"unsupported event {event.tag} for {label}")
-            shape = []
-            if any(k.startswith("CurveControl") for k in event.attrib):
-                if expected != "FloatEvent":
-                    raise ValueError(f"unsupported automation curve for {label}")
-                for k in ("1X", "1Y", "2X", "2Y"):
-                    number = float(event.get("CurveControl" + k, "nan"))
-                    if not 0 <= number <= 1:
-                        raise ValueError(f"invalid curve control {k} for {label}")
-                    shape.append(number)
-            beat = float(event.attrib["Time"])
-            raw = event.attrib["Value"]
-            if is_switch and raw not in ("true", "false"):
-                raise ValueError(f"invalid switch value {raw} for {label}")
-            setting = float(raw == "true") if is_switch else float(raw)
-            if not math.isfinite(beat) or not math.isfinite(setting):
-                raise ValueError(f"nonfinite automation for {label}")
-            if expected == "EnumEvent" and not setting.is_integer():
-                raise ValueError(f"invalid enum value {raw} for {label}")
-            if is_free_time and not 1 <= setting <= 999:
-                raise ValueError(f"invalid free time {setting:g} ms for {label}")
-            point = [max(0, beat), setting]
-            if shape:
-                point.append(shape)
-            points.append(point)
-        if len(points) > 1 and float(events[0].attrib["Time"]) >= 0:
+        points = [automation_point(event, label, expected) for event in events]
+        if owner.tag == "FilterDelay" and control.partition("_")[0] == "milliseconds":
+            for _, setting, *_ in points:
+                if not 1 <= setting <= 999:
+                    raise ValueError(f"invalid free time {setting:g} ms for {label}")
+        if len(points) > 1 and points[0][0] >= 0:
             # Live reserves the first event for the initial envelope value.
             points = points[1:]
+        for point in points:
+            point[0] = max(0, point[0])
         owner_lanes = lanes.setdefault(owner, {})
         if control in owner_lanes:
             raise ValueError(f"duplicate automation for {label}")
@@ -580,7 +550,7 @@ def monitoring(track):
     return mode == "0" or (mode == "1" and armed)
 
 
-def parse(path, *, asset_root=None):
+def parse(path, *, asset_root=None, seed=0):
     path = Path(path).resolve()
     with gzip.open(path) as stream:
         root = ET.parse(stream).getroot()
@@ -599,6 +569,7 @@ def parse(path, *, asset_root=None):
     except (KeyError, ValueError) as error:
         raise ConversionError(f"{value(main, 'Name/EffectiveName', main.tag)}: {error}") from error
     global_groove = float(value(main, MIXER + "/GlobalGrooveAmount", "0"))
+    grooves = groove_pool(live, global_groove)
     tracks = list(saved_tracks)
     detector_ids, midi_key_sources = set(), set()
     track_names = {t.get("Id"): value(t, "Name/EffectiveName", t.tag) for t in tracks}
@@ -634,17 +605,16 @@ def parse(path, *, asset_root=None):
             has_arrangement_clip |= bool(events)
             clips = {}
             for clip in events:
-                if is_midi:
-                    end = float(value(clip, "CurrentEnd"))
-                else:
-                    try:
-                        start, end = audio_clip_bounds(clip)
-                    except ValueError as error:
-                        errors.append(_clip_error(name, clip, error))
-                        continue
+                try:
+                    if clip.tag != kind + "Clip":
+                        raise ValueError(f"unsupported {track.tag} event {clip.tag}")
+                    start, end = clip_bounds(clip)
+                except ValueError as error:
+                    errors.append(_clip_error(name, clip, error))
+                    continue
                 song["end"] = max(song["end"], end)  # Disabled clips also set the render length.
                 if value(clip, "Disabled", "false") != "true":
-                    clips[clip] = (float(value(clip, "CurrentStart")) if is_midi else start, end)
+                    clips[clip] = (start, end)
             # Only a saved mute requires reading activator automation before pruning empty tracks.
             muted = value(track, MIXER + "/Speaker", "true") == "false"
             lanes = automation(track) if muted else None
@@ -734,12 +704,12 @@ def parse(path, *, asset_root=None):
             for clip in sorted(clips, key=order):
                 try:
                     if is_midi:
-                        if clip.tag != "MidiClip":
-                            raise ValueError(f"unsupported {clip.tag}")
                         add_controller_lanes(item, track, clip, midi_key_source=midi_key_source)
-                        item["notes"].extend(clip_notes(clip, include_scale=include_scale))
+                        clip_seed = f"{seed}:{item['id']}:{clip.get('Id')}:{clips[clip][0]}"
+                        item["notes"].extend(clip_notes(clip, include_scale=include_scale,
+                                                       grooves=grooves, seed=clip_seed))
                     else:
-                        append_audio_clip(item["audio_clips"], clip, path, tempo, *clips[clip])
+                        append_audio_clip(item["audio_clips"], track, clip, path, tempo, *clips[clip])
                 except (ValueError, OSError) as error:
                     errors.append(_clip_error(name, clip, error))
             if is_midi:
@@ -816,8 +786,8 @@ def _copy_asset(project, source, relative):
     return relative.as_posix()
 
 
-def convert(source, output, *, asset_root=None):
-    song = parse(source, asset_root=asset_root)
+def convert(source, output, *, asset_root=None, seed=0):
+    song = parse(source, asset_root=asset_root, seed=seed)
     with project_output(output) as project:
         strips = list(rack_strips(*song["tracks"], *song["returns"], song["main"]))
         required = {"mixer", *(effect["kind"] for strip in strips for effect in strip["effects"]
@@ -863,13 +833,18 @@ def convert(source, output, *, asset_root=None):
         write_json(project / "arrangement.json", song)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def add_source_options(parser):
     parser.add_argument("set", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--seed", type=int, default=0, help="seed for MIDI clip randomness")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_source_options(parser)
     parser.add_argument("--asset-root", type=Path, help="root directory of an external SFZ library")
     args = parser.parse_args()
     try:
-        convert(args.set, args.output, asset_root=args.asset_root)
+        convert(args.set, args.output, asset_root=args.asset_root, seed=args.seed)
     except (ValueError, OSError, ET.ParseError, EOFError, KeyError) as error:
         parser.exit(1, f"{error}\n")

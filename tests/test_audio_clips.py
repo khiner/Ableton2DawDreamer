@@ -1,16 +1,20 @@
 """Exercise portable Arrangement audio projects against Live exports."""
 
+from copy import deepcopy
 import json
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import soundfile as sf
 
 from ableton2dawdreamer.convert import ConversionError, parse
+from ableton2dawdreamer.runtime.audio_clips import track_audio
 from tests import FIXTURES
+from tests.live_set_xml import field, set_value, signal_set
 from tests.test_render import convert_cli, render_cli
 from tests.test_conversion import read_live_set, write_live_set
 
@@ -44,6 +48,71 @@ def dominant_frequency(signal, rate):
 
 
 class AudioClipTests(unittest.TestCase):
+    def test_clip_pitch_and_independent_gain_loop(self):
+        tree = signal_set(4, IsWarped=True, PitchCoarse=-2, PitchFine=50)
+        seq = tree.find(".//AudioTrack/DeviceChain/MainSequencer")
+        events = seq.find("Sample/ArrangerAutomation/Events")
+        clip = events[0]
+        set_value(clip, "Loop/LoopOn", True)
+        set_value(clip, "Loop/LoopEnd", 2)
+        for i, marker in enumerate(clip.find("WarpMarkers")):
+            marker.attrib.update(BeatTime=str(4*i), SecTime=str(2.5*i))
+
+        def lane(name, points):
+            target = seq.find(name + "ModulationTarget").get("Id")
+            env = ET.SubElement(clip.find("Envelopes/Envelopes"), "ClipEnvelope", Id=target)
+            field(env, "EnvelopeTarget/PointeeId", target)
+            automation = ET.SubElement(ET.SubElement(env, "Automation"), "Events")
+            for beat, value in points:
+                ET.SubElement(automation, "FloatEvent", Time=str(beat), Value=str(value))
+            return env
+
+        lane("Transposition", [(0, 0), (1, 0), (1, 7), (2, 7)])
+        gain = lane("Volume", [(0, 0), (1, 1)])
+        gain.find(".//FloatEvent").set("CurveControl1Y", "0")
+        loop = deepcopy(clip.find("Loop"))
+        set_value(loop, "LoopEnd", 1)
+        ET.SubElement(ET.SubElement(gain, "LoopSlot"), "Value").append(loop)
+        plain = deepcopy(clip)
+        plain.set("Time", "4")
+        for key, val in (("CurrentStart", 4), ("CurrentEnd", 6), ("IsWarped", False), ("Loop/LoopOn", False)):
+            set_value(plain, key, val)
+        events.append(plain)
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            t = np.arange(120000) / 48000
+            sf.write(root / "Signal.wav", .3 * np.sin(2*np.pi*440*t) * (t % .625 < .58), 48000)
+            write_live_set(tree, root / "notes.als")
+            convert_cli(root / "notes.als", root / "bundle")
+            (root / "Signal.wav").unlink()
+            for rate in RATES:
+                audio, _ = render_project(root / "bundle", root, rate)
+                for beat, pitch in enumerate((-1.5, 5.5, -1.5, 5.5, -1.5, -1.5)):
+                    tone = beat_region(audio[:, 0], rate, 96, beat+.4, beat+.6)
+                    self.assertAlmostEqual(dominant_frequency(tone, rate), 440 * 2**(pitch/12), delta=1)
+                    # Halfway along the cubic the value is .3125. Warp off ignores both lanes.
+                    self.assertAlmostEqual(20*np.log10(rms(tone)*np.sqrt(2)/.3),
+                                           -13.75 if beat < 4 else 0, delta=.6)
+
+    def test_pitched_attacks_follow_warp_markers(self):
+        with TemporaryDirectory() as temp:
+            clip = dict(sample="hits.wav", start=0, end=4, fade_in=0, fade_out=0, gain=1,
+                        offset=0, loop=False, warp_markers=[[0, 0], [1.5, 1], [4, 2]])
+            for rate in RATES:
+                t = np.arange(400) / rate
+                burst = np.zeros(rate // 2)
+                burst[:len(t)] = .7 * np.exp(-600*t) * np.cos(2*np.pi*1000*t)
+                sf.write(Path(temp) / "hits.wav", np.tile(burst, 4), rate)
+                for pitch in (-12, 12):
+                    audio, _ = track_audio([dict(clip, transpose=pitch)], Path(temp), rate, 120)
+                    for second in (0, .375, .75, 1.375):
+                        center = round(second * rate)
+                        left = max(0, center - 480)
+                        window = abs(audio[0, left:center+480])
+                        self.assertLessEqual(abs(left + np.argmax(window) - center), 4)
+                        self.assertGreater(window.max(), .6)
+
     def test_unsupported_beats_and_fade_shapes_identify_clip(self):
         name = "Arrangement Audio Holdout.als"
         for clip_name, field, value in (

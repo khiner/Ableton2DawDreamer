@@ -1,4 +1,4 @@
-"""Read static scalar parameters from a saved Live device."""
+"""Read saved Live parameters, clip timing and envelopes."""
 
 import math
 
@@ -30,6 +30,85 @@ def require(node, settings):
             except ValueError:
                 pass
             raise ValueError(f"{node.tag}/{key} = {actual} (requires {expected})")
+
+
+def automation_point(event, label, expected="FloatEvent"):
+    if event.tag != expected:
+        raise ValueError(f"unsupported event {event.tag} for {label}")
+    time = float(event.get("Time", "nan"))
+    raw = event.get("Value", "nan")
+    if expected == "BoolEvent" and raw not in ("true", "false"):
+        raise ValueError(f"invalid switch value {raw} for {label}")
+    setting = float(raw == "true") if expected == "BoolEvent" else float(raw)
+    if not math.isfinite(time) or not math.isfinite(setting):
+        raise ValueError(f"nonfinite automation for {label}")
+    if expected == "EnumEvent" and not setting.is_integer():
+        raise ValueError(f"invalid enum value {raw} for {label}")
+    point = [time, setting]
+    if any(k.startswith("CurveControl") for k in event.attrib):
+        if expected != "FloatEvent":
+            raise ValueError(f"unsupported automation curve for {label}")
+        # Live omits individual coordinates at the neutral midpoint.
+        handles = [float(event.get("CurveControl" + k, ".5")) for k in ("1X", "1Y", "2X", "2Y")]
+        if not all(0 <= x <= 1 for x in handles):
+            raise ValueError(f"invalid curve control for {label}")
+        point.append(handles)
+    return point
+
+
+def clip_bounds(clip):
+    start = number(clip, "CurrentStart", 0)
+    return start, number(clip, "CurrentEnd", start)
+
+
+def loop_settings(owner):
+    loop = owner.find("Loop")
+    if loop is None:
+        raise ValueError("missing clip loop")
+    left, right = number(loop, "LoopStart"), number(loop, "LoopEnd")
+    offset = left + number(loop, "StartRelative")
+    repeat = bool(flag(loop, "LoopOn"))
+    if not math.isfinite(offset) or (owner.tag != "MidiClip" and offset > right) or (repeat and max(left, offset) >= right):
+        raise ValueError("invalid clip loop")
+    return dict(offset=offset, loop_start=left, loop_end=right, loop=repeat)
+
+
+def enabled_notes(clip):
+    """Iterate active notes in their saved pitch lanes, including Groove Pool patterns."""
+    for lane in clip.findall("Notes/KeyTracks/KeyTrack"):
+        pitch = int(value(lane, "MidiKey"))
+        for note in lane.findall("Notes/MidiNoteEvent"):
+            if note.get("IsEnabled") != "false":
+                yield pitch, note
+
+
+def clip_envelopes(track, clip, fields):
+    """Resolve clip-local envelopes against the owning sequencer's target IDs."""
+    envelopes = clip.findall("Envelopes/Envelopes/*")
+    if not envelopes:
+        return {}
+    targets = {node.get("Id"): key for path, key in fields.items()
+               if (node := track.find("DeviceChain/MainSequencer/" + path)) is not None}
+    lanes = {}
+    for env in envelopes:
+        target = value(env, "EnvelopeTarget/PointeeId")
+        if target not in targets:
+            raise ValueError(f"unsupported clip envelope target {target}")
+        key = targets[target]
+        if key in lanes:
+            raise ValueError(f"duplicate clip envelope for {key}")
+        points = [automation_point(e, key) for e in env.findall("Automation/Events/*")]
+        if any(a[0] > b[0] for a, b in zip(points, points[1:])):
+            raise ValueError(f"unordered clip envelope for {key}")
+        slot = env.find("LoopSlot/Value")
+        independent = slot is not None and len(slot) > 0
+        if clip.tag == "MidiClip" and (independent or any(len(p) > 2 for p in points)):
+            raise ValueError(f"unsupported MIDI envelope curve or independent loop for {key}")
+        if points:
+            lanes[key] = {"points": points}
+            if independent:
+                lanes[key].update(loop_settings(slot))
+    return lanes
 
 
 def fixed_tempo(main, *, reject_changes=False):

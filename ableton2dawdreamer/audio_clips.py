@@ -2,16 +2,12 @@
 
 import math
 
-from .live_xml import flag, integer, number, require
+from .live_xml import clip_envelopes, flag, integer, loop_settings, number, require
 from .runtime import TIME_TICKS
 from .sample_assets import sample_file
 
 
-def audio_clip_bounds(clip):
-    if clip.tag != "AudioClip":
-        raise ValueError(f"unsupported AudioTrack event {clip.tag}")
-    start = number(clip, "CurrentStart", 0)
-    return start, number(clip, "CurrentEnd", start)
+AUDIO_ENVELOPES = {"VolumeModulationTarget": "gain", "TranspositionModulationTarget": "pitch"}
 
 
 def warp_markers(clip):
@@ -66,11 +62,10 @@ def read_fades(clip, start, end, tempo, warped, preceding):
     return result
 
 
-def append_audio_clip(clips, clip, set_path, tempo, start, end):
-    require(clip, {"PitchCoarse": 0, "PitchFine": 0, "GrooveSettings/GrooveId": -1,
-                   "IsSongTempoLeader": "false", "HiQ": "true"})
-    if clip.find("Envelopes/Envelopes/*") is not None:
-        raise ValueError("AudioClip/Envelopes contains a clip envelope")
+def append_audio_clip(clips, track, clip, set_path, tempo, start, end):
+    require(clip, {"GrooveSettings/GrooveId": -1, "IsSongTempoLeader": "false", "HiQ": "true"})
+    pitch = integer(clip, "PitchCoarse", 48, low=-48) + number(clip, "PitchFine", -99, 99) / 100
+    envelopes = clip_envelopes(track, clip, AUDIO_ENVELOPES)
     previous = clips[-1] if clips else None
     if previous is not None:
         if start < previous["end"] - 1e-9:
@@ -78,21 +73,17 @@ def append_audio_clip(clips, clip, set_path, tempo, start, end):
         if not math.isclose(previous["end"], start, rel_tol=0, abs_tol=1e-9):
             previous = None
     warped = flag(clip, "IsWarped")
-    loop = bool(flag(clip, "Loop/LoopOn"))
-    left = number(clip, "Loop/LoopStart")
-    right = number(clip, "Loop/LoopEnd")
-    offset = left + number(clip, "Loop/StartRelative")
-    if not math.isfinite(offset):
-        raise ValueError("invalid AudioClip/Loop source offset")
-    if loop and not warped:
+    loop = loop_settings(clip)
+    if loop["loop"] and not warped:
         raise ValueError("AudioClip/Loop/LoopOn requires warp")
-    if offset > right or (loop and (right <= left or offset == right)):
-        raise ValueError("invalid AudioClip/Loop bounds or start")
     markers = warp_markers(clip) if warped else None
     fades = read_fades(clip, start, end, tempo, warped, previous)
     sample, _ = sample_file(clip.find("SampleRef/FileRef"), set_path, aiff=True)
-    result = dict(sample=sample, start=start, end=end, offset=offset, loop_start=left, loop_end=right,
-                  loop=loop, gain=number(clip, "SampleVolume", 0), **fades)
+    result = dict(sample=sample, start=start, end=end, gain=number(clip, "SampleVolume", 0), **loop, **fades)
+    if pitch:
+        result["transpose"] = pitch
+    if envelopes:
+        result["envelopes"] = envelopes
     if markers is not None:
         result["warp_markers"] = markers
     if previous is not None:
@@ -103,9 +94,11 @@ def append_audio_clip(clips, clip, set_path, tempo, start, end):
 def _suppress_split_fades(left, right, tempo):
     """A contiguous split of plain audio plays through its automatic fade edges."""
     if (left["sample"] != right["sample"] or left["gain"] != right["gain"]
+            or left.get("transpose") != right.get("transpose")
             or "warp_markers" in left or "warp_markers" in right or "crossfade_in" in right):
         return
-    split_offset = left["offset"] + (left["end"] - left["start"]) * 60 / tempo
+    speed = 2 ** (left.get("transpose", 0) / 12)
+    split_offset = left["offset"] + (left["end"] - left["start"]) * 60 / tempo * speed
     if not math.isclose(split_offset, right["offset"], rel_tol=0, abs_tol=1e-9):
         return
     for data, key in ((left, "fade_out"), (right, "fade_in")):

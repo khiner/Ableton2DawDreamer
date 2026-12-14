@@ -78,6 +78,11 @@ def smooth_lane(curve, width):
     return curve
 
 
+def send_db(travel):
+    db = 40 * (travel - 1) - 200 * np.maximum(0, .405 - travel) ** 2
+    return np.maximum(db, -70 + 1e-5 * travel)
+
+
 def mixer_level_curve(frames, values, positions, send, smooth_rate=None, chain=False):
     """Interpolate in Live fader travel, including the extended low-gain region."""
     # The input floor to unity ramp in Mixer Fader and Send defines this scale.
@@ -85,8 +90,7 @@ def mixer_level_curve(frames, values, positions, send, smooth_rate=None, chain=F
     top = 1 + 20 * math.log10(max(1, values.max())) / slope
     travel = np.append(np.linspace(0, knee, 65), top)
     if send:
-        db = 40 * (travel - 1) - 200 * np.maximum(0, knee - travel) ** 2
-        db = np.maximum(db, -70 + 1e-5 * travel)
+        db = send_db(travel)
     else:
         db = np.array([parameters.mixer_db(x) for x in travel])
     db[0] = -70

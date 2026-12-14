@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+from .convert import add_source_options
 from .portable import export, resolve_assets
 from .runtime.cli import add_geometry, add_render_options, geometry, load_json, render_options
 
@@ -21,8 +22,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     exporter = commands.add_parser("export", help="export an Arrangement and its asset manifest")
-    exporter.add_argument("set", type=Path)
-    exporter.add_argument("output", type=Path)
+    add_source_options(exporter)
     exporter.add_argument("--asset-root", type=Path, help="directory containing the source assets (default: Live project)")
     add_geometry(exporter)
     renderer = commands.add_parser("render", help="render a portable Arrangement to WAV")
@@ -34,7 +34,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "export":
-            export(args.set, args.output, asset_root=args.asset_root, **geometry(args))
+            export(args.set, args.output, asset_root=args.asset_root, seed=args.seed, **geometry(args))
         else:
             _render(args)
     except (ValueError, OSError, RuntimeError, ET.ParseError, EOFError, KeyError, TypeError) as error:

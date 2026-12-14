@@ -3,7 +3,7 @@ from bisect import bisect_right
 import math
 
 from .midi import apply_midi
-from .parameters import bezier_fraction
+from .parameters import envelope_value
 
 
 def strips(*tracks, audio_only=False):
@@ -59,18 +59,6 @@ def selector_levels(rack, zone, position):
     return entry, math.sin(math.pi/2 * amount)
 
 
-def selector_at(points, beat):
-    i = bisect_right(points, beat, key=lambda point: point[0])
-    if not i or i == len(points):
-        return points[max(0, i-1)][1]
-    start, a, *curve = points[i-1]
-    end, b = points[i][:2]
-    fraction = (beat - start) / (end - start)
-    if curve:
-        fraction = bezier_fraction(fraction, curve[0])
-    return a + fraction*(b-a)
-
-
 def route(rack, chain, notes):
     if "receive" in chain:
         key = chain["receive"]
@@ -81,7 +69,7 @@ def route(rack, chain, notes):
     lane = rack.get("selector_lane")
     for pitch, velocity, start, *rest in notes:
         # A hard switch only affects admission at note-on.
-        if lane and not selector_levels(rack, chain["selector"], selector_at(lane, start))[0]:
+        if lane and not selector_levels(rack, chain["selector"], envelope_value(lane, start))[0]:
             continue
         gain = zone_gain(chain["keys"], pitch) * zone_gain(chain["velocities"], velocity)
         if gain:

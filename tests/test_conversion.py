@@ -7,19 +7,28 @@ from unittest import mock
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from ableton2dawdreamer.convert import ConversionError, clip_controller_lanes, convert, parse
+from ableton2dawdreamer.convert import ConversionError, clip_controller_lanes, clip_notes, convert, parse
+from ableton2dawdreamer.grooves import groove_pool
 from tests import FIXTURES
+from tests.live_set_xml import read as read_live_set, set_value
 
 EXAMPLE = Path(__file__).parent.parent / "examples" / "Sine Send.als"
-
-
-def read_live_set(path):
-    return ET.fromstring(gzip.decompress(path.read_bytes()))
 
 
 def write_live_set(tree, path):
     """Write a temporary Set with its XML paths preserved."""
     path.write_bytes(gzip.compress(ET.tostring(tree)))
+
+
+def example_midi(*, groove=False, loop=False):
+    tree = read_live_set(EXAMPLE)
+    clip = tree.find(".//MidiTrack//ArrangerAutomation/Events/MidiClip")
+    if groove:
+        set_value(clip, "GrooveSettings/GrooveId", tree.find(".//Grooves/Groove").get("Id"))
+    if loop:
+        set_value(clip, "Loop/LoopOn", True)
+        set_value(clip, "Loop/LoopEnd", 1)
+    return tree, clip
 
 
 class ArrangementTests(unittest.TestCase):
@@ -47,6 +56,93 @@ class ArrangementTests(unittest.TestCase):
             write_live_set(tree, source)
             with self.assertRaisesRegex(ConversionError, "automation requires a fixed tempo"):
                 convert(source, Path(temp) / "project")
+
+    def test_groove_pool_matches_recorded_note_endpoints(self):
+        tree, clip = example_midi(groove=True)
+        groove = tree.find(".//Grooves/Groove")
+        note = clip.find(".//MidiNoteEvent")
+        note.attrib.update(Time=".13", Duration=".15", Velocity="80", OffVelocity="31")
+        for i, hit in enumerate(groove.findall(".//MidiNoteEvent")):
+            hit.set("Time", str(i / 4 + (0, .05, -.05, .08)[i % 4]))
+            hit.set("Velocity", str((60, 40, 80, 100)[i % 4]))
+        # Recorded after the clip, before the instrument, in Live 12.4.17.
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Groove.als"
+            for amount, q, timing, depth, velocity, attack, duration in (
+                (100, 50, 50, 50, 54.11023, 1.209, .138),
+                (100, 0, 50, -50, 64.37796, 1.143, .156),
+                (50, 100, 100, -100, 67.40157, 1.275, .120),
+            ):
+                set_value(tree, ".//GlobalGrooveAmount", amount)
+                for field, val in (("Quantization", q), ("Timing", timing), ("Velocity", depth)):
+                    set_value(groove, field + "Amount", val)
+                write_live_set(tree, source)
+                result = parse(source)["tracks"][0]["notes"][0]
+                self.assertEqual((result[0], result[4]), (69, 31))
+                self.assertAlmostEqual(result[1], velocity, delta=.00002)
+                self.assertAlmostEqual(result[2], attack)
+                self.assertAlmostEqual(result[3], duration)
+            set_value(groove, "Grid", 6)
+            write_live_set(tree, source)
+            with self.assertRaisesRegex(ConversionError, "Groove/Grid"):
+                parse(source)
+
+    def test_groove_timing_repeats_and_quantized_hits_retrigger(self):
+        tree, clip = example_midi(groove=True, loop=True)
+        groove = tree.find(".//Grooves/Groove")
+        a, b = clip.findall(".//MidiNoteEvent")
+        a.attrib.update(Time=".15", Duration=".375")
+        b.attrib.update(Time=".54", Duration=".19")
+        set_value(groove, "TimingAmount", 0)
+        set_value(groove, "QuantizationAmount", 100)
+        set_value(groove, "RandomAmount", 100)
+
+        def notes(amount):
+            return clip_notes(clip, grooves=groove_pool(tree.find("LiveSet"), amount))
+
+        self.assertEqual(notes(0)[:2], [(69, 100, 1.25, .25), (69, 60, 1.5, .19)])
+        hits = notes(100)
+        self.assertNotEqual(hits[0][2], 1.25)
+        self.assertAlmostEqual(hits[2][2] - hits[0][2], 1)
+        self.assertAlmostEqual(notes(50)[0][2] - 1.25, (hits[0][2] - 1.25) / 4)
+        b.set("Time", ".36")
+        self.assertEqual(len(notes(0)), 4)
+
+    def test_pickup_trim_and_loop_releases(self):
+        _, clip = example_midi()
+        for path, val in (("LoopStart", 1), ("LoopEnd", 2), ("StartRelative", -1), ("LoopOn", True)):
+            set_value(clip, "Loop/" + path, val)
+        pickup, repeated = clip.findall(".//MidiNoteEvent")
+        pickup.attrib.update(Time=".25", Duration="1.8")
+        repeated.attrib.update(Time="1.5", Duration=".9")
+        # Use separate lanes so the repeated note doesn't retrigger the pickup.
+        lane = clip.find("Notes/KeyTracks/KeyTrack")
+        lane.find("Notes").remove(repeated)
+        other = ET.SubElement(clip.find("Notes/KeyTracks"), "KeyTrack")
+        ET.SubElement(other, "MidiKey", Value="70")
+        ET.SubElement(other, "Notes").append(repeated)
+        wrapped = [(70, 60, t, .5) for t in (2.5, 3.5, 4.5)]
+        self.assertEqual(clip_notes(clip), [(69, 100, 1.25, 3.75), *wrapped])
+        pickup.set("Duration", "1.75")
+        self.assertEqual(clip_notes(clip)[0][3], 1.75)
+        set_value(clip, "Loop/StartRelative", .75)
+        self.assertEqual(clip_notes(clip), [(70, 60, 1.75, .5), (70, 60, 2.75, .5),
+                                           (70, 60, 3.75, .5), (70, 60, 4.75, .25)])
+
+    def test_clip_seed_replays_a_take_and_rerolls_each_pass(self):
+        _, clip = example_midi(loop=True)
+        set_value(clip, "CurrentEnd", 513)
+        a, b = clip.findall(".//MidiNoteEvent")
+        a.attrib.update(Probability=".5", VelocityDeviation="40")
+        b.attrib.update(Time=".5", Probability="0")
+        notes = clip_notes(clip, seed=43)
+        self.assertEqual(notes, clip_notes(clip, seed=43))
+        self.assertNotEqual(notes, clip_notes(clip, seed=44))
+        self.assertTrue(210 < len(notes) < 302)
+        self.assertTrue(all(t.is_integer() and 100 <= v <= 127 for _, v, t, _ in notes))
+        self.assertAlmostEqual(sum(n[1] for n in notes) / len(notes), 113.5, delta=2)
+        a.attrib.update(Probability="1", VelocityDeviation="-120")
+        self.assertTrue(all(1 <= n[1] <= 100 for n in clip_notes(clip)))
 
     def test_trimmed_looped_clip_controller_at_discontinuity(self):
         track = read_live_set(FIXTURES / "instrument_probes/Operator Pitch Bend.als").find(".//MidiTrack")

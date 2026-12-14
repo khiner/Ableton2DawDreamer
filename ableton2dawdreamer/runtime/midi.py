@@ -21,7 +21,7 @@ class UnboundedNoteEcho(ValueError):
     """Note Echo generates repeats that require an explicit transport stop."""
 
 
-def _retrigger(notes, *, shared_releases=False):
+def retrigger(notes, *, shared_releases=False):
     """Resolve attacks at the same pitch, optionally honoring every voice's note-off."""
     releases = {}
     if shared_releases:
@@ -134,13 +134,13 @@ def _note_echo(notes, device, tempo, stop):
             if next_time >= stop:
                 continue
         heappush(queue, (round(next_time, 10), repeat + 1, index, next_pitch, next_velocity))
-    return _retrigger(output)
+    return retrigger(output)
 
 
 def _arpeggiate(notes, device, tempo, end_beat):
     # Releases precede attacks at a shared boundary. Retrigger Off keeps the
     # clock aligned to the transport grid, including across a rest.
-    notes = _retrigger(notes)
+    notes = retrigger(notes)
     events = [event for i, (_, _, start, duration, *_) in enumerate(notes)
               for event in ((start, 1, i), (start + duration, 0, i))]
     hold = device.get("hold", False)
@@ -254,7 +254,7 @@ def _arpeggiate(notes, device, tempo, end_beat):
         else:
             active[pitch] = note
         held.add(pitch)
-    return _retrigger(output)
+    return retrigger(output)
 
 
 def _transpose(pitch, shift, context):
@@ -364,7 +364,7 @@ def _transform_notes(notes, device, rng):
             raise ValueError(f"unknown MIDI effect {kind}")
         if 0 <= pitch <= 127:
             output.append((pitch, velocity, start, duration, release, *context))
-    return _retrigger(output) if kind in ("scale", "random") else output
+    return retrigger(output) if kind in ("scale", "random") else output
 
 
 def _chord_notes(notes, device, tempo, rng):
@@ -402,7 +402,7 @@ def _chord_notes(notes, device, tempo, rng):
                 if voice_start + voice_duration == voice_start:
                     continue
                 output.append((voice_pitch, voice_velocity, voice_start, voice_duration, *metadata))
-    return _retrigger(sorted(output, key=_onset), shared_releases=True)
+    return retrigger(sorted(output, key=_onset), shared_releases=True)
 
 
 def _note_length(notes, device, tempo, end_beat):
@@ -436,7 +436,7 @@ def _note_length(notes, device, tempo, end_beat):
         output = [(*note[:3], stop - note[2], *note[4:])
                   for group, stop in zip(groups, (*starts[1:], end_beat))
                   for note in group if note[2] < stop]
-    return _retrigger(sorted(output, key=_onset))
+    return retrigger(sorted(output, key=_onset))
 
 
 def apply_midi(notes, devices, tempo, *, quantize_velocity=True, include_release_velocity=False,

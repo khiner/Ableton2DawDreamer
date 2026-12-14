@@ -1,5 +1,6 @@
 """Live knob travel, shared by macro mapping and Arrangement interpolation."""
 
+from bisect import bisect_left, bisect_right
 import math
 
 
@@ -51,6 +52,20 @@ def bezier_fraction(x, handles):
 
     t = _inverse(lambda t: cubic(t, x1, x2), x)
     return cubic(t, y1, y2)
+
+
+def envelope_value(points, beat, *, left_limit=False):
+    """At a jump, read the outgoing value at clip end and the incoming value at onset."""
+    search = bisect_left if left_limit else bisect_right
+    i = search(points, beat, key=lambda point: point[0])
+    if not i or i == len(points):
+        return points[max(0, i-1)][1]
+    start, a, *curve = points[i-1]
+    end, b = points[i][:2]
+    fraction = (beat - start) / (end - start)
+    if curve:
+        fraction = bezier_fraction(fraction, curve[0])
+    return a + fraction*(b-a)
 
 
 def mixer_db(travel):

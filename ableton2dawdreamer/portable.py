@@ -125,12 +125,12 @@ def resolve_assets(song, manifest, asset_root):
     return resolved
 
 
-def export(source, output, *, asset_root=None, rate=None, tail=None, frames=None, start_beat=None, end_beat=None):
+def export(source, output, *, asset_root=None, seed=0, rate=None, tail=None, frames=None, start_beat=None, end_beat=None):
     """Write arrangement.json and assets.json to a new directory without copying assets."""
     settings = render_settings(rate, tail, frames, start_beat, end_beat)
     source = Path(source).resolve()
     root = _root_dir(project_root(source.parent) if asset_root is None else asset_root)
-    arrangement, manifest = encode_assets(parse(source, asset_root=root), root)
+    arrangement, manifest = encode_assets(parse(source, asset_root=root, seed=seed), root)
     if settings:
         arrangement["render"] = settings
     with project_output(output) as project:
