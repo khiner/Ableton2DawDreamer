@@ -24,7 +24,13 @@ def read_rack(device, parent, lanes, read_chain, enabled):
     audio = kind == "audio_rack"
     owner = f'{parent["id"]}-effect-{len(parent["effects"])}' if audio else parent["id"]
     if kind != "drum_rack":
-        rack["selector"] = integer(device, "ChainSelector", 127)
+        rack["selector"] = number(device, "ChainSelector", 0, 127)
+        if value(device, "ChainSelector/KeyMidi/Channel", "") == "16":
+            rack["quantize_selector"] = True
+        if selector := lanes.get(device, {}).get("selector"):
+            if any(not 0 <= point[1] <= 127 for point in selector):
+                raise ValueError("invalid ChainSelector automation")
+            rack["selector_lane"] = selector
     branches = device.findall("Branches/*")
     returns = device.findall("ReturnBranches/*")
     if audio and returns:
@@ -39,16 +45,22 @@ def read_rack(device, parent, lanes, read_chain, enabled):
             if mixer is None:
                 raise ValueError(f"{name}: missing chain mixer")
             speaker = flag(mixer, "Speaker")
-            if role == "chain" and (not speaker or (solo and not flag(branch, "SoloActivatedInSessionMixer"))):
+            controls = lanes.get(mixer, {})
+            muted = not speaker and "activator" not in controls
+            if role == "chain" and (muted or (solo and not flag(branch, "SoloActivatedInSessionMixer"))):
                 continue
             if value(mixer, "RoutingHelper/TargetEnum", "0") != "0":
                 raise ValueError(f"{name}: unsupported rack output routing")
             item = dict(id=f"{owner}-{role}-{i}", name=name, effects=[], level=number(mixer, "Volume", 0, 64),
                         pan=number(mixer, "Panorama", -1, 1))
-            if not speaker:
+            if muted:
                 item["level"] = 0
-            elif mixer in lanes:
-                item["automation"] = lanes[mixer]
+            elif controls:
+                for key, points in controls.items():
+                    if key in ("activator", "activator_range"):
+                        item[key] = points
+                    else:
+                        item.setdefault("automation", {})[key] = points
             if midi:
                 if branch.find(BRANCH_DEVICES + "*") is None:
                     continue
@@ -61,14 +73,13 @@ def read_rack(device, parent, lanes, read_chain, enabled):
                                 choke=integer(branch, "BranchInfo/ChokeGroup", 16))
                 else:
                     item.update(keys=zone(branch, "ZoneSettings/KeyRange"),
-                                velocities=zone(branch, "ZoneSettings/VelocityRange"),
-                                selector=zone(branch, "BranchSelectorRange"))
+                                velocities=zone(branch, "ZoneSettings/VelocityRange"))
                 for send in mixer.findall("SendInfos/AudioBranchSendInfo"):
                     gain = number(send, "Send", 0, 1)
                     if gain > .00031623 and flag(send, "EnabledByUser"):
                         index = integer(send, "Index", len(returns)-1)
                         item["sends"][f"{parent['id']}-return-{index}"] = gain
-            elif audio:  # Empty audio chains pass the dry signal.
+            if role == "chain" and kind != "drum_rack":
                 item["selector"] = zone(branch, "BranchSelectorRange")
             read_chain(branch, item)
             if not midi or "instrument" in item:

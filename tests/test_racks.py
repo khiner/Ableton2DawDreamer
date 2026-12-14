@@ -1,4 +1,4 @@
-"""Nested Instrument Rack → Pitch/Analog/Utility and two choked Drum Rack pads."""
+"""Instrument, Drum and Audio Effect Rack routing and automation."""
 import math
 from pathlib import Path
 import shutil
@@ -8,13 +8,15 @@ import unittest
 import numpy as np
 import soundfile as sf
 
-from ableton2dawdreamer.convert import ConversionError, convert, parse
+from ableton2dawdreamer.convert import ConversionError, automation, convert, parse
 from ableton2dawdreamer.portable import encode_assets, resolve_assets
+from ableton2dawdreamer.runtime.automation import activator_curve, selector_curves
 from ableton2dawdreamer.runtime.instruments import mono_control_buffer
 from ableton2dawdreamer.runtime.racks import branches, selector_gain
 from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
-from tests.live_set_xml import read, set_value
+from tests.live_set_xml import envelope, field, rack, read, set_value, signal_set
+from tests.test_device_routing import moved_project
 from tests.test_conversion import write_live_set
 from tests.test_render import render_cli
 
@@ -156,3 +158,128 @@ class Racks(unittest.TestCase):
             write_live_set(tree, path)
             with self.assertRaisesRegex(ConversionError, "Synth.*FilterType"):
                 parse(path)
+
+
+def bind(owner, path, macro, low, high):
+    node = owner.find(path)
+    field(node, "KeyMidi/Channel", 16)
+    field(node, "KeyMidi/NoteOrController", macro)
+    bounds = "MidiCCOnOffThresholds" if path == "Speaker" else "MidiControllerRange"
+    field(node, bounds + "/Min", low)
+    field(node, bounds + "/Max", high)
+
+
+def make_set(group):
+    tree = signal_set(4, **{"Loop/LoopEnd": 2.5, "Loop/OutMarker": 2.5})
+    track = tree.find(".//AudioTrack")
+    track.find("DeviceChain/DeviceChain/Devices").append(group)
+    field(group, "MacroControls.15/Manual", 0)
+    envelope(track, group, "MacroControls.15", 810000, "FloatEvent", [(-63072000, 0), (0, 0), (4, 127)])
+    return tree, track
+
+
+class RackAutomation(unittest.TestCase):
+    def test_moved_nested_macro_fans_out_and_inverts(self):
+        utility = read(FIXTURES / "devices/Utility.als").find(".//StereoGain")
+        inner = rack((1, [utility]))
+        outer = rack((1, [inner]))
+        bind(outer, "ChainSelector", 15, 0, 127)
+        for key in ("CrossfadeMin", "CrossfadeMax", "Max"):
+            set_value(outer, "Branches/*/BranchSelectorRange/" + key, 127)
+        field(inner, "MacroControls.7/Manual", 0)
+        bind(inner, "MacroControls.7", 15, 127, 0)
+        bind(utility, "Gain", 7, .25, 1)
+        bind(utility, "Balance", 7, -.5, .5)
+        mixer = outer.find("Branches/*/MixerDevice")
+        set_value(mixer, "Speaker", False)
+        bind(mixer, "Speaker", 15, 32, 95)
+        tree, _ = make_set(outer)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = folder / "source"
+        source.mkdir()
+        sf.write(source / "Signal.wav", np.full((120000, 2), .125), 48000, subtype="FLOAT")
+        project, song = moved_project(folder, tree)
+        chain = song["tracks"][0]["effects"][0]["chains"][0]
+        lanes = chain["effects"][0]["chains"][0]["effects"][0]["automation"]
+        self.assertEqual(lanes["level"][-1], [4, .25])
+        self.assertEqual(lanes["balance"][-1], [4, -.5])
+        for rate in (44100, 48000):
+            path = folder / "main.wav"
+            render_cli(project, path, rate, "--tail", "0", cwd=folder)
+            audio = sf.read(path)[0]
+            self.assertEqual(len(audio), rate*5//2)
+            np.testing.assert_allclose(audio[[rate//4, 2*rate]], 0, atol=1e-7)
+            # Just past halfway, the selector has reached 64 of 127. The
+            # inverted macro drives both Utility controls through their ranges.
+            angle = (1.5 - .504) * math.pi/4
+            gain = .125 * .25**.504 * math.sin(math.pi/2 * 65/128)
+            expected = gain * math.sqrt(2) * np.array([math.cos(angle), math.sin(angle)])
+            np.testing.assert_allclose(audio[round(rate*1.26)], expected, atol=.0001)
+
+    def test_static_macro_and_conflicting_or_unknown_targets(self):
+        group = rack((1, []))
+        mixer = group.find("Branches/*/MixerDevice")
+        _, track = make_set(group)
+        field(group, "MacroControls.2/Manual", 32)
+        bind(mixer, "Panorama", 2, 1, -1)
+        automation(track)
+        self.assertAlmostEqual(float(mixer.find("Panorama").get("Value")), 1-64/127)
+        bind(mixer, "Panorama", 15, 1, -1)
+        envelope(track, mixer, "Panorama", 810001, "FloatEvent", [(-1, 0), (0, 1)])
+        with self.assertRaisesRegex(ValueError, "duplicate automation"):
+            automation(track)
+        track.find("AutomationEnvelopes/Envelopes").remove(track.find(".//AutomationEnvelope[@Id='810001']"))
+        field(mixer, "Unknown/Manual", 0)
+        bind(mixer, "Unknown", 15, 0, 1)
+        with self.assertRaisesRegex(ValueError, "unsupported automated mapping to Unknown"):
+            automation(track)
+
+    def test_selector_admits_note_on_and_preserves_held_notes(self):
+        group = parse(SET)["tracks"][0]["instrument"]
+        chain = group["chains"][0]
+        group.update(chains=[chain], selector_lane=[[0, 0, [.3, 0, .7, 1]], [1, 127], [2, 0]])
+        chain.update(midi=[], keys=[0, 0, 127, 127], velocities=[1, 1, 127, 127], selector=[0, 0, 63, 63])
+        notes = [(60, 90, 0, 3), (62, 90, .75, .5), (64, 90, 2, 1)]
+        self.assertEqual(list(branches(group, notes, 120, 4, None))[0][1], notes[::2])
+
+    def test_audio_selector_spill_and_activator_timing(self):
+        group = rack((1, []))
+        _, track = make_set(group)
+        mixer = group.find("Branches/*/MixerDevice")
+        envelope(track, mixer, "Speaker", 810002, "BoolEvent", [(-1, True), (1, False)])
+        lanes = automation(track)
+        self.assertEqual(lanes[mixer]["activator"], [[0, 1], [1, 0]])
+        audio = dict(kind="audio_rack", selector_lane=[[0, 9.5], [1, 9.5], [1, 127]], quantize_selector=True)
+        for rate in (44100, 48000):
+            tick, slew = rate//2, round(.001*rate)
+            gate = activator_curve(lanes[mixer], rate, 120)
+            before, after = selector_curves(audio, [10, 10, 40, 40], rate, 120)
+            self.assertIsNone(after)  # A hard zone stops input and lets echoes decay.
+            np.testing.assert_array_equal(gate, before)
+            np.testing.assert_allclose(gate[[tick, tick+slew//2, tick+slew]], [1, .5, 0])
+            _, fade = selector_curves(audio, [10, 12, 35, 40], rate, 120)
+            np.testing.assert_allclose(fade[[0, -1]], [math.sin(math.pi/6), 0])
+
+    def test_overlapping_switches_and_independent_fade_clocks(self):
+        for rate in (44100, 48000):
+            slew = round(.001*rate)
+            start = 200
+            reopen = start + 3*slew + slew//2
+
+            def beat(frame):
+                return (frame - .25) * 2 / rate
+
+            # An off-on-off burst during the first fade must stay off.
+            points = [[0, 1], [beat(start), 0], [beat(start+10), 1], [beat(start+20), 0],
+                      [beat(reopen), 1]]
+            gate = activator_curve({"activator": points}, rate, 120)
+            np.testing.assert_array_equal(gate[start+slew:reopen+1], 0)
+            self.assertEqual(gate[reopen+slew//2], .5)
+
+            lane = [[0, 0], [beat(start), 0], [beat(start), 127], [beat(reopen), 127], [beat(reopen), 0]]
+            group = dict(kind="audio_rack", selector_lane=lane)
+            before, after = selector_curves(group, [0, 0, 32, 63], rate, 120)
+            # Output fades up immediately. The input waits half a ramp for its next tick.
+            check = reopen + 3*slew//4
+            self.assertEqual(before[check], .25)
+            self.assertEqual(after[check], .75)

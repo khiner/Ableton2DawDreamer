@@ -14,8 +14,8 @@ from . import (ROOT, audio_clips, dsp_file, eq8_source, impulse, instruments, mi
                operator_controllers, operator_oversample, physical, racks, sfizz, voice_schedule)
 from . import mix_stems as stem_export
 from .automation import (
-    LATENCY_ALIGNED_AUTOMATION, automate, control_values, controller_curve, effect_automation_block,
-    mixer_controls, mixer_has_gain, operator_lane_stride,
+    LATENCY_ALIGNED_AUTOMATION, activator_curve, automate, control_values, controller_curve, effect_automation_block,
+    mixer_controls, mixer_has_gain, operator_lane_stride, selector_curves,
 )
 from .cli import add_render_options, load_json, render_options, render_settings
 from .midi import UnboundedNoteEcho, apply_midi
@@ -145,7 +145,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         elif kind in ("eq8", "eq8_os"):
             controls = eq8_source.configure(processor, kind, controls)
         else:
-            dsp_kind = "mixer" if kind == "send" else kind
+            dsp_kind = "mixer" if kind in ("send", "chain_mixer") else kind
             processor.set_dsp(str(dsp_file(dsp_kind)))
         params = {p["label"]: p for p in processor.get_parameters_description()}
         if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (2 * input_count, 2):
@@ -191,7 +191,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         held_controls.append((control.processor, data))
         return control
 
-    def gate_signal(name, source, control, stages=None):
+    def gate_signal(name, source, gain, stages=None, *, hold=True):
+        data = np.stack((gain, gain))
+        control = (held_control if hold else playback)(name + "-gain", data)
         return dsp(name, "activator", [source, control], {}, shared=stages,
                    dsp_source="process(l,r,a,b) = l*a,r*b;")
 
@@ -201,11 +203,15 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         beats, values = np.asarray(points, dtype=float).T
         events = np.ceil(beats * seconds_per_beat * rate).astype(int)
         gate = controller_curve((events, values), 75, initial=values[0], immediate=not send)
-        control = held_control(name + "-speaker", np.stack((gate, gate)))
-        return gate_signal(name + "-activate", source, control, stages)
+        return gate_signal(name + "-activate", source, gate, stages)
 
-    def strip(track, source, midi_start=0, *, shared=None):
+    def strip(track, source, midi_start=0, *, shared=None, rack=None):
         key = track["id"]
+        output_gain = None
+        if rack and "selector_lane" in rack and "selector" in track:
+            input_gain, output_gain = selector_curves(rack, track["selector"], rate, tempo)
+            if input_gain is not None:
+                source = gate_signal(key + "-input", source, input_gain, shared)
         taps[key, "PreFxOut"] = source
         for i, effect in inserts[key]:
             name = f"{key}-effect-{i}"
@@ -216,7 +222,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                     if not gain:
                         continue
                     stages = [] if shared is not None else None
-                    paths.append((strip(chain, source, midi_start, shared=stages), gain))
+                    paths.append((strip(chain, source, midi_start, shared=stages, rack=effect), gain))
                     branches.append((stages, gain))
                 output = mix(name, paths or [(source, 0)])
                 if shared is not None:
@@ -260,14 +266,20 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             source = source._replace(end=max(0, source.end + delay/rate))
         taps[key, "PreFader"] = source
         controls = mixer_controls(track["pan"], track["level"], track.get("split_pan"))
-        mixer = dsp(key + "-mixer", "mixer", [source], controls, track.get("automation"), shared=shared)
+        kind = "chain_mixer" if rack else "mixer"
+        mixer = dsp(key + "-mixer", kind, [source], controls, track.get("automation"), shared=shared)
         taps[key, "PostFader"] = mixer
         if points := track.get("speaker"):
             mixer = activate(key, mixer, points, shared)
+        if "activator" in track:
+            gain = activator_curve(track, rate, tempo)
+            mixer = gate_signal(key + "-activator", mixer, gain, shared)
         if stems is not None and key in output_ids:
             mixer.processor.record = True
             recorded[key] = mixer
         taps[key, "PostMixerOut"] = mixer
+        if output_gain is not None:
+            return gate_signal(key + "-output", mixer, output_gain, shared)
         return mixer
 
     midi_sources = (effect["midi_source"] for effect in effects if "midi_source" in effect)
@@ -528,8 +540,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             elif i and events[i-1][1]:
                 ramp = gate[frame:min(stop, frame + round(fade))]
                 ramp[:] = 1 - np.arange(len(ramp)) / fade
-        control = playback(key + "-gate", np.stack((gate, gate)))
-        return gate_signal(key + "-choke", signal, control)
+        return gate_signal(key + "-choke", signal, gate, hold=False)
 
     def play(track):
         key = track["id"]
@@ -541,14 +552,14 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 signal = play(chain)
                 if cuts:
                     signal = choked(chain["id"], signal, notes, cuts)
-                signal = strip(chain, signal, notes[0][2])
+                signal = strip(chain, signal, notes[0][2], rack=rack)
                 weight = racks.selector_gain(rack, chain)
                 inputs.append((signal, weight))
                 for bus, level in chain["sends"].items():
                     sends[bus].append((signal, weight * level))
             for bus in rack["returns"]:
                 if routes := sends[bus["id"]]:
-                    inputs.append((strip(bus, mix(bus["id"], routes)), 1))
+                    inputs.append((strip(bus, mix(bus["id"], routes), rack=rack), 1))
             return mix(key, inputs)
         inputs = []
         for part in schedules[key]:

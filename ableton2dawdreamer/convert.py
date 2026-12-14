@@ -17,7 +17,7 @@ import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 
-from . import racks, resonators
+from . import macros, racks, resonators
 from .runtime.racks import instruments as rack_instruments, post_fx, strips as rack_strips
 from .audio_clips import append_audio_clip, audio_clip_bounds
 from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, parse_effect
@@ -265,6 +265,7 @@ class ConversionError(ValueError):
 # Static mappings from saved device parameters to editable renderer controls.
 AUTOMATION_FIELDS = {
     **DEVICE_AUTOMATION,
+    **{tag: macros.fields(tag) for tag in racks.RACKS},
     "LoungeLizard": ELECTRIC_KNOBS,
     "InstrumentImpulse": {f"{name}.{i}": f"{control}.{i}" for i in range(len(racks.PAD_KEYS))
                           for name, control in racks.PAD_LANES.items()},
@@ -274,7 +275,7 @@ AUTOMATION_FIELDS = {
                   "Mallet/Stiffness": "malletStiffness", "Noise/Volume": "noiseVolume",
                   "Resonator1/Volume": "volume1", "Resonator2/Volume": "volume2"},
     "TrackSendHolder": {"Send": "level"},
-    "MixerDevice": {"Volume": "level", "Panorama": "pan"},
+    "MixerDevice": {"Volume": "level", "Panorama": "pan", "Speaker": ("activator", "BoolEvent")},
     "Mixer": {"Volume": "level", "Pan": "pan", "Speaker": ("speaker", "BoolEvent"),
               "SplitStereoPanL": "left", "SplitStereoPanR": "right"},
     "StereoGain": {"Gain": "level", "Balance": "balance", "StereoWidth": "width"},
@@ -328,6 +329,7 @@ def device_owners(track):
 def automation(track):
     """Bind arrangement envelopes by their saved automation target IDs."""
     targets = {}
+    fields = {}
     note_echo_targets = set()
     lanes = {}
     for owner in [*track.findall(MIXER), *track.findall(SEND_HOLDERS), *device_owners(track)]:
@@ -336,10 +338,15 @@ def automation(track):
             if value(owner, "On", "true") == "true":
                 device_targets.extend(owner.findall("ParameterList/ParameterList/*/Timeable/AutomationTarget"))
             note_echo_targets.update(target.get("Id") for target in device_targets)
-        for field, control in automation_fields(owner).items():
-            target = owner.find(field + "/AutomationTarget")
+        for field, binding in automation_fields(owner).items():
+            parameter = owner.find(field)
+            if parameter is None:
+                continue
+            key, event = binding if isinstance(binding, tuple) else (binding, "FloatEvent")
+            fields[parameter] = owner, key, event
+            target = parameter.find("AutomationTarget")
             if target is not None:
-                targets[target.get("Id")] = (owner, control)
+                targets[target.get("Id")] = fields[parameter]
     for envelope in track.findall("AutomationEnvelopes/Envelopes/AutomationEnvelope"):
         events = envelope.findall("Automation/Events/*")
         if events and note_echo_targets:
@@ -351,13 +358,10 @@ def automation(track):
         target = value(envelope, "EnvelopeTarget/PointeeId")
         if target not in targets:
             raise ValueError(f"unsupported track automation target {target}")
-        owner, binding = targets[target]
-        control, expected = binding if isinstance(binding, tuple) else (binding, "FloatEvent")
-        is_filter_delay = owner.tag == "FilterDelay"
+        owner, control, expected = targets[target]
         is_switch = expected == "BoolEvent"
         label = f"{owner.tag}/{control}"
-        is_free_time = is_filter_delay and control.partition("_")[0] == "milliseconds"
-        is_operator_feedback = owner.tag == "Operator" and control.startswith("opFeedback")
+        is_free_time = owner.tag == "FilterDelay" and control.partition("_")[0] == "milliseconds"
         points = []
         for event in events:
             if event.tag != expected:
@@ -380,8 +384,6 @@ def automation(track):
                 raise ValueError(f"nonfinite automation for {label}")
             if expected == "EnumEvent" and not setting.is_integer():
                 raise ValueError(f"invalid enum value {raw} for {label}")
-            if is_operator_feedback:
-                setting /= 100
             if is_free_time and not 1 <= setting <= 999:
                 raise ValueError(f"invalid free time {setting:g} ms for {label}")
             point = [max(0, beat), setting]
@@ -395,6 +397,15 @@ def automation(track):
         if control in owner_lanes:
             raise ValueError(f"duplicate automation for {label}")
         owner_lanes[control] = points
+    for device in track.findall(DEVICES + "*"):
+        if device.tag in racks.RACKS:
+            macros.resolve(device, fields, lanes)
+    # Direct and macro-driven Operator feedback both use percent in Live.
+    for operator in track.iter("Operator"):
+        for key, points in lanes.get(operator, {}).items():
+            if key.startswith("opFeedback"):
+                for point in points:
+                    point[1] /= 100
     return lanes
 
 
@@ -488,6 +499,7 @@ def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, gl
                 if audio == before_instrument:
                     raise ValueError(f"unsupported {device.tag} device order")
                 parsed = racks.read_rack(device, item, lanes, read_chain, enabled)
+                device_lanes = None  # The selector controls the rack's branches.
             elif (parsed := parse_effect(device, tempo, automation=device_lanes)) is not None:
                 if before_instrument:
                     raise ValueError("audio effect before instrument")

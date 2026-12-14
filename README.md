@@ -47,11 +47,15 @@ Device support depends on the saved controls. Turn off **Legacy Mode** in Operat
 
 **Impulse** maps eight samples to the white keys from C3 through C4. It supports linking pads 7 and 8, Trigger and Gate, saturation, filters, and velocity or random modulation. Each hit reads the current Start, Transpose, Stretch, Volume and Pan automation. Broadband noise, extreme Stretch, steep filters and resampling can sound different from Live.
 
-**Audio Effect Rack** runs parallel chains on tracks, returns and Main. You can nest racks and automate chain level and pan. Empty chains pass dry audio.
+**Audio Effect Rack** runs parallel chains on tracks, returns and Main. You can nest racks. Empty chains pass dry audio.
 
-**Instrument Rack** supports parallel chains, key and velocity zones with fades, and a fixed chain selector. **Drum Rack** supports pad receive and play notes, All Notes, choke groups and internal returns. Chains can contain supported MIDI effects, an instrument or nested rack, and audio effects.
+**Instrument Rack** supports parallel chains and key and velocity zones with fades. **Drum Rack** supports pad receive and play notes, All Notes, choke groups and internal returns. Chains can contain supported MIDI effects, an instrument or nested rack, and audio effects.
 
-Clip controllers pass through nested racks when every instrument in the rack supports the controller. For example, Operator and Drift can share a mod wheel envelope, but Drift does not accept pitch bend. Racks export saved settings without live links to macros or variations. Leave macros and the chain selector unautomated. Clear solos before converting because chain solos apply only within their rack.
+You can automate chain level, pan and **Chain Activator**. In Instrument and Audio Effect Racks, the **Chain Selector** also supports automation and zone crossfades. A hard switch lets held notes and effect tails finish. Use the activator to mute a chain's output. Fast volume and pan sweeps can still differ slightly from Live.
+
+**Macros** can control several parameters across nested racks, with custom or inverted ranges. Edit the resulting settings and envelopes at each destination in `arrangement.json`. Conversion drops macro links and variations. Macros mapped to menu choices or unsupported targets must stay static.
+
+Clip controllers pass through nested racks when every instrument in the rack supports the controller. For example, Operator and Drift can share a mod wheel envelope, but Drift does not accept pitch bend. Clear solos before converting because chain solos apply only within their rack.
 
 Arrangement automation supports Track Activator, mixer level, Stereo Pan, both Split Stereo Pan controls, pre- and post-fader send levels, and selected controls on Electric, Impulse, Operator, Collision, Corpus, Utility, Channel EQ, Auto Filter, Delay, Filter Delay, Reverb, Glue Compressor, Resonators, Pedal, Drum Buss, Dynamic Tube, and Erosion. Compressor, Glue Compressor, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Corpus and Shifter accept MIDI from **Pre FX** or **Post FX** on a MIDI track.
 

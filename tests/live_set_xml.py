@@ -60,6 +60,19 @@ def saved_device(tag, settings, *, manual=False, **properties):
     return node
 
 
+def rack(*paths):
+    group = saved_device("AudioEffectGroupDevice", dict(On=True, ChainSelector=0))
+    branches = ET.SubElement(group, "Branches")
+    for i, (level, effects) in enumerate(paths):
+        branch = ET.SubElement(branches, "AudioEffectBranch", Id=str(i))
+        for key, value in dict(Volume=level, Panorama=0, Speaker=True).items():
+            field(branch, "MixerDevice/"+key, value)
+        for key in ("Min", "CrossfadeMin", "CrossfadeMax", "Max"):
+            field(branch, "BranchSelectorRange/"+key, 0)
+        field(branch, "DeviceChain/AudioToAudioDeviceChain/Devices", "").extend(effects)
+    return group
+
+
 def signal_set(beats, **settings):
     """Use one unwarped stereo clip in a copy of the audio fixture."""
     tree = read(FIXTURES / "sets/Arrangement Audio Holdout.als")

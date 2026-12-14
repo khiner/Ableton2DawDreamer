@@ -1,12 +1,13 @@
 """Interpolate saved parameter envelopes onto Faust control lanes."""
 
-from itertools import pairwise
+from itertools import pairwise, repeat
 import math
 
 import numpy as np
 
-from . import TIME_TICKS
+from . import TIME_TICKS, parameters
 from .midi import CLIP_CONTROLLERS
+from .racks import selector_levels
 
 
 LATENCY_ALIGNED_AUTOMATION = {"corpus", "drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion"}
@@ -14,17 +15,6 @@ FAUST_DISCRETE_EFFECTS = LATENCY_ALIGNED_AUTOMATION | {
     "glue", "glue_sc", "glue_os", "glue_sc_os", "pedal", "pedal_hq", "resonators",
 }
 MIXER_ENVELOPE_FLOOR_DB = -69.9999
-LOG_CONTROLS = {
-    "utility": {"level"},
-    "channel_eq": {"hz", "low", "mid", "high", "level"},
-    "auto_filter": {"hz"},
-    "resonators": {"filter_hz"},
-    "drum_buss": {"boom_hz", "damp_hz", "gain"},
-    "erosion": {"frequency_hz"},
-    "dynamic_tube": {"attack_ms", "release_ms"},
-    "operator_fm": {"opCutoff"},
-    "filter_delay": {"level", "dry", "hz"},
-}
 
 
 def erosion_strides(frames, values):
@@ -42,8 +32,8 @@ def effect_automation_block(effects, tempo, rate, mixers=()):
     block = 128
     for mixer in mixers:
         lanes = mixer.get("automation", {})
-        if lanes.keys() & PAN_OUTPUTS.keys():
-            return 1  # Keep short pan transitions sample accurate.
+        if lanes.keys() & PAN_OUTPUTS.keys() or ("level" in lanes and ("selector" in mixer or "receive" in mixer)):
+            return 1  # Preserve the short pan and chain gain ramps.
         if lanes or mixer.get("send_automation"):
             block = 16
     frames_per_beat = 60 * rate / tempo
@@ -51,6 +41,8 @@ def effect_automation_block(effects, tempo, rate, mixers=()):
         lanes = effect.get("automation")
         if not lanes:
             continue
+        if effect["kind"] == "utility" and lanes.keys() & {"level", "balance"}:
+            return 1
         block = min(block, 16)
         if effect["kind"] in FAUST_DISCRETE_EFFECTS:
             for label, points in lanes.items():
@@ -77,10 +69,8 @@ def mixer_has_gain(level, points):
     return any(point[1] > floor for point in points)
 
 
-def smooth_operator_lane(curve, rate):
-    # Two centered 4 ms averages reproduce the quadratic approach to a
-    # discontinuity in Live's saved Operator gain automation.
-    width = max(1, round(.004 * rate))
+def smooth_lane(curve, width):
+    # Two centered averages reproduce the quadratic approach to a step.
     for _ in range(2):
         padded = np.pad(curve, ((width - 1)//2, width//2), mode="edge")
         summed = np.cumsum(np.insert(padded, 0, 0.), dtype=np.float64)
@@ -88,25 +78,31 @@ def smooth_operator_lane(curve, rate):
     return curve
 
 
-def mixer_level_curve(frames, values, positions, send, smooth_rate=None):
+def mixer_level_curve(frames, values, positions, send, smooth_rate=None, chain=False):
     """Interpolate in Live fader travel, including the extended low-gain region."""
     # The input floor to unity ramp in Mixer Fader and Send defines this scale.
-    slope, knee, curvature = (40, .405, 200) if send else (34, .477, 144)
-    top = max(1, 1 + 20 * math.log10(max(1, values.max())) / slope)
+    slope, knee = (40, .405) if send else (34, .477)
+    top = 1 + 20 * math.log10(max(1, values.max())) / slope
     travel = np.append(np.linspace(0, knee, 65), top)
-    db = slope * (travel - 1) - curvature * np.maximum(0, knee - travel) ** 2
     if send:
+        db = 40 * (travel - 1) - 200 * np.maximum(0, knee - travel) ** 2
         db = np.maximum(db, -70 + 1e-5 * travel)
     else:
-        db -= 3.2 * np.maximum(0, 1 - travel / .045) ** 2
+        db = np.array([parameters.mixer_db(x) for x in travel])
     db[0] = -70
     point_db = 20 * np.log10(np.maximum(.0003162277571, values))
     point_travel = np.where(point_db <= MIXER_ENVELOPE_FLOOR_DB, 0, np.interp(point_db, db, travel))
     position = np.interp(positions, frames, point_travel)
     if smooth_rate:
-        position = smooth_operator_lane(position, smooth_rate)
+        if chain:
+            position = np.pad(position, (0, round(.002*smooth_rate)), mode="edge")
+        position = smooth_lane(position, round((.002 if chain else .004)*smooth_rate))
     gain = 10 ** (np.interp(position, travel, db) / 20)
     return np.where(position == 0, 0, gain)
+
+
+def valid_times(beats):
+    return beats[0] >= 0 and np.isfinite(beats).all() and np.all(beats[1:] >= beats[:-1])
 
 
 def envelope_positions(frames, points, updates=None):
@@ -281,23 +277,58 @@ def operator_lane_stride(key, rate):
     return 0
 
 
+def _update_grid(frames, values, strides):
+    """Keep the knots and sample each moving segment on its own clock."""
+    ticks = [np.arange(left + step, right, step) for left, right, a, b, step
+             in zip(frames, frames[1:], values, values[1:], strides) if a != b and right-left > step]
+    return np.unique(np.concatenate(([0], frames, *ticks)))
+
+
 def controller_curve(events, slew_frames=0, *, initial=0., immediate=False):
     frames, levels = events
-    length = frames[-1] + slew_frames + 1
-    durations = np.diff(frames, append=length)
     if not slew_frames:
+        durations = np.diff(frames, append=frames[-1]+1)
         durations[0] += frames[0]
         return np.repeat(levels, durations)
-    # Restart interrupted ramps at their current level.
-    curve = np.full(length, initial, dtype=np.float32)
-    current = initial
-    for start, duration, target in zip(frames, durations, levels):
-        count = min(duration, slew_frames)
-        elapsed = np.arange(count) + int(immediate)
-        curve[start:start + count] = current + (target-current)*(elapsed/slew_frames)
-        curve[start + count:start + duration] = target
-        current += (target-current)*(count/slew_frames)
+    return _ramp_curve(frames, frames + slew_frames, levels, initial, immediate)
+
+
+def _ramp_curve(starts, ends, levels, initial=None, immediate=False):
+    """Draw linear gain changes, holding the last value between ramps."""
+    current = levels[0] if initial is None else initial
+    curve = np.full(ends.max()+1, current, dtype=np.float32)
+    durations = np.diff(starts, append=len(curve))
+    for start, end, duration, target in zip(starts, ends, durations, levels):
+        width = int(end-start)
+        count = min(duration, width)
+        if count:
+            elapsed = np.arange(count) + int(immediate)
+            curve[start:start+count] = current + (target-current)*(elapsed/width)
+        curve[start+count:start+duration] = target
+        # An interruption starts the next ramp at the gain reached so far.
+        current = current + (target-current)*(count/width) if width else target
     return curve
+
+
+def chain_slew(curve, frames, rate, *, level=False):
+    """Apply chain mixer targets over the following millisecond ramp."""
+    jumps = frames[1:][np.diff(frames) == 0]
+    step = round(.001*rate)
+    delayed = np.pad(curve, (step+3, 0), mode="edge")
+    for frame in np.unique(jumps):
+        start = math.floor(frame - .002*rate)
+        if start < 2:
+            continue
+        ticks = start + step*np.arange(5)
+        if level:
+            # The two centered averages straddle the first sample of the step.
+            samples = math.ceil(frame) + step*np.arange(-2, 3)
+            values = .5*(curve[samples-1]+curve[samples-2])
+        else:
+            values = curve[ticks]
+        stop = ticks[-1] + step + 3
+        delayed[start:stop] = np.interp(np.arange(start, stop), ticks + step + 3, values)
+    return delayed
 
 
 def automate(processor, name, kind, params, automation, *, tempo, rate, sample_rate,
@@ -305,12 +336,12 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
     if not automation:
         return
     operator = kind == "operator_fm"
+    chain = kind == "chain_mixer"
     filter_delay = kind.startswith("filter_delay")
     family = kind.removesuffix("_sidechain").removesuffix("_hq").removesuffix("_multi")
-    logarithmic = LOG_CONTROLS.get(family, ())
     for key, points in automation.items():
         param = params.get(key)
-        pan = kind == "mixer" and key in PAN_OUTPUTS
+        pan = (chain or kind == "mixer") and key in PAN_OUTPUTS
         if param is None and not pan:
             if key in PRUNABLE_CONTROLS.get(kind, ()):
                 continue
@@ -327,8 +358,7 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
             continue
         beats, values = np.asarray([p[:2] for p in points], dtype=np.float64).T
         low, high = (-1, 1) if pan else (param["min"], param["max"])
-        if (not np.isfinite(beats).all() or not np.isfinite(values).all()
-                or beats[0] < 0 or np.any(beats[1:] < beats[:-1])
+        if (not valid_times(beats) or not np.isfinite(values).all()
                 or values.min() < low or values.max() > high):
             raise ValueError(f"{name}: invalid automation for {key}")
         stride = operator_lane_stride(key, rate) if operator else 0
@@ -343,11 +373,8 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
             oversampling = sample_rate // rate
             frames = np.ceil(frames).astype(np.int64) * oversampling
             strides = (erosion_strides(frames, values) if frequency_lane
-                       else [stride * oversampling] * (len(frames) - 1))
-            moving = [np.arange(left + step, right, step) for left, right, first, last, step
-                      in zip(frames, frames[1:], values, values[1:], strides) if first != last]
-            # Interpolate these actual update frames before holding each value.
-            updates = np.unique(np.concatenate(([0], frames, *moving)))
+                       else repeat(stride * oversampling))
+            updates = _update_grid(frames, values, strides)
         filter_control = key.partition("_")[0] if filter_delay else None
         steps = []
         if filter_control == "hz" or (kind == "delay" and key in {"seconds", "seconds_right"}):
@@ -362,14 +389,28 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
         if pan:
             gains = pan_curve(key, frames, values, points, sample_rate, tempo)
             for label, lane in zip(PAN_OUTPUTS[key], gains):
+                if chain:
+                    lane = chain_slew(lane, frames, sample_rate)
                 if not processor.set_automation(params[label]["name"], lane):
                     raise ValueError(f"{name}: failed to automate {key}")
             continue
         positions = envelope_positions(frames, points, updates)
         oscillator_level = operator and key.startswith("opLevel")
-        if (kind in ("mixer", "send") and key == "level") or oscillator_level or (operator and key == "opVolume"):
+        if ((kind in ("mixer", "send", "chain_mixer") and key == "level")
+                or oscillator_level or (operator and key == "opVolume")):
             curve = mixer_level_curve(frames, values, positions, kind == "send" or oscillator_level,
-                                      sample_rate if operator else None)
+                                      sample_rate if operator or chain else None, chain)
+            if chain:
+                curve = chain_slew(curve, frames, sample_rate, level=True)
+        elif kind == "utility" and key in ("level", "balance"):
+            width = round(.002 * sample_rate)
+            knobs = [parameters.utility_travel(v) for v in values] if key == "level" else values
+            curve = np.interp(positions, frames, knobs)
+            # Match the centered four-millisecond sweep through the knob range.
+            curve = smooth_lane(np.pad(curve, (2, width), mode="edge"), width)
+            if key == "level":
+                curve = np.where(curve < .5, parameters.UTILITY_KNEE*(2*curve)**parameters.UTILITY_POWER,
+                                 10**(35*(curve-1)/20))
         elif kind == "drum_buss" and key == "trim":
             # Input Trim shares Live's send-fader taper but bottoms out at −70 dB.
             curve = np.maximum(param["min"], mixer_level_curve(frames, values, positions, True))
@@ -379,7 +420,7 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
             curve = values[np.maximum(0, np.searchsorted(frames, positions, side="right") - 1)]
         elif filter_delay and (filter_control == "milliseconds" or key.startswith("sync_offset")):
             curve = filter_delay_time_curve(frames, values, positions, sample_rate, sync_offset=key.startswith("sync_offset"))
-        elif (filter_control or key) in logarithmic and np.all(values > 0):
+        elif parameters.logarithmic(family, key) and np.all(values > 0):
             curve = np.exp(np.interp(positions, frames, np.log(values)))
         else:
             curve = np.interp(positions, frames, values)
@@ -401,3 +442,81 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
                 raise ValueError(f"{name}: failed to schedule step for {key}")
         if not processor.set_automation(param["name"], curve.astype(np.float32, copy=False)):
             raise ValueError(f"{name}: failed to automate {key}")
+
+
+def rack_updates(lane, rate, tempo, *, stepped=False):
+    """Start at the next sample, then advance every 200 frames in local ramp time."""
+    beats, values = np.asarray([p[:2] for p in lane]).T
+    if not valid_times(beats):
+        raise ValueError("rack automation requires ordered, nonnegative beat times")
+    ticks = np.rint(beats * TIME_TICKS)
+    frames = np.round(ticks * (60 * rate / (TIME_TICKS * tempo)), 8)
+    knots = np.ceil(frames).astype(int)
+    if stepped:
+        return knots, values
+    moving = np.flatnonzero((np.diff(values) != 0) & (np.diff(knots) > 0))
+    updates = _update_grid(knots, values, repeat(200))
+    index = np.maximum(0, knots.searchsorted(updates, side="right") - 1)
+    local = frames[index] + (updates - knots[index])
+    positions = envelope_positions(frames, lane, local)
+    levels = np.interp(positions, frames, values)
+
+    # A ramp ends after its whole-frame duration. A simultaneous step
+    # instead takes the final value at the new knot.
+    durations = np.floor(np.round(np.diff(beats) * (60 * rate / tempo), 8)).astype(int)
+    followed_by_step = np.r_[np.diff(knots) == 0, False]
+    ramps = moving[~followed_by_step[moving+1]]
+    ends = knots[ramps+1]
+    updates[updates.searchsorted(ends)] = np.minimum(ends, knots[ramps] + durations[ramps])
+    return updates, levels
+
+
+def _rack_ramps(events, gains, slew, stage, dormant=None):
+    """Finish each ramp before taking the latest pending target."""
+    initial = previous = gains[0]
+    ramps = [(0, 0, initial)]
+    ready = 0
+    for i in range(1, len(events)):
+        target = gains[i]
+        wake = dormant is not None and dormant[i]
+        if target == previous and not wake:
+            continue
+        start = events[i] if wake else max(ready, events[i])
+        # The input gate keeps ticking at 1 ms intervals while away
+        # from its starting state. Output fades have their own clock.
+        if stage == "input" and previous != initial:
+            start += (ready - start) % slew
+        if i+1 < len(events) and (start > events[i+1] or (stage != "output" and start == events[i+1])):
+            continue
+        settled = start == ready and abs(target - previous) < .001
+        ready = start if wake or (stage == "output" and settled) else start + slew
+        ramps.append((start, ready, target))
+        previous = target
+    return tuple(map(np.asarray, zip(*ramps)))
+
+
+def activator_curve(chain, rate, tempo):
+    bounds = chain.get("activator_range")
+    events, states = rack_updates(chain["activator"], rate, tempo, stepped=not bounds)
+    if bounds:
+        states = parameters.in_range(states, bounds).astype(float)
+    return _ramp_curve(*_rack_ramps(events, states, round(rate*.001), "activator"))
+
+
+def selector_curves(rack, zone, rate, tempo):
+    events, selector = rack_updates(rack["selector_lane"], rate, tempo)
+    entry, level = np.asarray([selector_levels(rack, zone, value) for value in selector]).T
+    slew = round(rate*.001)
+    before = after = dormant = None
+    if rack["kind"] == "audio_rack" and not np.all(entry == 1):
+        ramps = _rack_ramps(events, entry, slew, "input")
+        before = _ramp_curve(*ramps)
+        if entry[0] == 0:
+            # An initially silent chain can sleep after 32 silent frames.
+            # It wakes at the new output gain while the input fades up.
+            starts, ends, gains = ramps
+            prior = np.maximum(0, starts.searchsorted(events)-1)
+            dormant = (gains[prior] == 0) & ((prior == 0) | (events > ends[prior] + 32))
+    if not np.all(level == 1):
+        after = _ramp_curve(*_rack_ramps(events, level, slew, "output", dormant))
+    return before, after

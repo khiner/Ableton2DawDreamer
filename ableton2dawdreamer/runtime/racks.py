@@ -3,6 +3,7 @@ from bisect import bisect_right
 import math
 
 from .midi import apply_midi
+from .parameters import bezier_fraction
 
 
 def strips(*tracks, audio_only=False):
@@ -31,31 +32,60 @@ def post_fx(track, notes, tempo, end_beat, echo_end=None):
                       include_release_velocity=patch.get("kind") == "sfizz", keep_context="chains" in patch)
 
 
-def zone_gain(zone, position):
+def zone_gain(zone, position, *, selector=False):
     lo, left, right, hi = zone
-    if not lo <= position <= hi:
+    if not selector and not lo <= position <= hi:
         return 0
     # Live includes the edge note in the fade, even at the quiet end.
     return min(1, (position-lo+1)/(left-lo+1), (hi-position+1)/(hi-right+1))
 
 
 def selector_gain(rack, chain):
-    if "selector" not in chain:
+    if "selector" not in chain or "selector_lane" in rack:
         return 1
-    return math.sin(math.pi/2 * zone_gain(chain["selector"], rack["selector"]))
+    return math.prod(selector_levels(rack, chain["selector"], rack["selector"]))
 
 
-def route(chain, notes):
+def selector_levels(rack, zone, position):
+    """Route the input over the zone. Only a fade edge also attenuates tails."""
+    if rack.get("quantize_selector"):
+        position = math.floor(position + .5)
+    lo, left, right, hi = zone
+    entry = min(1, hi + 1 - position) if lo <= position < hi + 1 else 0
+    if not entry:
+        spill = left == lo if position < lo else right == hi
+        return 0, float(spill)
+    amount = zone_gain(zone, position, selector=True)
+    return entry, math.sin(math.pi/2 * amount)
+
+
+def selector_at(points, beat):
+    i = bisect_right(points, beat, key=lambda point: point[0])
+    if not i or i == len(points):
+        return points[max(0, i-1)][1]
+    start, a, *curve = points[i-1]
+    end, b = points[i][:2]
+    fraction = (beat - start) / (end - start)
+    if curve:
+        fraction = bezier_fraction(fraction, curve[0])
+    return a + fraction*(b-a)
+
+
+def route(rack, chain, notes):
     if "receive" in chain:
         key = chain["receive"]
         if key is None:  # All Notes passes through the original pitch.
             return notes
         return [(chain["play"], *note[1:]) for note in notes if note[0] == key]
     result = []
-    for pitch, velocity, *rest in notes:
+    lane = rack.get("selector_lane")
+    for pitch, velocity, start, *rest in notes:
+        # A hard switch only affects admission at note-on.
+        if lane and not selector_levels(rack, chain["selector"], selector_at(lane, start))[0]:
+            continue
         gain = zone_gain(chain["keys"], pitch) * zone_gain(chain["velocities"], velocity)
         if gain:
-            result.append((pitch, max(1, gain * velocity), *rest))
+            result.append((pitch, max(1, gain * velocity), start, *rest))
     return result
 
 
@@ -66,7 +96,7 @@ def branches(rack, notes, tempo, end_beat, echo_end):
     for chain in rack["chains"]:
         if not chain["instrument"]["enabled"] or not selector_gain(rack, chain):
             continue
-        selected = route(chain, notes)
+        selected = route(rack, chain, notes)
         if not selected:
             continue
         if group := chain.get("choke"):

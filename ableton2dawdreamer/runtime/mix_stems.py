@@ -83,7 +83,7 @@ def _linear(stage):
     # Signal-independent coefficients can still vary with time or automation.
     kind, c, lanes, *_ = stage
     lanes = lanes or {}
-    if kind in {"mixer", "send", "activator", "track_delay", "utility", "eq8", "eq8_os", "eq_three", "channel_eq", "reverb", "resonators", "erosion", "corpus"}:
+    if kind in {"mixer", "chain_mixer", "send", "activator", "track_delay", "utility", "eq8", "eq8_os", "eq_three", "channel_eq", "reverb", "resonators", "erosion", "corpus"}:
         return True
     if kind == "delay":
         # Freeze and modulation can change the first-signal-dependent clock.

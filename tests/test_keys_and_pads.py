@@ -2,7 +2,6 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from xml.etree import ElementTree as ET
 
 import numpy as np
 import soundfile as sf
@@ -12,22 +11,9 @@ from ableton2dawdreamer.instruments import ELECTRIC_KNOBS
 from ableton2dawdreamer.runtime.impulse import filter_audio, playback, strike
 from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
-from tests.live_set_xml import envelope, field, read, saved_device
+from tests.live_set_xml import envelope, field, rack, read, saved_device
 from tests.test_device_routing import moved_project
 from tests.test_render import render_cli
-
-
-def rack(*paths):
-    group = saved_device("AudioEffectGroupDevice", dict(On=True, ChainSelector=0))
-    branches = ET.SubElement(group, "Branches")
-    for i, (level, effects) in enumerate(paths):
-        branch = ET.SubElement(branches, "AudioEffectBranch", Id=str(i))
-        for key, value in dict(Volume=level, Panorama=0, Speaker=True).items():
-            field(branch, "MixerDevice/"+key, value)
-        for key in ("Min", "CrossfadeMin", "CrossfadeMax", "Max"):
-            field(branch, "BranchSelectorRange/"+key, 0)
-        field(branch, "DeviceChain/AudioToAudioDeviceChain/Devices", "").extend(effects)
-    return group
 
 
 def kit():
