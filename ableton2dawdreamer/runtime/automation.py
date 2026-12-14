@@ -1,9 +1,11 @@
 """Interpolate saved parameter envelopes onto Faust control lanes."""
 
+from itertools import pairwise
 import math
 
 import numpy as np
 
+from . import TIME_TICKS
 from .midi import CLIP_CONTROLLERS
 
 
@@ -35,9 +37,15 @@ def erosion_strides(frames, values):
         yield max(200, round(span / max(1, steps)))
 
 
-def effect_automation_block(effects, tempo, rate):
+def effect_automation_block(effects, tempo, rate, mixers=()):
     # DawDreamer updates Faust parameters at host block boundaries.
     block = 128
+    for mixer in mixers:
+        lanes = mixer.get("automation", {})
+        if lanes.keys() & PAN_OUTPUTS.keys():
+            return 1  # Keep short pan transitions sample accurate.
+        if lanes or mixer.get("send_automation"):
+            block = 16
     frames_per_beat = 60 * rate / tempo
     for effect in effects:
         lanes = effect.get("automation")
@@ -127,6 +135,118 @@ def envelope_positions(frames, points, updates=None):
     return positions
 
 
+PAN_OUTPUTS = {"pan": ("ll", "rr"), "left": ("ll", "lr"), "right": ("rl", "rr")}
+
+
+def pan_gains(key, position):
+    """Stereo balance is unity at center. Split pan places each input independently."""
+    scale = math.sqrt(2) if key == "pan" else 1
+    angle = (np.clip(position, -1, 1) + 1) * (np.pi / 4)
+    return np.array([np.where(angle == np.pi/2, 0, np.cos(angle)), np.sin(angle)]) * scale
+
+
+def mixer_controls(pan, level=1, split=None):
+    matrix = {"level": level}
+    positions = (("pan", pan),) if split is None else zip(("left", "right"), split, strict=True)
+    for key, value in positions:
+        if not -1 <= value <= 1:
+            raise ValueError(f"{key}={value} outside [-1, 1]")
+        matrix.update(zip(PAN_OUTPUTS[key], pan_gains(key, value)))
+    return matrix
+
+
+def pan_curve(key, frames, values, points, rate, tempo):
+    """Interpolate channel gains between pan updates, including 4 ms rounded corners."""
+    times, first, counts = np.unique(frames, return_index=True, return_counts=True)
+    incoming, outgoing = values[first], values[first + counts - 1]
+    slopes = np.r_[0, (incoming[1:] - outgoing[:-1]) / np.diff(times), 0]
+    half = .002 * rate
+    ticks = np.arange(0, math.ceil(2*half) + 8, 8)
+    span = ticks[-1]
+    # Snap the beginning of the transition in beats before locating its sample.
+    per_beat = 60 * rate / tempo
+    beats = np.rint((times - half) / per_beat * TIME_TICKS) / TIME_TICKS
+    starts = np.maximum(0, np.floor(beats * per_beat).astype(int))
+    # A fast move splits into two ramps. The following segment runs 48
+    # samples behind the normal clock at either project rate.
+    split = (incoming != outgoing) | (abs(slopes[:-1]) * half > .01)
+    offsets = times - half - starts - 48 * split
+    if times[0] == 0:
+        offsets[0] = span - 2*half + 1
+    gaps = np.diff(starts, prepend=-span, append=starts[-1]+span)
+    isolated = np.minimum(gaps[:-1], gaps[1:]) >= span
+    offsets[~isolated] = 0
+
+    # Sample only the control updates on straight ramps. Curved envelopes
+    # still go through the shared cubic time mapping.
+    curved = any(len(point) > 2 for point in points)
+    if curved:
+        values = np.interp(envelope_positions(frames, points), frames, values)
+        frames = np.arange(len(values))
+
+    def sample(t):
+        return np.interp(t, frames, values)
+
+    def quadratic(a, b, c, x):
+        return (1-x)**2*a + 2*x*(1-x)*b + x**2*c
+
+    x = np.minimum(ticks / (2*half), 1)
+    length = math.ceil(times[-1]) + span + 1
+    gains = np.empty((2, length), dtype=np.float32)
+    gains[:, :starts[0]] = pan_gains(key, values[0])[:, None]
+
+    def draw(start, stop, updates, levels):
+        window = np.arange(start, stop)
+        for channel, lane in zip(gains, levels):
+            channel[start:stop] = np.interp(window, updates, lane)
+
+    for j, (start, stop) in enumerate(pairwise(np.append(starts, length-1))):
+        if not isolated[j]:
+            # Closely spaced events leave no room for a full transition.
+            gains[:, start:stop+1] = pan_gains(key, sample(np.arange(start, stop+1)))
+            continue
+        before, after = slopes[j:j+2]
+        left = sample(start + (offsets[j-1] if j else 0))
+        right = sample(start + 2*half + offsets[j])
+        updates = ticks
+        if times[j] == 0:
+            # Playback starts with the first gain update already applied.
+            updates = np.maximum(0, ticks - 1)
+            knots = left + (sample(2*half)-left)*x*(1+x)/2
+            knots[0] = knots[1]
+        elif split[j]:
+            target = outgoing[j]
+            mid = (left + target)/2
+            a = left + before*half/4
+            b = (target + right - after*half/2)/2
+            knots = np.where(x < .5, quadratic(left, a, mid, 2*x),
+                             quadratic(mid, b, right, 2*x-1))
+        else:
+            handle = (left + before*half + incoming[j])/2
+            knots = quadratic(left, handle, right, x)
+
+        end = start + updates[-1]
+        knots[-1] = sample(end + offsets[j])
+        corners = pan_gains(key, knots)
+        if j:
+            corners[:, 0] = gains[:, start]
+        draw(start, end, start + updates, corners)
+
+        # Straight ramps update every 1/64 of pan travel, at least 256
+        # frames apart. The next corner can interrupt the final interval.
+        if not after:
+            gains[:, end:stop+1] = corners[:, -1, None]
+        elif curved or not isolated[j+1]:
+            gains[:, end:stop+1] = pan_gains(key, sample(np.arange(end, stop+1) + offsets[j]))
+        else:
+            stride = max(256, int(min(length, 1 / (64 * abs(after)))))
+            steps = np.arange(end, stop+1, stride)
+            last = min(steps[-1] + stride, times[j+1] - offsets[j])
+            steps = np.append(steps, last)
+            draw(end, stop+1, steps, pan_gains(key, knots[-1] + after*(steps-end)))
+    return gains
+
+
 def filter_delay_time_curve(frames, values, positions, rate, *, sync_offset=False):
     curve = None if sync_offset else np.rint(np.interp(positions, frames, values))
     for left, right, first, last in zip(frames, frames[1:], values, values[1:]):
@@ -161,21 +281,22 @@ def operator_lane_stride(key, rate):
     return 0
 
 
-def controller_curve(events, slew_frames=0):
+def controller_curve(events, slew_frames=0, *, initial=0., immediate=False):
     frames, levels = events
     length = frames[-1] + slew_frames + 1
     durations = np.diff(frames, append=length)
     if not slew_frames:
         durations[0] += frames[0]
         return np.repeat(levels, durations)
-    # A pressure event starts a 20 ms linear ramp from the current level,
-    # including when an event interrupts a ramp already in progress.
-    curve = np.zeros(length, dtype=np.float32)
-    current = 0.
+    # Restart interrupted ramps at their current level.
+    curve = np.full(length, initial, dtype=np.float32)
+    current = initial
     for start, duration, target in zip(frames, durations, levels):
-        elapsed = np.arange(duration)
-        curve[start:start + duration] = current + (target-current)*np.minimum(1, elapsed/slew_frames)
-        current += (target-current)*min(1, duration/slew_frames)
+        count = min(duration, slew_frames)
+        elapsed = np.arange(count) + int(immediate)
+        curve[start:start + count] = current + (target-current)*(elapsed/slew_frames)
+        curve[start + count:start + duration] = target
+        current += (target-current)*(count/slew_frames)
     return curve
 
 
@@ -189,7 +310,8 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
     logarithmic = LOG_CONTROLS.get(family, ())
     for key, points in automation.items():
         param = params.get(key)
-        if param is None:
+        pan = kind == "mixer" and key in PAN_OUTPUTS
+        if param is None and not pan:
             if key in PRUNABLE_CONTROLS.get(kind, ()):
                 continue
             raise ValueError(f"{name}: unknown {kind} automation control {key}")
@@ -204,9 +326,10 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
                 raise ValueError(f"{name}: {failure}")
             continue
         beats, values = np.asarray([p[:2] for p in points], dtype=np.float64).T
+        low, high = (-1, 1) if pan else (param["min"], param["max"])
         if (not np.isfinite(beats).all() or not np.isfinite(values).all()
                 or beats[0] < 0 or np.any(beats[1:] < beats[:-1])
-                or values.min() < param["min"] or values.max() > param["max"]):
+                or values.min() < low or values.max() > high):
             raise ValueError(f"{name}: invalid automation for {key}")
         stride = operator_lane_stride(key, rate) if operator else 0
         frames = beats * (60 * (rate if stride else sample_rate) / tempo) + frame_offset
@@ -236,6 +359,12 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
                     # tell the DSP which sample in that block applies it.
                     boundary = frame // 16 * 16
                     frames[i:i+2] = np.clip(boundary, frames[max(0, i-1)], frames[min(len(frames)-1, i+2)])
+        if pan:
+            gains = pan_curve(key, frames, values, points, sample_rate, tempo)
+            for label, lane in zip(PAN_OUTPUTS[key], gains):
+                if not processor.set_automation(params[label]["name"], lane):
+                    raise ValueError(f"{name}: failed to automate {key}")
+            continue
         positions = envelope_positions(frames, points, updates)
         oscillator_level = operator and key.startswith("opLevel")
         if (kind in ("mixer", "send") and key == "level") or oscillator_level or (operator and key == "opVolume"):

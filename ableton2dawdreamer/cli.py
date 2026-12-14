@@ -5,7 +5,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from .portable import export, resolve_assets
-from .runtime.cli import add_geometry, add_render_options, load_json, render_options
+from .runtime.cli import add_geometry, add_render_options, geometry, load_json, render_options
 
 
 def _render(args):
@@ -34,8 +34,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "export":
-            export(args.set, args.output, asset_root=args.asset_root,
-                   rate=args.rate, tail=args.tail, frames=args.frames)
+            export(args.set, args.output, asset_root=args.asset_root, **geometry(args))
         else:
             _render(args)
     except (ValueError, OSError, RuntimeError, ET.ParseError, EOFError, KeyError, TypeError) as error:

@@ -48,7 +48,7 @@ class AudioClipTests(unittest.TestCase):
         name = "Arrangement Audio Holdout.als"
         for clip_name, field, value in (
             ("Beats loop", "TransientResolution", "3"),
-            ("Trimmed chirp", "Fades/FadeInCurveSkew", ".5"),
+            ("Trimmed chirp", "Fades/FadeInCurveSkew", "1.5"),
         ):
             with self.subTest(field=field), TemporaryDirectory() as temp:
                 tree = read_live_set(SETS / name)

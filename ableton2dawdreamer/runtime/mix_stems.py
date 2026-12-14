@@ -83,7 +83,7 @@ def _linear(stage):
     # Signal-independent coefficients can still vary with time or automation.
     kind, c, lanes, *_ = stage
     lanes = lanes or {}
-    if kind in {"mixer", "utility", "eq8", "eq8_os", "eq_three", "channel_eq", "reverb", "resonators", "erosion", "corpus"}:
+    if kind in {"mixer", "send", "activator", "track_delay", "utility", "eq8", "eq8_os", "eq_three", "channel_eq", "reverb", "resonators", "erosion", "corpus"}:
         return True
     if kind == "delay":
         # Freeze and modulation can change the first-signal-dependent clock.
@@ -138,16 +138,17 @@ class Attribution:
         self.make_effect = make_effect
 
     def split(self, buses):
-        direct, main = buses[-1]
-        main_input = main[0].inputs[0]
-        main_parts = self._routes(direct, main_input.latency)
-        owners = {track for routes, _ in buses for track, _, _ in routes}
-        for routes, stages in buses[:-1]:
-            parts = self._routes(routes, stages[0].inputs[0].latency)
-            delay = main_input.latency - stages[-1].output.latency
-            for track, audio in self._strip(parts, [track for track, _, _ in routes], stages).items():
-                _add(main_parts, track, _shift(audio, delay))
-        return self._strip(main_parts, [track for track in self.tracks if track in owners], main)
+        # Reuse the source contributions at each shared tap. A group can
+        # feed another group, a send and a monitored input simultaneously.
+        self.taps = dict.fromkeys(signal.processor.get_name() for routes, _ in buses for _, signal, _ in routes)
+        for routes, stages in buses:
+            entry = stages[0].inputs[0]
+            parts = self._routes(routes, entry.latency)
+            owners = [track for track in self.tracks if track in parts]
+            if not owners:
+                owners = [track for track, _, _ in routes if track in self.tracks]
+            parts = self._strip(parts, owners, stages)
+        return parts
 
     def _audio(self, processor):
         audio = processor.get_audio()[:, :self.span]
@@ -161,10 +162,12 @@ class Attribution:
     def _routes(self, routes, latency):
         parts = {}
         for track, source, gain in routes:
-            audio = self._audio(source.processor)
-            if np.any(audio):
-                # Use the graph's float32 gain; send automation is already captured.
-                _add(parts, track, _shift(audio, latency - source.latency) * np.float32(gain))
+            inputs = self.taps.get(source.processor.get_name())
+            if inputs is None:
+                inputs = {track: self._audio(source.processor)}
+            for owner, audio in inputs.items():
+                if np.any(audio):
+                    _add(parts, owner, _shift(audio, latency - source.latency) * np.float32(gain))
         return parts
 
     def _replay(self, stage, latency, zero, *, fixed_gain=False):
@@ -209,8 +212,13 @@ class Attribution:
         entry = stages[0].inputs[0].processor
         reference = self._audio(entry)
         _check(_total(parts.values(), reference.shape), reference, entry.get_name())
+        if entry.get_name() in self.taps:
+            self.taps[entry.get_name()] = parts
         for stage in stages:
             parts = self._partition(stage, parts, owners)
+            name = stage.output.processor.get_name()
+            if name in self.taps:
+                self.taps[name] = parts
         return parts
 
     def _partition(self, stage, parts, owners):

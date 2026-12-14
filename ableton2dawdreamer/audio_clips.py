@@ -3,6 +3,7 @@
 import math
 
 from .live_xml import flag, integer, number, require
+from .runtime import TIME_TICKS
 from .sample_assets import sample_file
 
 
@@ -39,13 +40,18 @@ def read_fades(clip, start, end, tempo, warped, preceding):
     if fades is None:
         raise ValueError("missing AudioClip/Fades")
     edges = {"In": "fade_in", "Out": "fade_out"}
-    require(fades, {f"Fade{edge}Curve{shape}": 0 for edge in edges for shape in ("Skew", "Slope")})
+    lengths = {key: number(fades, f"Fade{edge}Length", 0) for edge, key in edges.items()}
     beats_per_unit = 1 if warped else tempo / 60
-    result = {key: number(fades, f"Fade{edge}Length", 0) * beats_per_unit for edge, key in edges.items()}
-    fade_in, fade_out = result.values()
-    available = end - start - fade_in - fade_out
+    available = end - start - sum(lengths.values()) * beats_per_unit
     if available < -1e-9:
         raise ValueError("AudioClip/Fades exceed the clip duration")
+    # Unwarped lengths snap first in seconds, then again in beats.
+    result = {key: round(round(length * TIME_TICKS) * beats_per_unit) / TIME_TICKS
+              for key, length in lengths.items()}
+    for edge, key in edges.items():
+        shape = [number(fades, f"Fade{edge}Curve{axis}", -1, 1) for axis in ("Skew", "Slope")]
+        if any(shape):
+            result[key + "_shape"] = shape
     crossfade = integer(fades, "CrossfadeInState", 1)
     defaults = [key for edge, key in edges.items()
                 if (edge != "In" or not crossfade) and not result[key] and flag(fades, f"IsDefaultFade{edge}")]
@@ -54,7 +60,7 @@ def read_fades(clip, start, end, tempo, warped, preceding):
             result[key] = default_length
             result["default_" + key] = True
     if crossfade:
-        if preceding is None or preceding["fade_out"] <= 0 or fade_in > 0:
+        if preceding is None or preceding["fade_out"] <= 0 or result["fade_in"] > 0:
             raise ValueError("AudioClip/Fades/CrossfadeInState requires a preceding clip fade-out")
         result["crossfade_in"] = preceding["fade_out"]
     return result

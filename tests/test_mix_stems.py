@@ -78,6 +78,25 @@ class MixStemTests(unittest.TestCase):
         np.testing.assert_allclose(parts["a"][96 + 2400:608 + 2400], .03125, atol=2e-6)
         np.testing.assert_allclose(parts["b"][1000 + 2400:1512 + 2400], .0625, atol=2e-6)
 
+    def test_range_keeps_group_history_and_pre_fader_send_contributions(self):
+        for key, value in (("a", .75), ("b", .5)):
+            self.track(key, np.full(512, value), direct=False)["output"] = "group"
+        group = strip("group", effects=[fx("saturator", curve=6)])
+        group.update(bus=True, sends={"return": .5}, pre_sends=["return"],
+                     speaker=[[0, 1], [.01, 0]], automation={"level": [[0, .5], [.1, 1]]})
+        self.song["tracks"].append(group)
+        delay = fx("delay", seconds=.05, feedback=0, wet=1, transition=2)
+        self.song["returns"] = [strip("return", effects=[delay])]
+        mix, parts = self.export("whole", frames=3600)
+        output, stems = self.root / "excerpt.wav", self.root / "excerpt"
+        render(self.song, output, RATE, start_beat=.1, end_beat=.15, mix_stems=stems)
+        excerpt, pieces = self.read_bundle(output, stems, 1200)
+        np.testing.assert_array_equal(excerpt, mix[2400:])
+        for key in ("a", "b"):
+            self.assertGreater(pieces[key][0, 0], .1)
+            np.testing.assert_array_equal(pieces[key], parts[key][2400:])
+        np.testing.assert_array_equal(excerpt[315:], 0)
+
     def test_nonlinear_main_marginals_then_grouping(self):
         values = dict(a=.75, b=.7, c=-.6)
         for key, value in values.items():

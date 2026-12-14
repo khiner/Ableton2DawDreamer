@@ -13,6 +13,7 @@ import soundfile as sf
 
 from ableton2dawdreamer.runtime.automation import automate, effect_automation_block
 from ableton2dawdreamer.runtime.render import erosion_clocks, render
+from ableton2dawdreamer.runtime.routing import routing_plan
 from tests.live_set_xml import envelope, insert, read, save, set_value
 from tests.test_mix_stems import strip
 from tests.test_render import ROOT, convert_cli, render_cli
@@ -318,9 +319,9 @@ class DeviceRoutingTests(unittest.TestCase):
                                                   send_automation={"return": silent})
         muted_track = strip("muted-track") | dict(audio_clips=[dict(start=1, end=7)], automation={"level": silent})
         tracks = [source, send, muted_track]
-        schedules = {track["id"]: (track, []) for track in tracks}
         for muted in (strip("muted", level=0), strip("muted") | {"automation": {"level": silent}}):
-            clocks = dict(erosion_clocks(schedules, tracks, [muted, strip("return")], strip("main"), 100))
+            plan = routing_plan(dict(tracks=tracks, returns=[muted, strip("return")], main=strip("main")))
+            clocks = dict(erosion_clocks({}, plan, 100))
             self.assertNotIn("return", clocks)
             self.assertEqual(clocks["muted"], [[0, 0], [2, 1]])
             self.assertEqual(clocks["main"], [[0, 0], [5, 1]])

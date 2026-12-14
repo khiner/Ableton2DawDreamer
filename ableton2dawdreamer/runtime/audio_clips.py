@@ -1,5 +1,6 @@
 """Render portable Arrangement audio before the track's first insert."""
 
+from functools import cache
 import math
 
 import dawdreamer as daw
@@ -7,18 +8,10 @@ import numpy as np
 import soundfile as sf
 
 
-def load_sample(path, rate):
+def load_sample(path):
     audio, source_rate = sf.read(path, dtype="float32", always_2d=True)
     if not len(audio) or audio.shape[1] not in (1, 2) or not np.isfinite(audio).all():
         raise ValueError(f"{path}: expected finite mono or stereo audio")
-    if source_rate != rate:
-        from scipy.signal import firwin, resample_poly
-
-        divisor = math.gcd(source_rate, rate)
-        up, down = rate // divisor, source_rate // divisor
-        band = max(up, down)
-        lowpass = firwin(64 * band + 1, 1 / band, window=("kaiser", 12)).astype(np.float32)
-        audio = resample_poly(audio, up, down, axis=0, window=lowpass)
     if audio.shape[1] == 1:
         audio = np.repeat(audio, 2, axis=1)
     return audio.T, source_rate
@@ -27,25 +20,61 @@ def load_sample(path, rate):
 def read_frames(audio, start, stop):
     """Read the source with silence on either side of the file."""
     first, last = max(0, start), min(audio.shape[1], stop)
-    if first >= last:
-        return np.zeros((2, stop - start), dtype=np.float32)
-    region = audio[:, first:last]
-    return (region.copy() if first == start and last == stop
-            else np.pad(region, ((0, 0), (first - start, stop - last))))
-
-
-def read_fractional(audio, offset, frames):
-    """Retain a clip's source phase when resampling put its trim off-grid."""
-    first = math.floor(offset)
-    radius = 16
-    taps = np.sinc(np.arange(-radius, radius + 1) - (offset - first))
-    taps *= np.kaiser(len(taps), 10)
-    taps = (taps / taps.sum()).astype(np.float32)
-    region = read_frames(audio, first - radius, first + frames + radius)
-    result = np.stack([np.convolve(channel, taps[::-1], mode="valid") for channel in region])
-    result[:, :max(0, -first)] = 0
-    result[:, max(0, audio.shape[1] - first):] = 0
+    result = np.zeros((2, stop - start), dtype=np.float32)
+    if first < last:
+        result[:, first-start:last-start] = audio[:, first:last]
     return result
+
+
+def halfband_downsample(audio):
+    """Combine alternating samples through two banks of first-order allpasses."""
+    from scipy.signal import sosfilt
+
+    def cascade(samples, coefficients):
+        sections = [[c, 1, 0, 1, c, 0] for c in coefficients]
+        return sosfilt(np.asarray(sections, dtype=np.float32), samples)
+
+    even = cascade(audio[:, ::2], (.07711508, .48207063, .79682047, .94125143))
+    odd = cascade(audio[:, 1::2], (.26596853, .66510415, .88410151, .98200541))
+    even[:, 1:] += odd[:, :-1]
+    return even * .5
+
+
+# Hi-Q uses a 16-sample Kaiser-windowed sinc. Each trim picks its own phase.
+SINC_GRID = np.linspace(-8, 8, 4097)
+SINC = .95 * np.sinc(.95 * SINC_GRID) * np.kaiser(len(SINC_GRID), 5 * np.pi)
+
+
+def resample(audio, source_rate, rate, offset, frames):
+    """Read Hi-Q audio starting at a fractional output-frame offset."""
+    if source_rate == rate:
+        start = math.floor(offset)
+        return read_frames(audio, start, start + frames)
+    from scipy.signal import upfirdn
+
+    # Large reductions interpolate at twice the destination rate before
+    # decimation. The allpass state starts fresh at each clip boundary.
+    factor = 2 if source_rate > 1.25 * rate else 1
+    divisor = math.gcd(source_rate, rate * factor)
+    up, down = rate * factor // divisor, source_rate // divisor
+    silence = max(0, math.ceil(-offset))
+    if silence >= frames:
+        return np.zeros((2, frames), dtype=np.float32)
+    origin = (offset + silence) * source_rate / rate
+    first = math.floor(origin)
+    count = (frames - silence) * factor
+    times = np.arange(-8*up, 8*up+1) / up + (origin - first)
+    taps = np.interp(times, SINC_GRID, SINC, left=0, right=0).astype(np.float32)
+    left = max(0, first - 8)
+    right = first + math.ceil(count * down / up) + 8
+    # Align the first requested sample with a decimation phase.
+    delay = (first - left + 8) * up
+    taps = np.pad(taps, (-delay % down, 0))
+    skip = math.ceil(delay / down)
+    data = upfirdn(taps, audio[:, left:right], up, down, mode="edge")[:, skip:skip+count]
+    if factor == 2:
+        data = halfband_downsample(data)
+    return np.pad(data, ((0, 0), (silence, 0))) if silence else data
 
 
 def stretch(audio, start, frames, ratio, rate):
@@ -111,20 +140,13 @@ def warp_source(audio, markers, frames_per_beat, rate, first, last):
     return buffer
 
 
-def clip_audio(clip, audio, source_rate, frames_per_beat, rate, frames, preroll):
+def mapped_audio(clip, audio, frames_per_beat, rate, frames, preroll):
     warped = "warp_markers" in clip
     scale = frames_per_beat if warped else rate
     offset = clip["offset"] * scale - preroll
     if not clip["loop"]:
-        if warped:
-            first = math.floor(offset + .5)
-            return warp_source(audio, clip["warp_markers"], frames_per_beat, rate, first, first + frames)
-        offset = round(offset, 8)
-        first = math.floor(offset)
-        if source_rate != rate and offset != first:
-            return read_fractional(audio, offset, frames)
-        # Live starts a same-rate fractional trim at the preceding media frame.
-        return read_frames(audio, first, first + frames)
+        first = math.floor(offset + .5)
+        return warp_source(audio, clip["warp_markers"], frames_per_beat, rate, first, first + frames)
     positions = offset + np.arange(frames, dtype=np.float64)
     start, end = clip["loop_start"] * scale, clip["loop_end"] * scale
     span = end - start
@@ -144,16 +166,24 @@ def clip_audio(clip, audio, source_rate, frames_per_beat, rate, frames, preroll)
     return buffer
 
 
-def fade(distance, length, *, default=False, outgoing=False):
-    # Live interpolates the cubic at 32-frame intervals from the fade start.
-    positions = distance
-    if default:
-        positions = np.append(np.arange(0, length, 32), length)
-        if outgoing:
-            positions = length - positions[::-1]
+def fade(length, shape, *, outgoing=False):
+    # Both automatic and drawn fades interpolate gains at 32-frame
+    # intervals from the start of the fade, with a short final interval.
+    positions = np.append(np.arange(0, length, 32), length)
     progress = positions / length
+    if outgoing:
+        progress = 1 - progress
+    # Skew bends the time axis twice. Slope bows the cubic towards or
+    # away from full gain, symmetrically for the two edges.
+    skew, slope = shape or (0, 0)
+    if skew:
+        for _ in range(2):
+            progress += (skew if outgoing else -skew) * progress * (1-progress)
     gains = progress * progress * (3 - 2 * progress)
-    return np.interp(distance, positions, gains) if default else gains
+    if slope:
+        bend = progress * (1-progress)
+        gains += slope * bend**2 * (3 + 4*bend)
+    return np.interp(np.arange(length), positions, gains)
 
 
 def timeline_frame(beat, frames_per_beat):
@@ -161,39 +191,62 @@ def timeline_frame(beat, frames_per_beat):
     return math.ceil(round(beat * frames_per_beat, 8))
 
 
+def apply_fades(audio, clip, entry, frames_per_beat):
+    # Crossfades start in the incoming clip's preroll. Fade starts snap
+    # forward, but duration counts only whole frames in the beat interval.
+    start, end = clip["start"], clip["end"]
+    edges = (("in", entry, start if entry < start else start + clip["fade_in"]),
+             ("out", end - clip["fade_out"], end))
+    frames = audio.shape[1]
+    origin = timeline_frame(entry, frames_per_beat)
+    for edge, left, right in edges:
+        duration = (right - left) * frames_per_beat
+        if clip.get("default_fade_" + edge):
+            duration = round(clip["fade_" + edge] * frames_per_beat, 8)
+        count = min(frames, int(duration))
+        if count:
+            pos = max(0, min(frames-count, timeline_frame(left, frames_per_beat) - origin))
+            audio[:, pos:pos+count] *= fade(count, clip.get("fade_" + edge + "_shape"), outgoing=edge == "out")
+            if edge == "out":
+                audio[:, pos+count:] = 0
+
+
 def track_audio(clips, root, rate, tempo):
     frames_per_beat = 60 * rate / tempo
     schedule = [(clip, timeline_frame(clip["end"], frames_per_beat)) for clip in clips]
     end = max((stop for _, stop in schedule), default=0)
     buffer = np.zeros((2, max(1, end)), dtype=np.float32)
-    samples = {}
+
+    @cache
+    def sample(path, mapped):
+        audio, sr = load_sample(root / path)
+        if mapped and sr != rate:
+            length = math.ceil(audio.shape[1] * rate / sr)
+            return resample(audio, sr, rate, 0, length), rate
+        return audio, sr
+
     for clip, stop in schedule:
-        marker = timeline_frame(clip["start"], frames_per_beat)
-        start = timeline_frame(clip["start"] - clip.get("crossfade_in", 0), frames_per_beat)
+        entry = clip["start"] - clip.get("crossfade_in", 0)
+        start = timeline_frame(entry, frames_per_beat)
         begin = max(0, start)
         if stop <= begin or not clip["gain"]:
             continue
-        sample = clip["sample"]
-        if sample not in samples:
-            samples[sample] = load_sample(root / sample, rate)
+        mapped = clip["loop"] or "warp_markers" in clip
+        source, source_rate = sample(clip["sample"], mapped)
         frames = stop - start
-        preroll = marker - start
-        source, source_rate = samples[sample]
-        audio = clip_audio(clip, source, source_rate, frames_per_beat, rate, frames, preroll)
+        if mapped:
+            preroll = timeline_frame(clip["start"], frames_per_beat) - start
+            audio = mapped_audio(clip, source, frames_per_beat, rate, frames, preroll)
+        else:
+            # The first output frame can fall a fraction of a frame into the clip.
+            phase = start - clip["start"] * frames_per_beat
+            offset = round(clip["offset"] * rate + phase, 8)
+            frames = min(frames, math.ceil(source.shape[1] * rate / source_rate - offset))
+            stop = start + frames
+            if stop <= begin:
+                continue
+            audio = resample(source, source_rate, rate, offset, frames)
         audio *= clip["gain"]
-        if preroll:
-            audio[:, :preroll] *= fade(np.arange(preroll), preroll)
-        # The incoming fade starts at the clip marker, after the crossfade lead-in.
-        for edge, available, round_count in (("in", frames - preroll, math.ceil), ("out", frames, math.floor)):
-            default = clip.get(f"default_fade_{edge}", False)
-            length = clip[f"fade_{edge}"] * frames_per_beat
-            if default:
-                length = math.floor(round(length, 8))
-            count = min(available, round_count(length))
-            if count:
-                outgoing = edge == "out"
-                region = slice(-count, None) if outgoing else slice(preroll, preroll + count)
-                distance = np.arange(count, 0, -1) if outgoing else np.arange(count)
-                audio[:, region] *= fade(distance, length, default=default, outgoing=outgoing)
+        apply_fades(audio, clip, entry, frames_per_beat)
         buffer[:, begin:stop] += audio[:, begin - start:]
     return buffer, max(0, end) / rate

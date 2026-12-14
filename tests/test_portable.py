@@ -124,3 +124,10 @@ class PortableTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "positive integer"):
             export(source, self.scratch / "bad geometry", frames=0)
         self.assertFalse((self.scratch / "bad geometry").exists())
+        for options in ({"start_beat": 4}, {"frames": 100}, {"tail": 1}):
+            with self.assertRaisesRegex(ValueError, "end.beat"):
+                export(source, self.scratch / "invalid range", end_beat=4, **options)
+        excerpt = self.scratch / "excerpt"
+        export(source, excerpt, start_beat=.5, end_beat=4)
+        settings = json.loads((excerpt / "arrangement.json").read_text(encoding="utf-8"))["render"]
+        self.assertEqual(settings, {"start_beat": .5, "end_beat": 4})

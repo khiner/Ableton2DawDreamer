@@ -2,7 +2,6 @@
 
 import argparse
 import math
-from operator import index
 from pathlib import Path
 from typing import NamedTuple
 from zlib import crc32
@@ -15,12 +14,13 @@ from . import (ROOT, audio_clips, dsp_file, eq8_source, impulse, instruments, mi
                operator_controllers, operator_oversample, physical, racks, sfizz, voice_schedule)
 from . import mix_stems as stem_export
 from .automation import (
-    LATENCY_ALIGNED_AUTOMATION, automate, control_values, effect_automation_block, mixer_has_gain, operator_lane_stride,
+    LATENCY_ALIGNED_AUTOMATION, automate, control_values, controller_curve, effect_automation_block,
+    mixer_controls, mixer_has_gain, operator_lane_stride,
 )
-from .cli import add_render_options, load_json, render_options
+from .cli import add_render_options, load_json, render_options, render_settings
 from .midi import UnboundedNoteEcho, apply_midi
 from .resonators_source import tuned_source
-from .routing import enabled_inserts, track_order
+from .routing import enabled_inserts, routing_plan
 from .tails import effect_latency, effect_tail
 
 
@@ -30,32 +30,42 @@ class Signal(NamedTuple):
     latency: int = 0  # Accumulated processor latency in project-rate frames.
 
 
+def stereo_delay(frames):
+    if frames <= 0:
+        return "process = _,_;"
+    return f'import("stdfaust.lib"); process = par(ch, 2, de.delay({frames}, {frames}));'
+
+
+def delay_frames(track, rate):
+    frames = round(track.get("delay_samples", 0) + track.get("delay_ms", 0)*rate/1000)
+    if abs(frames) > rate:
+        raise ValueError(f'{track["name"]}: track delay exceeds one second')
+    return frames
+
+
 def clip_and_note_ranges(track, parts):
     if "audio_clips" in track:
         return [(clip["start"], clip["end"]) for clip in track["audio_clips"]]
     return [(note[2], note[2] + note[3]) for _, _, notes, _ in parts for note in notes]
 
 
-def erosion_clocks(schedules, tracks, returns, main, frames_per_beat):
-    ranges = {key: clip_and_note_ranges(track, parts) for key, (track, parts) in schedules.items()}
+def erosion_clocks(schedules, plan, frames_per_beat):
     # A bus hears the union of routed clips and notes, even inside silent source PCM.
-    def has_level(strip):
-        return mixer_has_gain(strip["level"], strip.get("automation", {}).get("level"))
-
-    audible = [track for track in tracks if has_level(track)]
-    main_ranges = [span for track in audible if track["direct"] for span in ranges[track["id"]]]
-    for bus in returns:
+    ranges = {}
+    for bus, inputs in plan:
         key = bus["id"]
-        routed = [span for track in audible
-                  if mixer_has_gain(track["sends"].get(key, 0), track.get("send_automation", {}).get(key))
-                  for span in ranges[track["id"]]]
-        ranges[key] = routed
-        if bus["direct"] and has_level(bus):
-            main_ranges.extend(routed)
-    ranges[main["id"]] = main_ranges
-    for bus in (*tracks, *returns, main):
+        if inputs is None:
+            ranges[key] = clip_and_note_ranges(bus, schedules.get(key, ()))
+        else:
+            ranges[key] = []
+            for source, tap, gain, lane in inputs:
+                if tap in ("PostMixerOut", "PostFader") and not mixer_has_gain(
+                        source["level"], source.get("automation", {}).get("level")):
+                    continue
+                if mixer_has_gain(gain, lane):
+                    ranges[key].extend(ranges[source["id"]])
         resets, stop = [[0, 0]], 0
-        for start, end in sorted(ranges[bus["id"]]):
+        for start, end in sorted(ranges[key]):
             begin, finish = (audio_clips.timeline_frame(beat, frames_per_beat) for beat in (start, end))
             if finish <= begin:
                 continue
@@ -68,21 +78,19 @@ def erosion_clocks(schedules, tracks, returns, main, frames_per_beat):
 
 
 def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
-           frames=None, mix_stems=None, stem_groups=None, sfizz_plugin=None):
-    """Render from beat zero; frames overrides the inferred output length."""
-    if rate not in (44100, 48000):
-        raise ValueError("sample rate must be 44100 or 48000")
-    if tail is not None and (not math.isfinite(tail) or tail < 0):
-        raise ValueError("tail must be finite and nonnegative")
-    if frames is not None:
-        try:
-            if isinstance(frames, (bool, np.bool_)):
-                raise TypeError
-            frames = index(frames)
-        except TypeError:
-            raise ValueError("frames must be a positive integer") from None
-        if frames < 1:
-            raise ValueError("frames must be a positive integer")
+           frames=None, start_beat=0, end_beat=None, mix_stems=None, stem_groups=None, sfizz_plugin=None):
+    """Run from beat zero to preserve state, then trim every output to the requested range."""
+    settings = render_settings(rate, tail, frames, start_beat, end_beat)
+    tempo = song["tempo"]
+    seconds_per_beat = 60 / tempo
+    per_beat = 60 * rate / tempo
+    offset = audio_clips.timeline_frame(start_beat, per_beat)
+    if end_beat is not None:
+        frames = audio_clips.timeline_frame(end_beat, per_beat)
+        if frames <= offset:
+            raise ValueError("render range contains no samples")
+    elif frames is not None:
+        frames = offset + settings["frames"]
     if stem_groups is not None and mix_stems is None:
         raise ValueError("stem groups require a mix-stem directory")
     tracks, returns, main_strip = song["tracks"], song["returns"], song["main"]
@@ -91,10 +99,10 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         roles = stem_export.roles_for(track_ids, stem_groups)
         mix_stems = stem_export.destination(mix_stems, output, stems)
     estimate_tail = tail is None and frames is None
-    tempo = song["tempo"]
     # Erosion derives reset automation per render. Copy inserts before adding lanes.
+    mixers = list(racks.strips(*tracks, *returns, main_strip))
     inserts = {strip["id"]: [(i, fx.copy()) for i, fx in enabled_inserts(strip)]
-               for strip in racks.strips(*tracks, *returns, main_strip)}
+               for strip in mixers}
     effects = [fx for stages in inserts.values() for _, fx in stages]
     graph = []
     recorded = {}
@@ -107,9 +115,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             frames = target - signal.latency
             if frames and align:
                 delay = engine.make_faust_processor(f"{processor.get_name()}-align-{i}")
-                delay.set_dsp_string(
-                    f'import("stdfaust.lib"); process = par(ch, 2, de.delay({frames}, {frames}));'
-                )
+                delay.set_dsp_string(stereo_delay(frames))
                 graph.append((delay, [source]))
                 source = delay.get_name()
             parents.append(source)
@@ -178,10 +184,29 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     output_ids = {strip["id"] for strip in (*tracks, *returns, main_strip)}
     taps = {}
     midi_taps = {}
-    midi_controls = []
+    held_controls = []
+
+    def held_control(name, data):
+        control = playback(name, data)
+        held_controls.append((control.processor, data))
+        return control
+
+    def gate_signal(name, source, control, stages=None):
+        return dsp(name, "activator", [source, control], {}, shared=stages,
+                   dsp_source="process(l,r,a,b) = l*a,r*b;")
+
+    def activate(name, source, points, stages, *, send=False):
+        # Track activators slew over 75 samples. Sends read the gain before
+        # the current sample's increment, the direct path reads it after.
+        beats, values = np.asarray(points, dtype=float).T
+        events = np.ceil(beats * seconds_per_beat * rate).astype(int)
+        gate = controller_curve((events, values), 75, initial=values[0], immediate=not send)
+        control = held_control(name + "-speaker", np.stack((gate, gate)))
+        return gate_signal(name + "-activate", source, control, stages)
 
     def strip(track, source, midi_start=0, *, shared=None):
         key = track["id"]
+        taps[key, "PreFxOut"] = source
         for i, effect in inserts[key]:
             name = f"{key}-effect-{i}"
             if effect["kind"] == "audio_rack":
@@ -213,9 +238,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 notes, bend = midi_taps[midi["track"], midi["tap"]]
                 notes = [note for note in notes if note[2] >= midi_start]
                 tuning = midi_sidechain.tuning(effect["kind"], midi, notes, bend, rate, tempo)
-                control = playback(name + "-midi", tuning)
-                midi_controls.append((control.processor, tuning))
-                inputs.append(control)
+                inputs.append(held_control(name + "-midi", tuning))
             source = dsp(name, effect["kind"], inputs, controls, lanes, effect_latency(effect, rate),
                          shared=shared, detector=detector["track"] if detector else None,
                          dsp_source=tuned_source(effect["tuning"]) if "tuning" in effect else None)
@@ -228,15 +251,24 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                     end = max(end, inputs[1].end)
                 source = source._replace(end=end + effect_tail(effect, rate))
         taps[key, "PostFxOut"] = source
-        mixer = dsp(key + "-mixer", "mixer", [source], {"level": track["level"], "pan": track["pan"]},
-                    track.get("automation"), shared=shared)
+        delay = delay_frames(track, rate)
+        if delay:
+            # Negative offsets are lookahead. Align the other paths to this
+            # one and trim the common latency at the output.
+            source = dsp(key + "-delay", "track_delay", [source], {}, added_latency=max(0, -delay),
+                         shared=shared, dsp_source=stereo_delay(delay))
+            source = source._replace(end=max(0, source.end + delay/rate))
+        taps[key, "PreFader"] = source
+        controls = mixer_controls(track["pan"], track["level"], track.get("split_pan"))
+        mixer = dsp(key + "-mixer", "mixer", [source], controls, track.get("automation"), shared=shared)
+        taps[key, "PostFader"] = mixer
+        if points := track.get("speaker"):
+            mixer = activate(key, mixer, points, shared)
         if stems is not None and key in output_ids:
             mixer.processor.record = True
             recorded[key] = mixer
         taps[key, "PostMixerOut"] = mixer
         return mixer
-
-    seconds_per_beat = 60 / tempo
 
     midi_sources = (effect["midi_source"] for effect in effects if "midi_source" in effect)
     routed_midi = {(source["track"], source["tap"]) for source in midi_sources}
@@ -244,7 +276,6 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     clip_end = max((clip["end"] for track in tracks for clip in track.get("audio_clips", [])), default=0)
     arrangement_end = max(song["end"], clip_end)
     music_end = arrangement_end * seconds_per_beat
-    leaves = {}
     children = {}
 
     def schedule(track, notes, echo_end):
@@ -263,13 +294,12 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             instruments.validate_instrument_notes(part, active, tempo)
             end = max((n[2] + n[3] for n in active), default=0) * seconds_per_beat
             parts.append((name, part, active, end))
-        leaves[key] = parts
+        schedules[key] = parts
         return parts
 
     for track in tracks:
         key = track["id"]
-        if "audio_clips" in track:
-            schedules[key] = track, []
+        if track.get("bus") or "audio_clips" in track:
             continue
         patch = track.get("instrument")
         enabled = patch is None or patch.get("enabled", True)
@@ -286,7 +316,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 if estimate_tail or echo_end is not None:
                     raise UnboundedNoteEcho(f"{track['name']}: {error}") from None
                 echo_end = arrangement_end + tail / seconds_per_beat if tail is not None else frames / (rate * seconds_per_beat)
-        schedules[key] = track, parts
+        schedules[key] = parts
         bend = track.get("midi_controllers", {}).get("bend")
         if (key, "PreFxOut") in routed_midi:
             midi_taps[key, "PreFxOut"] = apply_midi(track["notes"], [], tempo), bend
@@ -294,12 +324,13 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             midi_taps[post_fx] = [note[:4] for note in notes], bend
         if echo_end is None:
             music_end = max(music_end, max((part[3] for part in parts), default=0))
+    plan = routing_plan(song)
     if any(effect["kind"] == "erosion" for effect in effects):
-        for key, clock in erosion_clocks(schedules, tracks, returns, main_strip, rate * seconds_per_beat):
+        for key, clock in erosion_clocks(schedules, plan, rate * seconds_per_beat):
             for _, effect in inserts[key]:
                 if effect["kind"] == "erosion":
                     effect["automation"] = dict(effect.get("automation", {}), clock_reset=clock)
-    host_block = effect_automation_block(effects, tempo, rate)
+    host_block = effect_automation_block(effects, tempo, rate, mixers)
     if any(effect["kind"] in LATENCY_ALIGNED_AUTOMATION and effect.get("automation") for effect in effects):
         # Keep delayed automation knots on a host boundary as well.
         host_block = math.gcd(host_block, *(effect_latency(effect, rate) for effect in effects))
@@ -311,6 +342,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     if not estimate_tail:
         output_frames = frames if frames is not None else max(1, round((music_end + tail) * rate))
         latency_bound = sum(effect_latency(effect, rate) for effect in effects)
+        latency_bound += sum(max(0, -delay_frames(t, rate)) for t in (*tracks, *returns, main_strip))
         render_limit = (output_frames + latency_bound + 128) / rate
 
     def instrument_source(track_name, part, release, host, nodes, sample_rate, bend=None, drift_controllers=None):
@@ -429,7 +461,8 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             if not instrument.get("enabled", True) or not (notes or controllers):
                 return playback(key, np.zeros((2, 1), dtype=np.float32))
             if render_limit is None:
-                raise ValueError(f"{track_name}: sfizz requires an explicit render tail (--tail) or length (--frames)")
+                raise ValueError(f"{track_name}: sfizz requires an explicit render tail (--tail), length (--frames) "
+                                 "or end beat (--end-beat)")
             if instrument.get("automation"):
                 raise ValueError(f"{track_name}: sfizz plug-in automation is unsupported")
             try:
@@ -496,8 +529,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 ramp = gate[frame:min(stop, frame + round(fade))]
                 ramp[:] = 1 - np.arange(len(ramp)) / fade
         control = playback(key + "-gate", np.stack((gate, gate)))
-        return dsp(key + "-choke", "choke", [signal, control], {},
-                   dsp_source="process(l,r,a,b) = l*a,r*b;")
+        return gate_signal(key + "-choke", signal, control)
 
     def play(track):
         key = track["id"]
@@ -519,81 +551,86 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                     inputs.append((strip(bus, mix(bus["id"], routes)), 1))
             return mix(key, inputs)
         inputs = []
-        for part in leaves.get(key, ()):
+        for part in schedules[key]:
             name, patch, _, _ = part
             signal = synthesize(track["name"], part)
             if name != key and patch.get("pan"):
-                signal = dsp(name + "-pan", "mixer", [signal], {"level": 1, "pan": patch["pan"]})
+                signal = dsp(name + "-pan", "mixer", [signal], mixer_controls(patch["pan"]))
             inputs.append((signal, 1))
         return inputs[0][0] if len(inputs) == 1 else mix(key, inputs)
 
-    for key in track_order(song):
-        track, parts = schedules[key]
-        if "audio_clips" in track:
-            audio, end = audio_clips.track_audio(track["audio_clips"], root, rate, tempo)
-            track_input, midi_start = playback(key, audio, end), 0
-        else:
-            track_input = play(track)
-            midi_start = min((note[2] for _, _, notes, _ in parts for note in notes), default=0)
-        strip(track, track_input, midi_start)
-
     bus_paths = []
 
-    def bus_strip(track, source, routes):
-        stages = [] if mix_stems is not None else None
-        result = strip(track, source, shared=stages)
-        if stages is not None:
-            active = [(track, signal, gain) for track, signal, gain in routes if gain]
-            stem_export.watch(*(signal for _, signal, _ in active))
-            bus_paths.append((active, stages))
-        return result
+    def route_input(target, route):
+        track, tap, gain, lane = route
+        key = track["id"]
+        source = taps[key, tap]
+        if tap not in ("PreFader", "PostFader") or not (gain or lane):
+            return key, source, gain
+        # A send from a shared bus needs the same attribution as its inserts.
+        stages = [] if mix_stems is not None and track.get("bus") else None
+        name = f"{key}-send-{target}"
+        signal = source
+        if points := track.get("speaker"):
+            signal = activate(name, signal, points, stages, send=True)
+        if lane:
+            signal = dsp(name, "send", [signal], {"level": gain}, {"level": lane}, shared=stages)
+            gain = 1
+        if stages:
+            bus_paths.append(([(key, source, 1)], stages))
+        return key, signal, gain
 
-    # Sum in arrangement order even when sidechains change graph construction order.
-    outputs = [(track, taps[track["id"], "PostMixerOut"]) for track in tracks]
-    direct = [(track["id"], signal, 1) for track, signal in outputs if track["direct"]]
-    main_inputs = [(signal, gain) for _, signal, gain in direct]
-    for bus in returns:
-        key = bus["id"]
-        routes = []
-        for track, signal in outputs:
-            gain = track["sends"].get(key, 0)
-            lane = track.get("send_automation", {}).get(key)
-            if lane:
-                signal = dsp(f'{track["id"]}-send-{key}', "send", [signal], {"level": gain}, {"level": lane})
-                gain = 1
-            routes.append((track["id"], signal, gain))
-        bus_input = mix(key, [(signal, gain) for _, signal, gain in routes])
-        if bus["direct"]:
-            main_inputs.append((bus_strip(bus, bus_input, routes), 1))
-    main_input = mix("sum", main_inputs or [(signal, 0) for _, signal in outputs])
-    master = bus_strip(main_strip, main_input, direct)
+    for track, inputs in plan:
+        key = track["id"]
+        if inputs is not None:
+            routes = [route_input(key, route) for route in inputs]
+            source = mix(key + "-sum", [(signal, gain) for _, signal, gain in routes])
+            stages = [] if mix_stems is not None else None
+            strip(track, source, shared=stages)
+            if stages is not None:
+                active = [route for route in routes if route[2]]
+                stem_export.watch(*(signal for _, signal, _ in active))
+                bus_paths.append((active, stages))
+        elif "audio_clips" in track:
+            audio, end = audio_clips.track_audio(track["audio_clips"], root, rate, tempo)
+            strip(track, playback(key, audio, end))
+        else:
+            start = min((note[2] for _, _, notes, _ in schedules[key] for note in notes), default=0)
+            strip(track, play(track), start)
+
+    master = taps[main_strip["id"], "PostMixerOut"]
     total_latency = max(s.latency for s in (master, *recorded.values()))
     if frames is None:
         end = max(music_end, master.end) if tail is None else music_end + tail
         frames = max(1, round(end * rate))
-    for control, tuning in midi_controls:
-        extra = frames + total_latency + 1 - tuning.shape[1]
+    if offset >= frames:
+        raise ValueError("start beat is beyond the render end")
+    render_frames = frames + total_latency + 1
+    for control, tuning in held_controls:
+        extra = render_frames - tuning.shape[1]
         if extra > 0:
             control.set_data(np.pad(tuning, ((0, 0), (0, extra)), mode="edge"))
     if not engine.load_graph(graph):
         raise RuntimeError("DawDreamer could not load the arrangement graph")
-    if not engine.render((frames + total_latency + 1) / rate):
+    if not engine.render(render_frames / rate):
         raise RuntimeError("DawDreamer render failed")
-    audio = engine.get_audio()[:, master.latency:master.latency + frames]
-    if audio.shape != (2, frames) or not np.isfinite(audio).all():
-        raise ValueError("expected finite stereo output with the requested frame count")
-    sf.write(output, audio.T, rate, format="WAV" if mix_stems is not None else None, subtype="FLOAT")
+
+    def write(path, samples, latency, format=None):
+        window = samples[:, latency + offset:latency + frames]
+        if window.shape != (2, frames - offset) or not np.isfinite(window).all():
+            raise ValueError("expected finite stereo output with the requested frame count")
+        sf.write(path, window.T, rate, format=format, subtype="FLOAT")
+
+    write(output, engine.get_audio(), master.latency, "WAV" if mix_stems is not None else None)
     if stems is not None:
         stem_dir = Path(stems)
         stem_dir.mkdir(parents=True, exist_ok=True)
         for track_id, mixer in recorded.items():
-            start = mixer.latency
-            stem = mixer.processor.get_audio()[:, start:start + frames]
-            sf.write(stem_dir / (track_id + ".wav"), stem.T, rate, subtype="FLOAT")
+            write(stem_dir / (track_id + ".wav"), mixer.processor.get_audio(), mixer.latency)
     if bus_paths:
         exporter = stem_export.Attribution(track_ids, rate, host_block, tempo, frames + master.latency, make_effect)
         parts = exporter.split(bus_paths)
-        stem_export.write(mix_stems, output, rate, frames, master.latency, roles, parts)
+        stem_export.write(mix_stems, output, rate, frames - offset, master.latency + offset, roles, parts)
 
 
 def main():

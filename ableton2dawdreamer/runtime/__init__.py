@@ -6,6 +6,9 @@ import re
 
 ROOT = Path(__file__).resolve().parent
 
+# Live's fixed-point clock applies to both clip seconds and Arrangement beats.
+TIME_TICKS = 3_843_840
+
 
 def dsp_file(kind):
     if not isinstance(kind, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", kind):

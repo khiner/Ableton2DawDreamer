@@ -53,7 +53,7 @@ Device support depends on the saved controls. Turn off **Legacy Mode** in Operat
 
 Clip controllers pass through nested racks when every instrument in the rack supports the controller. For example, Operator and Drift can share a mod wheel envelope, but Drift does not accept pitch bend. Racks export saved settings without live links to macros or variations. Leave macros and the chain selector unautomated. Clear solos before converting because chain solos apply only within their rack.
 
-Arrangement automation supports mixer level and pan, post-fader send levels, and selected controls on Electric, Impulse, Operator, Collision, Corpus, Utility, Channel EQ, Auto Filter, Delay, Filter Delay, Reverb, Glue Compressor, Resonators, Pedal, Drum Buss, Dynamic Tube, and Erosion. Compressor, Glue Compressor, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Corpus and Shifter accept MIDI from **Pre FX** or **Post FX** on a MIDI track.
+Arrangement automation supports Track Activator, mixer level, Stereo Pan, both Split Stereo Pan controls, pre- and post-fader send levels, and selected controls on Electric, Impulse, Operator, Collision, Corpus, Utility, Channel EQ, Auto Filter, Delay, Filter Delay, Reverb, Glue Compressor, Resonators, Pedal, Drum Buss, Dynamic Tube, and Erosion. Compressor, Glue Compressor, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Corpus and Shifter accept MIDI from **Pre FX** or **Post FX** on a MIDI track.
 
 - **Glue Compressor** supports threshold, ratio, attack, release including Auto, range, makeup, Dry/Wet, Soft Clip, and sidechain EQ. Listen and Oversampling use their saved settings.
 - **Resonators** supports both modes, all five voices with per-voice enable, tuning and gain, the input filter, Constant, Decay, Color, Width, Dry/Wet, and output gain. **Use Current Scale** follows the active audio or MIDI clip’s saved scale and uses the saved Set scale between clips. Overlapping clips must share a scale when this setting is on. Clips with Scale disabled use the chromatic note controls. Resonators also reads the Set’s saved periodic tuning.
@@ -66,10 +66,12 @@ Drum Buss, Dynamic Tube, and Erosion support 30 Arrangement automation lanes, in
 
 ## Prepare a Live Set
 
-- Put the clips you want to render in Arrangement View and use a fixed tempo. Unfreeze tracks and turn monitoring off for inputs that would otherwise be active. Route tracks to Main or use **Sends Only** with post-fader sends. Route returns to Main. Use the default **Stereo Pan Mode** and leave tracks ungrouped, with track delay at zero and crossfader assignments off.
+- Put clips in Arrangement View, use a fixed tempo, unfreeze tracks and leave crossfader assignments off. Track Delay accepts positive or negative offsets up to one second, in milliseconds or samples.
+- Route tracks to Main, nested groups, another audio track’s **Track In**, or **Sends Only**. Route returns to Main. Avoid feedback loops.
+- For internal audio routing, set the receiving track to **Monitor In** or arm it with **Auto**. Its monitored input replaces its clips. **Audio From** can tap **Pre FX**, **Post FX** or **Post Mixer**. If you also route the source’s **Audio To** to this track, both signals add. Turn monitoring off for external inputs.
 - On a MIDI track that produces audio, place MIDI effects before one supported instrument and audio effects after it. A MIDI-only track can feed Corpus or Shifter. Remove clip groove and per-note expression, set note probability to 100%, and clear velocity deviation. Notes crossing a clip trim or loop start need a new onset at that boundary.
 - Keep local, nonempty mono or stereo source files available at conversion time. Arrangement audio clips and Impulse accept WAV, AIFF, FLAC, and Ogg. Simpler and Drum Sampler accept WAV, FLAC, and Ogg. Replace factory-pack sample references with local files. For **Simpler Snap**, keep Live’s analysis sidecar beside the WAV, for example `Glass.wav.asd` beside `Glass.wav`. The converter resolves the sample end from the sidecar and bundles the WAV with the resolved bounds.
-- For Arrangement audio, keep **Hi-Q** on. The converter accepts unwarped clips and **Beats** Warp mode with **Preserve** set to **Transients**, **Loop Back-and-Forth**, and **Transient Envelope** at **100**. Warped clips need at least two Warp Markers in increasing beat and source-time order. Clip loops require Warp. The converter supports trims, clip gain, default and unshaped clip fades, plus crossfades between touching clips. Clear transposition, clip envelopes, groove, custom transient edits, and tempo-leader settings.
+- For Arrangement audio, keep **Hi-Q** on. The converter accepts unwarped clips and **Beats** Warp mode with **Preserve** set to **Transients**, **Loop Back-and-Forth**, and **Transient Envelope** at **100**. Warped clips need at least two Warp Markers in increasing beat and source-time order. Clip loops require Warp. The converter supports trims, clip gain, default fades and custom fade curves, including crossfades between touching clips. Clear transposition, clip envelopes, groove, custom transient edits, and tempo-leader settings.
 
   DawDreamer stretches audio between saved Warp Markers with Rubber Band. Live applies its own per-transient looping and envelope, so timing and waveform can differ.
 
@@ -98,21 +100,25 @@ python converted/render.py mix.wav --tail 2 --sfizz-plugin "$A2DD_SFIZZ_PLUGIN"
 
 - Keep samples, includes and `.scl` tunings in place through export. Use relative paths in SFZ maps and pass `--asset-root` to `convert.py` for dependencies outside the map folder.
 - Clip pitch bend, channel pressure and CC0–119 are supported. MPE and plug-in automation are unsupported.
-- Specify `--tail` or `--frames`. For clips without controller events, a 512-sample Live buffer matches the renderer.
+- Specify `--tail`, `--frames` or `--end-beat`. For clips without controller events, a 512-sample Live buffer matches the renderer.
 
 ## Render a mix and stems
 
 ```sh
 python converted/render.py mix.wav --rate 48000 --mix-stems contributions
-python converted/render.py grouped.wav --mix-stems roles --stem-groups roles.json
 python converted/render.py mix-with-tail.wav --tail 8 --stems taps
+python converted/render.py excerpt.wav --start-beat 1 --end-beat 4
 ```
 
-The renderer writes stereo float WAVs from Arrangement beat zero. `--mix-stems DIR` writes track contributions that sum to the mix. To combine tracks, pass a JSON object mapping track IDs to stem names, such as `{"MidiTrack12": "Keys", "MidiTrack999": "Keys"}`, to `--stem-groups`. Use `--stems DIR` instead for separate post-fader track, return, and Main taps.
+The renderer writes stereo float WAVs. Beat ranges count from zero and exclude the end beat. Earlier audio runs through the effects before the renderer trims the mix and stems. Use `--end-beat` without `--frames` or `--tail`.
 
-Mix stems include sends and Main processing. Shared Compressors and Gates apply the full bus’s gain to each contribution, including any external sidechain blend. Glue Compressor uses the same approach with **Soft Clip** off. Other nonlinear stages share the differences between successive input prefixes in arrangement order and reverse order.
+`--mix-stems DIR` writes track contributions that sum to the mix. To combine tracks, add `--stem-groups roles.json` with a file mapping track IDs to stem names, such as `{"MidiTrack12": "Keys", "MidiTrack999": "Keys"}`. Use `--stems DIR` for separate post-fader track, group, return, and Main taps.
 
-The default render length includes estimated effect tails. `--tail SECONDS` sets how long to render after the last clip or scheduled note. Use `--frames N` for an exact length. Some settings, including fully wet frozen Delay and unbounded Note Echo, require an explicit end.
+Mix stems attribute shared group, send and Main processing to the source tracks. Shared Compressors and Gates apply the full bus’s gain to each contribution, including any external sidechain blend. Glue Compressor uses the same approach with **Soft Clip** off. Other nonlinear stages share the differences between successive input prefixes in arrangement order and reverse order.
+
+The default render length includes estimated effect tails. `--tail SECONDS` sets how long to render after the last clip or scheduled note. Use `--frames N` for an exact length from the chosen start. Some settings, including fully wet frozen Delay and unbounded Note Echo, require an explicit end.
+
+For the closest match, render unwarped clips at their source rate. Unity-gain playback through nested groups and a two-track sum matched Live 12.4.17 sample for sample in tests at 44.1 and 48 kHz. Hi-Q resampling, rapid pan changes, short fades and device processing can introduce differences.
 
 ## Run the tests
 
