@@ -122,6 +122,8 @@ def sample_retrigger_tail(controls, velocity, held_seconds):
 
 def instrument_tail(device, root, lowest_pitch=0, *, notes=None, sample_rate=None):
     controls = device["controls"]
+    if device["kind"] == "electric":
+        return physical.electric_tail(controls, device.get("automation", {}), lowest_pitch)
     if device["kind"] == "collision":
         return physical.collision_tail(controls)
     if device["kind"] == "operator_fm":
@@ -242,18 +244,18 @@ def validate_instrument_notes(device, notes, tempo=60, *, end_beat=None):
         for chain, selected, _ in active:
             validate_instrument_notes(chain["instrument"], selected, tempo, end_beat=end_beat)
         return
-    if device.get("mono_schedule") or device["kind"] in ("operator", "operator_fm", "collision", "sfizz"):
+    kind = device["kind"]
+    if device.get("mono_schedule") or kind in voice_schedule.ALLOCATED or kind in ("impulse_slot", "sfizz"):
         return
     if "sample_layers" in device:
         for layer in device["sample_layers"]:
             validate_instrument_notes(layer, layer_notes(layer, notes), tempo)
         return
     notes = sorted(notes, key=lambda n: n[2])
-    if device["kind"] in ("simpler", "drum_sampler") and "sample_dsp" not in device:
-        for left, right in zip(notes, notes[1:]):
+    if kind in ("simpler", "drum_sampler") and "sample_dsp" not in device:
+        for left, right in pairwise(notes):
             if left[2] == right[2]:
-                start = right[2]
-                raise ValueError(f'{device["kind"]}: simultaneous triggers at {start}')
+                raise ValueError(f"{kind}: simultaneous triggers at {right[2]}")
         return
     gated_sample = device.get("sample_dsp") == "sample_gate"
     active = []
@@ -261,9 +263,7 @@ def validate_instrument_notes(device, notes, tempo=60, *, end_beat=None):
         threshold = start + 1e-10
         active = [voice for voice in active if voice[2] > threshold]
         if len(active) >= device["voices"] or any(key == pitch and held > threshold for key, held, _ in active):
-            raise ValueError(
-                f'{device["kind"]}: pitch {pitch} at {start} requires retrigger or voice stealing'
-            )
+            raise ValueError(f"{kind}: pitch {pitch} at {start} requires retrigger or voice stealing")
         end = start + duration
         release = sample_release(device["controls"], (velocity,)) if gated_sample else 0
         active.append((pitch, end, end + release * tempo / 60))
@@ -413,7 +413,7 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
     proc.group_voices = proc.num_voices > 1
     # A stereo FM voice can go quiet during release and become audible again.
     # Dynamic Faust voices may reclaim it during that quiet interval.
-    proc.dynamic_voices = kind not in ("operator_fm", "analog", "collision")
+    proc.dynamic_voices = kind not in voice_schedule.FIXED_VOICES
     params = dict(device["controls"])
     drift_mode = device.get("drift_voice_mode")
     if drift_mode or (kind == "drift" and device.get("mono_schedule")):
@@ -489,7 +489,7 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
         if sample_dsp == "sample":
             params.update(drum=int(kind == "drum_sampler"), edgeFrames=0.01 * sample_rate, sourceRate=sample_rate)
         kind = sample_dsp
-    elif kind not in ("operator", "operator_fm", "drift", "analog", "collision"):
+    elif kind not in voice_schedule.FIXED_VOICES and kind not in ("operator", "drift"):
         raise ValueError(f"unknown instrument {kind}")
     proc.release_length = instrument_tail(device, root, sample_rate=sample_rate)
     dsp = dsp_file(kind)
@@ -546,7 +546,7 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
     elif kind == "analog":
         source = analog_source(device)
         params.clear()
-    elif kind == "collision":
+    elif kind in physical.STRIKE_CONTROLLERS:
         source = physical.source(kind, params, device.get("automation"), explicit=explicit)
         params.clear()
     if source is not None:

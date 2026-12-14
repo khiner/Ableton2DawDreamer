@@ -36,6 +36,12 @@ class Stage(NamedTuple):
     frame_offset: int
 
 
+class Parallel(NamedTuple):
+    inputs: tuple[Signal]
+    output: Signal
+    branches: list
+
+
 def watch(*signals):
     for signal in signals:
         signal.processor.record = True
@@ -208,15 +214,23 @@ class Attribution:
         return parts
 
     def _partition(self, stage, parts, owners):
+        reference = self._audio(stage.output.processor)
+        label = stage.output.processor.get_name()
+        if isinstance(stage, Parallel):
+            result = {}
+            for stages, gain in stage.branches:
+                delay = stage.output.latency - stages[-1].output.latency
+                for track, audio in self._strip(parts, owners, stages).items():
+                    _add(result, track, _shift(audio, delay) * np.float32(gain))
+            _check(_total(result.values(), reference.shape), reference, label)
+            return result
         latency = max(signal.latency for signal in stage.inputs)
         delay = latency - stage.inputs[0].latency
         parts = {track: shifted for track, audio in parts.items() if np.any(shifted := _shift(audio, delay))}
-        reference = self._audio(stage.output.processor)
         monitor = stage.detector if any(control_values(stage.controls, stage.automation, "listen")) else None
         if len(parts) == 1 and not monitor:
             return {next(iter(parts)): reference}
 
-        label = stage.output.processor.get_name()
         clip_lane = (stage.automation or {}).get("soft_clip")
         clip_active = any(point[1] for point in clip_lane) if clip_lane else stage.controls.get("soft_clip")
         glue_gain = stage.kind.startswith("glue") and not clip_active

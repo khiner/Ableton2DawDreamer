@@ -587,7 +587,27 @@ def drum(d, set_path):
     )
 
 
+ELECTRIC_KNOBS = {name: name[0].lower() + name[1:] for name in """
+    Volume KeyboardFineTune KeyboardStretch MalletStiffness MalletStiffnessKeyboard
+    MalletStiffnessVelocity MalletForceStrength MalletForceKeyboard MalletForceVelocity
+    MalletNoisePitch MalletNoiseDecay MalletNoiseAmount MalletNoiseKeyboardScaling
+    ForkReleaseTime ForkTineDecay ForkTineVolume ForkTineKeyboardScaling ForkTineColor
+    ForkToneBarDecay ForkToneBarVolume PickupSymmetry PickupDistance PickupAmpIn
+    PickupAmpOut PickupAmpKeyboardScaling DamperTone DamperAmount DamperBalance
+""".split()}
+
+
+def electric(dev):
+    controls = {key: number(dev, name, 0, 1) for name, key in ELECTRIC_KNOBS.items()}
+    controls.update(transpose=integer(dev, "KeyboardTranspose", 24) - 12,
+                    pickupModel=integer(dev, "PickupModel", 1),
+                    bendRange=12 * number(dev, "PitchBendRange", 0, 1))
+    return dict(kind="electric", voices=2 + integer(dev, "Polyphony", 30), controls=controls)
+
+
 def parse_instrument(dev, set_path, tempo, *, asset_root=None):
+    if dev.tag == "LoungeLizard":
+        return electric(dev)
     if dev.tag == "Collision":
         return collision(dev, tempo)
     if dev.tag == "UltraAnalog":

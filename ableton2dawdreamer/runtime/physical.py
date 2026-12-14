@@ -2,7 +2,9 @@
 import math
 
 from . import patch_source
-from .midi import CLIP_CONTROLLERS
+from .midi import CLIP_CONTROLLERS, PITCH_BEND
+
+STRIKE_CONTROLLERS = {"collision": CLIP_CONTROLLERS, "electric": (PITCH_BEND,)}
 
 
 def knob(x):
@@ -37,11 +39,9 @@ def modes(shape, quality, aspect_ratio):
 
 def source(kind, controls, automation=None, *, midi=False, explicit=False):
     """Compile away unused models, routes and quality levels before synthesis."""
-    if kind == "collision":
-        controls = controls | dict.fromkeys(CLIP_CONTROLLERS, 0)
+    controls = controls | dict.fromkeys(STRIKE_CONTROLLERS.get(kind, ()), 0)
     definitions = []
-    suffixes = ("",) if kind == "corpus" else ("1", "2")
-    for suffix in suffixes:
+    for suffix in {"corpus": ("",), "collision": ("1", "2"), "electric": ()}[kind]:
         index = f"({suffix})" if suffix else ""
         prefix = suffix + "," if suffix else ""
         shape = controls["shape"+suffix]
@@ -101,25 +101,38 @@ def collision_tail(c, note=None):
     return noise + (max(durations, default=0) if c["parallel"] else sum(durations))
 
 
-def collision_notes(notes, rate, tempo, controls):
+def electric_tail(controls, lanes, lowest_pitch):
+    """Allow the slowest fork at full downward bend 20 e-folds after key-up."""
+    release = 1 if "forkReleaseTime" in lanes else controls["forkReleaseTime"]
+    bend = controls["bendRange"] if PITCH_BEND in lanes else 0
+    key = lowest_pitch - bend - .6 + controls["transpose"]
+    ratio = max(.125, 2**((key-60)/12))
+    return .25 + 20*(32**(release-.5) / (46*ratio))
+
+
+def strike_notes(notes, rate, tempo, device):
     """Snap strikes to the instrument clock, which pauses across idle blocks."""
+    controls = device["controls"]
+    electric = device["kind"] == "electric"
     frames_per_beat = 60 * rate / tempo
     tick = round(rate / 1000)
-    block = 512
-    origin = 16
-    active_until = 0
+    block, origin, active_until = 512, 16, 0
     result = []
     for pitch, velocity, beat, duration in sorted(notes, key=lambda n: n[2]):
         frame = math.ceil(round(beat * frames_per_beat, 8))
         start = frame // block * block
         origin += max(0, start - active_until)
         snapped = frame - (frame - origin) % tick
-        # A note cannot start during a block already delivered by the host.
+        # Respect the host block boundary, then allow one tick for hammer contact.
         if snapped < start:
             snapped += tick
+        if electric:
+            snapped += tick
         result.append((pitch, velocity, snapped / frames_per_beat, duration))
-        # Live continues processing for roughly 90 ms and a final export block.
-        seconds = collision_tail(controls, (pitch, velocity, duration*60/tempo))
+        # Electric ticks for three seconds after key-up. Both instruments
+        # idle for another 90 ms and one export block before sleeping.
+        held = duration*60/tempo
+        seconds = held + 3 if electric else collision_tail(controls, (pitch, velocity, held))
         end = snapped + rate*(seconds + .09)
         active_until = max(active_until, (math.ceil(end / block) + 1)*block)
     return result

@@ -33,8 +33,8 @@ Portable export writes the arrangement and asset references without copying samp
 | Category | Devices |
 | --- | --- |
 | MIDI effects | Pitch, Velocity, Scale, Chord, Note Length, Random, Arpeggiator, Note Echo |
-| Instruments | Analog, Collision, Operator, Drift, Simpler, Drum Sampler, [stereo sfizz VST3](#sfizz) |
-| Racks | Instrument Rack, Drum Rack |
+| Instruments | Analog, Collision, Electric, Operator, Drift, Simpler, Drum Sampler, Impulse, [stereo sfizz VST3](#sfizz) |
+| Racks | Instrument Rack, Drum Rack, Audio Effect Rack |
 | Audio effects | Utility, EQ Eight, EQ Three, Channel EQ, Auto Filter, Auto Pan-Tremolo, Delay, Filter Delay, Chorus-Ensemble, Phaser-Flanger, Shifter, Reverb, Resonators, Corpus, Compressor, Glue Compressor, Gate, Limiter, Redux, Saturator, Overdrive, Pedal, Drum Buss, Dynamic Tube, Erosion |
 
 Device support depends on the saved controls. Turn off **Legacy Mode** in Operator and enable **Flat Response** in EQ Three. The converter supports the stock Max for Live Note Echo patch verified in Live 12.4.16, with **Sync** on or off. Turn off its MPE switch and leave the device unautomated. Operator and Collision support clip pitch bend, channel pressure, and CC1 on supported routes. Drift supports clip channel pressure and CC1 on supported routes.
@@ -43,11 +43,17 @@ Device support depends on the saved controls. Turn off **Legacy Mode** in Operat
 
 **Collision and Corpus** share seven resonator models (Beam, Marimba, String, Membrane, Plate, Pipe and Tube). Collision combines mallet and noise excitation with two resonators in series or parallel. Corpus processes incoming audio and can follow MIDI pitch and gate. Attack and decay can differ from Live. Leave headroom when stacking resonators or playing dense chords.
 
+**Electric** models the mallet, fork, damper and both pickups. It follows clip pitch bend and continuous knob automation. Strike timing, harmonic balance and level can differ from Live, especially with strong velocity modulation.
+
+**Impulse** maps eight samples to the white keys from C3 through C4. It supports linking pads 7 and 8, Trigger and Gate, saturation, filters, and velocity or random modulation. Each hit reads the current Start, Transpose, Stretch, Volume and Pan automation. Broadband noise, extreme Stretch, steep filters and resampling can sound different from Live.
+
+**Audio Effect Rack** runs parallel chains on tracks, returns and Main. You can nest racks and automate chain level and pan. Empty chains pass dry audio.
+
 **Instrument Rack** supports parallel chains, key and velocity zones with fades, and a fixed chain selector. **Drum Rack** supports pad receive and play notes, All Notes, choke groups and internal returns. Chains can contain supported MIDI effects, an instrument or nested rack, and audio effects.
 
 Clip controllers pass through nested racks when every instrument in the rack supports the controller. For example, Operator and Drift can share a mod wheel envelope, but Drift does not accept pitch bend. Racks export saved settings without live links to macros or variations. Leave macros and the chain selector unautomated. Clear solos before converting because chain solos apply only within their rack.
 
-Arrangement automation supports mixer level and pan, post-fader send levels, and selected controls on Operator, Collision, Corpus, Utility, Channel EQ, Auto Filter, Delay, Filter Delay, Reverb, Glue Compressor, Resonators, Pedal, Drum Buss, Dynamic Tube, and Erosion. Compressor, Glue Compressor, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Corpus and Shifter accept MIDI from **Pre FX** or **Post FX** on a MIDI track.
+Arrangement automation supports mixer level and pan, post-fader send levels, and selected controls on Electric, Impulse, Operator, Collision, Corpus, Utility, Channel EQ, Auto Filter, Delay, Filter Delay, Reverb, Glue Compressor, Resonators, Pedal, Drum Buss, Dynamic Tube, and Erosion. Compressor, Glue Compressor, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Corpus and Shifter accept MIDI from **Pre FX** or **Post FX** on a MIDI track.
 
 - **Glue Compressor** supports threshold, ratio, attack, release including Auto, range, makeup, Dry/Wet, Soft Clip, and sidechain EQ. Listen and Oversampling use their saved settings.
 - **Resonators** supports both modes, all five voices with per-voice enable, tuning and gain, the input filter, Constant, Decay, Color, Width, Dry/Wet, and output gain. **Use Current Scale** follows the active audio or MIDI clip’s saved scale and uses the saved Set scale between clips. Overlapping clips must share a scale when this setting is on. Clips with Scale disabled use the chromatic note controls. Resonators also reads the Set’s saved periodic tuning.
@@ -62,7 +68,7 @@ Drum Buss, Dynamic Tube, and Erosion support 30 Arrangement automation lanes, in
 
 - Put the clips you want to render in Arrangement View and use a fixed tempo. Unfreeze tracks and turn monitoring off for inputs that would otherwise be active. Route tracks to Main or use **Sends Only** with post-fader sends. Route returns to Main. Use the default **Stereo Pan Mode** and leave tracks ungrouped, with track delay at zero and crossfader assignments off.
 - On a MIDI track that produces audio, place MIDI effects before one supported instrument and audio effects after it. A MIDI-only track can feed Corpus or Shifter. Remove clip groove and per-note expression, set note probability to 100%, and clear velocity deviation. Notes crossing a clip trim or loop start need a new onset at that boundary.
-- Keep local, nonempty mono or stereo source files available at conversion time. Arrangement audio clips accept WAV, AIFF, FLAC, and Ogg. Simpler and Drum Sampler accept WAV, FLAC, and Ogg. Replace factory-pack sample references with local files. For **Simpler Snap**, keep Live’s analysis sidecar beside the WAV, for example `Glass.wav.asd` beside `Glass.wav`. The converter resolves the sample end from the sidecar and bundles the WAV with the resolved bounds.
+- Keep local, nonempty mono or stereo source files available at conversion time. Arrangement audio clips and Impulse accept WAV, AIFF, FLAC, and Ogg. Simpler and Drum Sampler accept WAV, FLAC, and Ogg. Replace factory-pack sample references with local files. For **Simpler Snap**, keep Live’s analysis sidecar beside the WAV, for example `Glass.wav.asd` beside `Glass.wav`. The converter resolves the sample end from the sidecar and bundles the WAV with the resolved bounds.
 - For Arrangement audio, keep **Hi-Q** on. The converter accepts unwarped clips and **Beats** Warp mode with **Preserve** set to **Transients**, **Loop Back-and-Forth**, and **Transient Envelope** at **100**. Warped clips need at least two Warp Markers in increasing beat and source-time order. Clip loops require Warp. The converter supports trims, clip gain, default and unshaped clip fades, plus crossfades between touching clips. Clear transposition, clip envelopes, groove, custom transient edits, and tempo-leader settings.
 
   DawDreamer stretches audio between saved Warp Markers with Rubber Band. Live applies its own per-transient looping and envelope, so timing and waveform can differ.

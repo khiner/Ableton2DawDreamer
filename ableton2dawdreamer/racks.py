@@ -1,10 +1,12 @@
-"""Import Live's MIDI-to-audio racks and their local return mixers."""
+"""Import Live's instrument and audio racks and their local return mixers."""
 from .live_xml import flag, integer, number, value
+from .sample_assets import sample_file
 
 
-RACKS = {"InstrumentGroupDevice": "instrument_rack", "DrumGroupDevice": "drum_rack"}
+RACKS = {"InstrumentGroupDevice": "instrument_rack", "DrumGroupDevice": "drum_rack",
+         "AudioEffectGroupDevice": "audio_rack"}
 BRANCH_DEVICES = "DeviceChain/MidiToAudioDeviceChain/Devices/"
-RETURN_DEVICES = "DeviceChain/AudioToAudioDeviceChain/Devices/"
+AUDIO_DEVICES = "DeviceChain/AudioToAudioDeviceChain/Devices/"
 
 
 def zone(branch, path):
@@ -14,57 +16,112 @@ def zone(branch, path):
     return points
 
 
-def read_rack(device, parent, lanes, read_chain):
-    drum = device.tag == "DrumGroupDevice"
-    rack = dict(kind=RACKS[device.tag], chains=[], returns=[])
-    if not drum:
+def read_rack(device, parent, lanes, read_chain, enabled):
+    kind = RACKS[device.tag]
+    rack = dict(kind=kind, chains=[], returns=[])
+    if not enabled:
+        return rack
+    audio = kind == "audio_rack"
+    owner = f'{parent["id"]}-effect-{len(parent["effects"])}' if audio else parent["id"]
+    if kind != "drum_rack":
         rack["selector"] = integer(device, "ChainSelector", 127)
     branches = device.findall("Branches/*")
     returns = device.findall("ReturnBranches/*")
+    if audio and returns:
+        raise ValueError("unexpected Audio Effect Rack returns")
     solo = any(value(b, "SoloActivatedInSessionMixer", "false") == "true" for b in branches)
-    for is_return, group in ((False, branches), (True, returns)):
+    for role, group in (("chain", branches), ("return", returns)):
+        midi = role == "chain" and not audio
         for i, branch in enumerate(group):
             mixer = branch.find("MixerDevice")
             label = value(branch, "Name/EffectiveName", "") or f"chain {i+1}"
             name = f"{parent['name']} / {label}"
             if mixer is None:
                 raise ValueError(f"{name}: missing chain mixer")
-            if not is_return and (not flag(mixer, "Speaker") or
-                                  (solo and not flag(branch, "SoloActivatedInSessionMixer"))):
+            speaker = flag(mixer, "Speaker")
+            if role == "chain" and (not speaker or (solo and not flag(branch, "SoloActivatedInSessionMixer"))):
                 continue
             if value(mixer, "RoutingHelper/TargetEnum", "0") != "0":
                 raise ValueError(f"{name}: unsupported rack output routing")
-            key = f"{parent['id']}-{'return' if is_return else 'chain'}-{i}"
-            item = dict(id=key, name=name, effects=[], level=number(mixer, "Volume", 0, 64),
+            item = dict(id=f"{owner}-{role}-{i}", name=name, effects=[], level=number(mixer, "Volume", 0, 64),
                         pan=number(mixer, "Panorama", -1, 1))
-            if mixer in lanes:
+            if not speaker:
+                item["level"] = 0
+            elif mixer in lanes:
                 item["automation"] = lanes[mixer]
-            if is_return:
-                if not flag(mixer, "Speaker"):
-                    item["level"] = 0
-                    item.pop("automation", None)
-                read_chain(branch, item)
-                rack["returns"].append(item)
-                continue
-            if not branch.findall(BRANCH_DEVICES + "*"):
-                continue
-            item.update(midi=[], sends={})
-            if drum:
-                # Live numbers the receive menu from the top, with All Notes at zero.
-                receive = integer(branch, "BranchInfo/ReceivingNote", 128)
-                item.update(receive=128-receive if receive else None,
-                            play=integer(branch, "BranchInfo/SendingNote", 127),
-                            choke=integer(branch, "BranchInfo/ChokeGroup", 16))
-            else:
-                item.update(keys=zone(branch, "ZoneSettings/KeyRange"),
-                            velocities=zone(branch, "ZoneSettings/VelocityRange"),
-                            selector=zone(branch, "BranchSelectorRange"))
-            for send in mixer.findall("SendInfos/AudioBranchSendInfo"):
-                gain = number(send, "Send", 0, 1)
-                if gain > .00031623 and flag(send, "EnabledByUser"):
-                    index = integer(send, "Index", len(returns)-1)
-                    item["sends"][f"{parent['id']}-return-{index}"] = gain
+            if midi:
+                if branch.find(BRANCH_DEVICES + "*") is None:
+                    continue
+                item.update(midi=[], sends={})
+                if kind == "drum_rack":
+                    # Live numbers the receive menu from the top, with All Notes at zero.
+                    receive = integer(branch, "BranchInfo/ReceivingNote", 128)
+                    item.update(receive=128-receive if receive else None,
+                                play=integer(branch, "BranchInfo/SendingNote", 127),
+                                choke=integer(branch, "BranchInfo/ChokeGroup", 16))
+                else:
+                    item.update(keys=zone(branch, "ZoneSettings/KeyRange"),
+                                velocities=zone(branch, "ZoneSettings/VelocityRange"),
+                                selector=zone(branch, "BranchSelectorRange"))
+                for send in mixer.findall("SendInfos/AudioBranchSendInfo"):
+                    gain = number(send, "Send", 0, 1)
+                    if gain > .00031623 and flag(send, "EnabledByUser"):
+                        index = integer(send, "Index", len(returns)-1)
+                        item["sends"][f"{parent['id']}-return-{index}"] = gain
+            elif audio:  # Empty audio chains pass the dry signal.
+                item["selector"] = zone(branch, "BranchSelectorRange")
             read_chain(branch, item)
-            if "instrument" in item:  # The chain reader has already reported any missing instrument.
-                rack["chains"].append(item)
+            if not midi or "instrument" in item:
+                rack[role + "s"].append(item)
     return rack
+
+
+PAD_KEYS = (60, 62, 64, 65, 67, 69, 71, 72)
+PAD_LANES = {"StartStart": "start", "StartTune": "pitch", "StartStretch": "stretch",
+             "VolumeVolume": "volume", "VolumePan": "pan"}
+
+
+def impulse(device, parent, path, automation):
+    """Treat Impulse as eight fixed drum pads, including the linked hi-hat pair."""
+    solo = {i for i in range(len(PAD_KEYS)) if flag(device, f"VolumeSolo.{i}")}
+    linked = flag(device, "LinkVoices7and8")
+    volume = number(device, "GlobalVolume", -100, 36)
+    tune = number(device, "GlobalPitch", -48, 48)
+    time = number(device, "GlobalTime", -1, 1)
+    chains = []
+    for i, key in enumerate(PAD_KEYS):
+        ref = device.find(f"TabSample.{i}/Value/SampleRef/FileRef")
+        if ref is None or flag(device, f"VolumeMute.{i}") or (solo and i not in solo):
+            continue
+        if not (value(ref, "RelativePath", "") or value(ref, "Path", "")):
+            continue
+        sample, info = sample_file(ref, path, aiff=True)
+
+        def read(field, low=-1, high=1):
+            return number(device, f"{field}.{i}", low, high)
+
+        first = integer(device, f"TabAlpha.{i}", info.frames)
+        last = integer(device, f"TabOmega.{i}", info.frames, low=first+1)
+        controls = dict(
+            start=read("StartStart", 0, 100), soft=flag(device, f"StartSoft.{i}"),
+            pitch=read("StartTune", -48, 48), transpose=tune, pitchVel=read("StartVelocity"),
+            pitchRandom=read("StartRandom"), time=time, stretch=read("StartStretch"),
+            stretchVel=read("StartStretchVel"), shortGrains=flag(device, f"StartStretchType.{i}"),
+            gate=flag(device, f"DecayDecayType.{i}"), decay=read("DecayDecay", 5, 10000),
+            pan=read("VolumePan"), panVel=read("VolumePanVel"), panRandom=read("VolumePanRand"),
+            volume=read("VolumeVolume", -100, 36), gain=volume, volumeVel=read("VolumeVolumeVel"),
+        )
+        if flag(device, f"DecaySatOn.{i}"):
+            controls["drive"] = read("DecayDrive", -36, 36)
+        if flag(device, f"FilterOn.{i}"):
+            controls.update(filter=integer(device, f"FilterType.{i}", 6), hz=read("FilterFreq", 10, 22000),
+                            q=read("FilterQ", .29, 10), filterVel=read("FilterVelocity"),
+                            filterRandom=read("FilterRandom"))
+        name = value(device, f"TabTitle.{i}", "") or f"Pad {i+1}"
+        patch = dict(kind="impulse_slot", enabled=True, sample=sample, start=first, end=last, controls=controls)
+        lanes = {key: automation[f"{key}.{i}"] for key in PAD_LANES.values() if f"{key}.{i}" in automation}
+        if lanes:
+            patch["automation"] = lanes
+        chains.append(dict(id=f'{parent["id"]}-pad-{i}', name=name, instrument=patch, midi=[], effects=[],
+                           receive=key, play=key, choke=int(linked and i >= 6), sends={}, level=1, pan=0))
+    return dict(kind="impulse", chains=chains, returns=[])

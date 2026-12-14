@@ -25,8 +25,9 @@ from .fx_delaylimit import filter_delay_automation
 from .live_xml import fixed_tempo, midi_sidechain, require, value
 from .runtime.instruments import validate_instrument_notes
 from .runtime.midi import CLIP_CONTROLLERS, PITCH_BEND, UnboundedNoteEcho
+from .runtime.physical import STRIKE_CONTROLLERS
 from .runtime.routing import track_order
-from .instruments import parse_instrument
+from .instruments import ELECTRIC_KNOBS, parse_instrument
 from .operator_oscillators import parse_operator_fm
 from .midi_devices import CLIP_SCALES, is_stock_note_echo, parse_midi
 from .sample_assets import SAMPLE_EXTENSIONS, sample_info
@@ -189,7 +190,7 @@ def bind_controller_lanes(instrument, lanes):
         for key, points in lanes.items():
             _append_controller_lane(controllers, SFIZZ_CLIP_CONTROLLERS.get(key, key), points, zero_at_start=False)
         return
-    if kind not in ("operator_fm", "drift", "collision"):
+    if kind not in ("operator_fm", "drift") and kind not in STRIKE_CONTROLLERS:
         raise ValueError(f"unsupported clip MIDI controllers for {kind}")
     controls = instrument["controls"]
     for key, points in lanes.items():
@@ -201,7 +202,7 @@ def bind_controller_lanes(instrument, lanes):
                 continue
             key = "driftHost" + source
         else:
-            if kind == "collision":
+            if kind in STRIKE_CONTROLLERS:
                 prefix, bend = key.removeprefix("opHost") + "Target", "bendRange"
             else:
                 prefix, bend = "opMatrix" + source, "opBendRange"
@@ -272,6 +273,9 @@ class ConversionError(ValueError):
 # Static mappings from saved device parameters to editable renderer controls.
 AUTOMATION_FIELDS = {
     **DEVICE_AUTOMATION,
+    "LoungeLizard": ELECTRIC_KNOBS,
+    "InstrumentImpulse": {f"{name}.{i}": f"{control}.{i}" for i in range(len(racks.PAD_KEYS))
+                          for name, control in racks.PAD_LANES.items()},
     "Corpus": {"Frequency": "frequency", "DryWet": "wet", "Drive": "drive",
                "StereoWidth": "width", "Decay": "decay", "Detune": "detune"},
     "Collision": {"Volume": "level", "Mallet/Volume": "malletVolume",
@@ -462,15 +466,14 @@ def read_mixer(track, name, lanes):
     return item
 
 
-def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0,
+def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, global_groove=0,
                  midi_key_source=False, asset_root=None, clip_envelopes=False):
     name = item["name"]
     is_midi = "midi" in item
-    devices = {"InstrumentBranch": racks.BRANCH_DEVICES, "DrumBranch": racks.BRANCH_DEVICES,
-               "ReturnBranch": racks.RETURN_DEVICES}.get(track.tag, DEVICES)
 
     def read_chain(branch, chain):
-        read_devices(branch, chain, path, tempo, errors, lanes, global_groove=global_groove,
+        devices = racks.BRANCH_DEVICES if "midi" in chain else racks.AUDIO_DEVICES
+        read_devices(branch, chain, path, tempo, errors, lanes, devices=devices, global_groove=global_groove,
                      asset_root=asset_root, clip_envelopes=clip_envelopes)
 
     for device in track.findall(devices + "*"):
@@ -478,28 +481,35 @@ def read_devices(track, item, path, tempo, errors, lanes, *, global_groove=0,
         enabled = value(device, "On", "true") != "false" or bool(device_lanes and "active" in device_lanes)
         label = value(device, "UserName", "") or ("Note Echo" if is_stock_note_echo(device) else device.tag)
         before_instrument = is_midi and "instrument" not in item
+        destination = "instrument" if before_instrument else "effects"
         try:
-            if (parsed := parse_effect(device, tempo, automation=device_lanes)) is not None:
+            if device.tag in racks.RACKS:
+                audio = device.tag == "AudioEffectGroupDevice"
+                if audio == before_instrument:
+                    raise ValueError(f"unsupported {device.tag} device order")
+                parsed = racks.read_rack(device, item, lanes, read_chain, enabled)
+            elif (parsed := parse_effect(device, tempo, automation=device_lanes)) is not None:
                 if before_instrument:
                     raise ValueError("audio effect before instrument")
                 if device.tag in DEVICE_AUTOMATION and not (device_lanes and "active" in device_lanes):
                     parsed["controls"].pop("active", None)
-                item["effects"].append(parsed)
             elif not before_instrument:
                 raise ValueError(f"unsupported {device.tag} or device order")
+            elif device.tag == "InstrumentImpulse":
+                parsed = racks.impulse(device, item, path, device_lanes or {})
+                device_lanes = None  # Each pad owns its strike automation.
             elif (parsed := parse_midi(device, tempo, global_groove=global_groove)) is not None:
-                item["midi"].append(parsed)
-            elif device.tag in racks.RACKS:
-                parsed = racks.read_rack(device, item, lanes, read_chain) if enabled else dict(
-                    kind=racks.RACKS[device.tag], chains=[], returns=[])
-                item["instrument"] = parsed
+                destination = "midi"
             else:
                 parsed = (parse_operator_fm(device, tempo, lanes.get(device, ()))
                           if device.tag == "Operator" and (clip_envelopes or device in lanes)
                           else parse_instrument(device, path, tempo, asset_root=asset_root))
                 if parsed is None:
                     raise ValueError(f"unsupported {device.tag} or device order")
+            if destination == "instrument":
                 item["instrument"] = parsed
+            else:
+                item[destination].append(parsed)
             parsed.update(name=label, enabled=enabled)
             if device_lanes:
                 parsed["automation"] = device_lanes
@@ -752,11 +762,12 @@ def convert(source, output, *, asset_root=None):
     song = parse(source, asset_root=asset_root)
     with project_output(output) as project:
         strips = list(rack_strips(*song["tracks"], *song["returns"], song["main"]))
-        required = {"mixer", *(effect["kind"] for strip in strips for effect in strip["effects"])}
+        required = {"mixer", *(effect["kind"] for strip in strips for effect in strip["effects"]
+                               if effect["kind"] != "audio_rack")}
         instruments = list(rack_instruments(strips))
         sources = [source for instrument in instruments for source in instrument.get("sample_layers", [instrument])]
         for device in sources:
-            if device["kind"] != "sfizz":
+            if device["kind"] not in ("sfizz", "impulse_slot"):
                 required.add(device.get("sample_dsp", "sample") if device.get("sample") else device["kind"])
         copy_runtime(project, required)
         for index, device in enumerate(instruments):

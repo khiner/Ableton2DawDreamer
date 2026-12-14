@@ -3,6 +3,11 @@ import math
 from operator import itemgetter
 from typing import NamedTuple
 
+from .physical import STRIKE_CONTROLLERS
+
+ALLOCATED = {"operator", "operator_fm", *STRIKE_CONTROLLERS}
+FIXED_VOICES = {"analog", "operator_fm", *STRIKE_CONTROLLERS}
+
 
 def mono_events(notes, frame, priority):
     """Resolve each frame as a unit so simultaneous releases never retune a note."""
@@ -71,7 +76,7 @@ def release_occupancy(device, key, velocity, duration, bound):
 
 
 def allocate(device, notes, tempo, rate, release):
-    if device["kind"] not in ("operator", "operator_fm", "collision") or device.get("mono_schedule"):
+    if device["kind"] not in ALLOCATED or device.get("mono_schedule"):
         return []
     scale = 60 * rate / tempo
     slots = []

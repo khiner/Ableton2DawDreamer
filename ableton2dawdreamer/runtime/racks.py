@@ -1,18 +1,19 @@
-"""Route MIDI through the parallel branches of a Live instrument."""
+"""Walk rack mixers and route notes to instrument chains."""
 from bisect import bisect_right
 import math
 
 from .midi import apply_midi
 
 
-def strips(*tracks):
-    """Walk tracks and internal mixers in signal-tree order."""
+def strips(*tracks, audio_only=False):
+    """Walk mixers in signal order. Parallel audio chains share the parent input."""
     for track in tracks:
         yield track
-        rack = track.get("instrument") or {}
-        if "chains" in rack:
-            yield from strips(*rack["chains"])
-            yield from rack.get("returns", ())
+        if not audio_only and (rack := track.get("instrument")) and "chains" in rack:
+            yield from strips(*rack["chains"], *rack.get("returns", ()))
+        for effect in track.get("effects", ()):
+            if effect.get("enabled", True) and "chains" in effect:
+                yield from strips(*effect["chains"], audio_only=True)
 
 
 def instruments(mixers):
@@ -63,14 +64,12 @@ def branches(rack, notes, tempo, end_beat, echo_end):
     groups = {}
     routed = []
     for chain in rack["chains"]:
-        patch = chain["instrument"]
-        if not patch["enabled"] or not selector_gain(rack, chain):
+        if not chain["instrument"]["enabled"] or not selector_gain(rack, chain):
             continue
         selected = route(chain, notes)
         if not selected:
             continue
-        group = chain.get("choke")
-        if group:
+        if group := chain.get("choke"):
             groups.setdefault(group, set()).update(n[2] for n in selected)
         routed.append((chain, selected))
     for chain, selected in routed:

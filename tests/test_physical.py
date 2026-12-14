@@ -8,7 +8,7 @@ import soundfile as sf
 
 from ableton2dawdreamer.physical import corpus, collision
 from ableton2dawdreamer.runtime.midi_sidechain import tuning
-from ableton2dawdreamer.runtime.physical import collision_notes
+from ableton2dawdreamer.runtime.physical import strike_notes
 from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
 from tests.live_set_xml import envelope, read, saved_device
@@ -117,19 +117,28 @@ class PhysicalTests(unittest.TestCase):
             collision(synth(**{"Resonator2/Quality": 4}), 120)
 
     def test_live_strike_clock(self):
+        # Electric, minimum release. The second strike shares the first
+        # strike's clock, while a long rest allows the instrument to sleep.
+        piano = dict(kind="electric", controls=dict(transpose=0, forkReleaseTime=0))
+        notes = [(72, 120, .25, .5), (72, 120, 1.25, .4), (67, 108, 8.69, .6), (59, 110, 15.25, 1.25)]
+        for rate, frames in ((44100, [5532, 27576, 191632, 336304]), (48000, [6032, 30032, 208592, 366032])):
+            strikes = strike_notes(notes, rate, 120, piano)
+            for i, (note, frame) in enumerate(zip(strikes, frames, strict=True)):
+                self.assertAlmostEqual(note[2]*rate/2, frame, delta=16 if i >= 2 else .5)
+
         notes = [(60, 100, i/4, .12) for i in range(6)]
-        controls = collision(synth(), 120)["controls"]
+        device = collision(synth(), 120)
         for rate, frames in ((44100, [16, 5472, 11016, 16516, 22016, 27560]),
                              (48000, [16, 5968, 11968, 17968, 23968, 29968])):
-            strikes = collision_notes(notes, rate, 120, controls)
+            strikes = strike_notes(notes, rate, 120, device)
             self.assertEqual([round(n[2]*rate/2) for n in strikes], frames)
 
         sparse = [.25, .76103, 1.01853, 1.13067, 1.50537, 1.65915]
         notes = [(60+i%4, 100, start, .08) for i, start in enumerate(sparse)]
-        controls.update(decay1=0, release1=1)
+        device["controls"].update(decay1=0, release1=1)
         for rate, frames in ((44100, [5488, 16756, 22432, 24896, 33180, 36568]),
                              (48000, [5984, 18224, 24416, 27152, 36096, 39792])):
-            strikes = collision_notes(notes, rate, 120, controls)
+            strikes = strike_notes(notes, rate, 120, device)
             self.assertEqual([round(n[2]*rate/2) for n in strikes], frames)
 
     def test_live_body_levels_and_tuning(self):

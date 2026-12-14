@@ -11,7 +11,7 @@ import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
-from . import (ROOT, audio_clips, dsp_file, eq8_source, instruments, midi_sidechain,
+from . import (ROOT, audio_clips, dsp_file, eq8_source, impulse, instruments, midi_sidechain,
                operator_controllers, operator_oversample, physical, racks, sfizz, voice_schedule)
 from . import mix_stems as stem_export
 from .automation import (
@@ -53,9 +53,9 @@ def erosion_clocks(schedules, tracks, returns, main, frames_per_beat):
         if bus["direct"] and has_level(bus):
             main_ranges.extend(routed)
     ranges[main["id"]] = main_ranges
-    for key, spans in ranges.items():
+    for bus in (*tracks, *returns, main):
         resets, stop = [[0, 0]], 0
-        for start, end in sorted(spans):
+        for start, end in sorted(ranges[bus["id"]]):
             begin, finish = (audio_clips.timeline_frame(beat, frames_per_beat) for beat in (start, end))
             if finish <= begin:
                 continue
@@ -63,7 +63,8 @@ def erosion_clocks(schedules, tracks, returns, main, frames_per_beat):
                 resets.append([begin / frames_per_beat, 1 - resets[-1][1]])
             stop = max(stop, finish)
         if len(resets) > 1:
-            yield key, resets
+            for strip in racks.strips(bus, audio_only=True):
+                yield strip["id"], resets
 
 
 def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
@@ -179,18 +180,31 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     midi_taps = {}
     midi_controls = []
 
-    def strip(track, signal, midi_start=0, *, shared=None):
+    def strip(track, source, midi_start=0, *, shared=None):
         key = track["id"]
-        source = signal
-        tail_seconds = 0.0
         for i, effect in inserts[key]:
+            name = f"{key}-effect-{i}"
+            if effect["kind"] == "audio_rack":
+                paths, branches = [], []
+                for chain in effect["chains"]:
+                    gain = racks.selector_gain(effect, chain)
+                    if not gain:
+                        continue
+                    stages = [] if shared is not None else None
+                    paths.append((strip(chain, source, midi_start, shared=stages), gain))
+                    branches.append((stages, gain))
+                output = mix(name, paths or [(source, 0)])
+                if shared is not None:
+                    stem_export.watch(source, output)
+                    shared.append(stem_export.Parallel((source,), output, branches))
+                source = output
+                continue
             controls = effect["controls"]
             lanes = effect.get("automation")
             inputs = [source]
             detector = effect.get("sidechain")
             if detector:
                 inputs.append(taps[detector["track"], detector["tap"]])
-            name = f"{key}-effect-{i}"
             if effect["kind"] == "erosion":
                 # Independent noise per insert, repeatable across mix-stem passes.
                 controls = controls | {"stream": crc32(name.encode()) & 0x7fffff}
@@ -206,13 +220,13 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                          shared=shared, detector=detector["track"] if detector else None,
                          dsp_source=tuned_source(effect["tuning"]) if "tuning" in effect else None)
             if estimate_tail:
+                end = source.end
                 if (detector and any(control_values(controls, lanes, "listen"))
                         and any(control_values(controls, lanes, "detector_mix", 1))
                         and any(control_values(controls, lanes, "detector_gain", 1))):
                     # Listen makes the detector audible, including its own tail.
-                    tail_seconds = max(tail_seconds, inputs[1].end - signal.end)
-                tail_seconds += effect_tail(effect, rate)
-        source = source._replace(end=signal.end + tail_seconds)
+                    end = max(end, inputs[1].end)
+                source = source._replace(end=end + effect_tail(effect, rate))
         taps[key, "PostFxOut"] = source
         mixer = dsp(key + "-mixer", "mixer", [source], {"level": track["level"], "pan": track["pan"]},
                     track.get("automation"), shared=shared)
@@ -302,9 +316,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     def instrument_source(track_name, part, release, host, nodes, sample_rate, bend=None, drift_controllers=None):
         key, instrument, notes, note_end = part
         kind = instrument["kind"]
-        if kind == "collision":
-            notes = physical.collision_notes(notes, sample_rate, tempo, instrument["controls"])
-        if kind in ("analog", "collision") and not instrument.get("mono_schedule"):
+        if kind in physical.STRIKE_CONTROLLERS:
+            notes = physical.strike_notes(notes, sample_rate, tempo, instrument)
+        if (kind == "analog" or kind in physical.STRIKE_CONTROLLERS) and not instrument.get("mono_schedule"):
             # Never allocate more independent synth voices than note attacks.
             instrument = dict(instrument, voices=min(instrument["voices"], max(1, len(notes))))
         controls = instrument["controls"]
@@ -407,6 +421,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
 
     def synthesize(track_name, part):
         key, instrument, notes, note_end = part
+        if instrument["kind"] == "impulse_slot":
+            audio = impulse.render(instrument, root, notes, seconds_per_beat, rate, crc32(key.encode()), render_limit)
+            return playback(key, audio, audio.shape[1] / rate)
         if instrument["kind"] == "sfizz":
             controllers = instrument.get("midi_controllers")
             if not instrument.get("enabled", True) or not (notes or controllers):
