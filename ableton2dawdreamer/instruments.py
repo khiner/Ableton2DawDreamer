@@ -13,6 +13,7 @@ from .operator_envelopes import LEVEL_STAGES, OPERATOR_SYNC_BEATS, SILENT_LEVEL,
 from .operator_global import require_modern_operator
 from .operator_oscillators import operator_polyphony, parse_operator_fm
 from .sample_assets import sample_file
+from . import sampler
 
 from .sfizz_live import parse_sfizz
 
@@ -269,26 +270,37 @@ def simpler_snap_end(sample, frames, begin, end):
 
 
 def simpler(d, set_path, tempo=120):
+    multi = d.tag == "MultiSampler"
     selector = number(d, "Player/SampleSelector", 0, 127)
     sample_map = d.find("Player/MultiSampleMap")
     if sample_map is None:
-        raise ValueError("Simpler requires a sample map")
+        raise ValueError(("Sampler" if multi else "Simpler") + " requires a sample map")
     power = value(sample_map, "LayerCrossfade", "0") == "1"
     active = []
     for part in sample_map.findall("SampleParts/*"):
         low = number(part, "SelectorRange/Min", 0, 127)
-        high = number(part, "SelectorRange/Max", 0, 127) if low <= selector else None
-        if flag(part, "IsActive") and high is not None and selector <= high:
+        high = number(part, "SelectorRange/Max", 0, 127) if multi or low <= selector else None
+        if flag(part, "IsActive") and high is not None and (multi or selector <= high):
             active.append((part, low, high))
     active = [entry for entry in active if value(entry[0], "Solo", "false") == "true"] or active
     if not active:
-        raise ValueError("Simpler requires an active sample part")
-    shared, playback = simpler_settings(d, tempo)
+        raise ValueError(("Sampler" if multi else "Simpler") + " requires an active sample part")
+    if multi:
+        patch = sampler.sampler(d, tempo)
+        shared, playback = None, {}
+    else:
+        shared, playback = simpler_settings(d, tempo)
     layers = []
     for part, selector_low, selector_high in active:
-        layer = simpler_layer(part, set_path, tempo, shared, **playback)
-        controls = layer["controls"]
-        controls["level"] *= number(part, "Volume", 0)
+        layer = sample_layer(part, set_path, tempo, shared, **playback)
+        if multi:
+            sampler.loops(part, layer)
+            layer["kind"] = "sampler"
+            layer["scale"] = number(part, "TuneScale", -200, 200) / 100
+            layer["level"] = number(part, "Volume", 0)
+        else:
+            controls = layer["controls"]
+            controls["level"] *= number(part, "Volume", 0)
         for path, key, prefix, lowest in (("KeyRange", "keys", "layerKey", 0),
                                           ("VelocityRange", "velocities", "layerVelocity", 1),
                                           ("SelectorRange", None, None, 0)):
@@ -299,6 +311,10 @@ def simpler(d, set_path, tempo=120):
                 high = number(part, path + "/Max", low, 127)
             fade_in = number(part, path + "/CrossfadeMin", low, high)
             fade_out = number(part, path + "/CrossfadeMax", fade_in, high)
+            if multi:
+                if (low, fade_in, fade_out, high) != (lowest, lowest, 127, 127):
+                    layer[key or "selector"] = [low, fade_in, fade_out, high]
+                continue
             if key and (low, high) != (lowest, 127):
                 layer[key] = [int(low), int(high)]
             if (fade_in, fade_out) == (low, high):
@@ -315,20 +331,28 @@ def simpler(d, set_path, tempo=120):
         if pan:
             layer["pan"] = pan
         layers.append(layer)
+    if multi:
+        patch["sample_layers"] = layers
+        return patch
     if len(layers) == 1 and not any(k in layers[0] for k in ("keys", "velocities", "pan")):
         return layers[0]
     if any("slices" in layer or "mono_schedule" in layer for layer in layers):
         raise ValueError("Simpler sample layers require Classic or One-Shot without mono portamento")
     if value(sample_map, "RoundRobin", "false") == "true":
-        require(sample_map, {"RoundRobinMode": 0, "RoundRobinResetPeriod": 0})
+        require(sample_map, {"RoundRobinResetPeriod": 0})
+        mode = integer(sample_map, "RoundRobinMode", 3)
+        if mode not in (0, 3):
+            raise ValueError("Simpler round robin requires Forward or Random")
         # Live advances the cycle independently within each velocity zone.
         cycles = {}
         for layer in layers:
             zone = (*layer.get("keys", (0, 127)), *layer.get("velocities", (1, 127)))
             cycles.setdefault(zone, []).append(layer)
-        for cycle in cycles.values():
+        for zone, cycle in cycles.items():
             for index, layer in enumerate(cycle):
                 layer["round_robin"] = [index, len(cycle)]
+                if mode == 3:
+                    layer["random_seed"] = f"{value(sample_map, 'RoundRobinRandomSeed', '0')}:{zone}"
     return {"kind": "simpler", "sample_layers": layers}
 
 
@@ -466,20 +490,28 @@ def simpler_settings(d, tempo):
     return device, playback
 
 
-def simpler_layer(part, set_path, tempo, shared, *, snap, classic, slice_playback):
-    require(part, {"TuneScale": 100})
-    sample, info = sample_file(part.find("SampleRef/FileRef"), set_path)
+def sample_layer(part, set_path, tempo, shared, *, snap=False, classic=None, slice_playback=None):
+    multi = shared is None
+    if not multi:
+        require(part, {"TuneScale": 100})
+    sample, info = sample_file(part.find("SampleRef/FileRef"), set_path, aiff=multi)
     begin = int(number(part, "SampleStart", 0, info.frames - 1))
     # Live accepts either a last-frame index or the frame count at EOF.
     end = min(info.frames, int(number(part, "SampleEnd", begin, info.frames)) + 1)
     if snap:
         end = simpler_snap_end(sample, info.frames, begin, end)
-    controls = shared["controls"].copy()
-    layer = dict(shared, controls=controls, sample=sample, start=begin, end=end,
+    layer = dict(sample=sample, start=begin, end=end,
                  root_key=number(part, "RootKey", 0, 127),
-                 transpose=number(part, "Detune", -100, 100) / 100 + shared["transpose"])
-    reverse = shared.get("reverse", False)
+                 transpose=number(part, "Detune", -100, 100) / 100)
     warp = part.find("SampleWarpProperties")
+    if multi:
+        if warp is not None and flag(warp, "IsWarped"):
+            raise ValueError("Sampler does not support warped samples")
+        return layer
+    controls = shared["controls"].copy()
+    layer = dict(shared, **layer, controls=controls)
+    layer["transpose"] += shared["transpose"]
+    reverse = shared.get("reverse", False)
     if flag(warp, "IsWarped"):
         if reverse:
             raise ValueError("Simpler Warp with Player/Reverse requires a Live-resaved Reverse Sample asset")
@@ -632,7 +664,7 @@ def parse_instrument(dev, set_path, tempo, *, asset_root=None):
         return operator(dev, tempo)
     if dev.tag == "Drift":
         return drift(dev, tempo)
-    if dev.tag == "OriginalSimpler":
+    if dev.tag in ("OriginalSimpler", "MultiSampler"):
         return simpler(dev, set_path, tempo)
     if dev.tag == "DrumCell":
         return drum(dev, set_path)

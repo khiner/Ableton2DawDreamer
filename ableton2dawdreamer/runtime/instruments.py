@@ -1,6 +1,7 @@
 """Construct polyphonic Faust instruments in a relocated render project."""
 
 import math
+from random import Random
 from itertools import pairwise
 from pathlib import Path
 from ctypes import c_float
@@ -234,6 +235,10 @@ def layer_notes(layer, notes):
     selected = [note for note in notes if low <= note[0] <= high and quiet <= note[1] <= loud]
     if "round_robin" in layer:
         index, count = layer["round_robin"]
+        if "random_seed" in layer:
+            # All layers in a zone replay the same draw for each hit.
+            rng = Random(layer["random_seed"])
+            return [note for note in selected if rng.randrange(count) == index]
         return selected[index::count]
     return selected
 
@@ -249,7 +254,7 @@ def validate_instrument_notes(device, notes, tempo=60, *, end_beat=None):
             validate_instrument_notes(chain["instrument"], selected, tempo, end_beat=end_beat)
         return
     kind = device["kind"]
-    if device.get("mono_schedule") or kind in voice_schedule.ALLOCATED or kind in ("impulse_slot", "sfizz"):
+    if device.get("mono_schedule") or kind in voice_schedule.ALLOCATED or kind in ("impulse_slot", "sfizz", "sampler"):
         return
     if "sample_layers" in device:
         for layer in device["sample_layers"]:

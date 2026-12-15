@@ -33,7 +33,7 @@ Portable export writes the arrangement and asset references without copying samp
 | Category | Devices |
 | --- | --- |
 | MIDI effects | Pitch, Velocity, Scale, Chord, Note Length, Random, Arpeggiator, Note Echo |
-| Instruments | Analog, Collision, Electric, Operator, Drift, Simpler, Drum Sampler, Impulse, [stereo sfizz VST3](#sfizz) |
+| Instruments | Analog, Collision, Electric, Operator, Drift, Simpler, Sampler, Drum Sampler, Impulse, [stereo sfizz VST3](#sfizz) |
 | Racks | Instrument Rack, Drum Rack, Audio Effect Rack |
 | Audio effects | Utility, EQ Eight, EQ Three, Channel EQ, Auto Filter, Auto Pan-Tremolo, Delay, Filter Delay, Chorus-Ensemble, Phaser-Flanger, Shifter, Reverb, Resonators, Corpus, Compressor, Glue Compressor, Gate, Limiter, Redux, Saturator, Overdrive, Pedal, Drum Buss, Dynamic Tube, Erosion |
 
@@ -44,6 +44,8 @@ Device support depends on the saved controls. Turn off **Legacy Mode** in Operat
 **Collision and Corpus** share seven resonator models (Beam, Marimba, String, Membrane, Plate, Pipe and Tube). Collision combines mallet and noise excitation with two resonators in series or parallel. Corpus processes incoming audio and can follow MIDI pitch and gate. Attack and decay can differ from Live. Leave headroom when stacking resonators or playing dense chords.
 
 **Electric** models the mallet, fork, damper and both pickups. It follows clip pitch bend and continuous knob automation. Strike timing, harmonic balance and level can differ from Live, especially with strong velocity modulation.
+
+**Sampler** supports key, velocity and sample-selector zones with crossfades, four round-robin modes, forward and ping-pong sustain and release loops, envelopes, LFOs, FM/AM, voice stealing and glide. Clip controllers include pitch bend, channel pressure, CC1 and CC4. Sampler also reads per-note pitch bend, pressure and slide. You can automate the sample selector, volume, pan, filter cutoff and resonance. Use unwarped samples and turn off Legacy Mode. Driven filters, rapid modulation and loop transitions can differ from Live. Random modulation is repeatable but uses a different sequence from Live.
 
 **Impulse** maps eight samples to the white keys from C3 through C4. It supports linking pads 7 and 8, Trigger and Gate, saturation, filters, and velocity or random modulation. Each hit reads the current Start, Transpose, Stretch, Volume and Pan automation. Broadband noise, extreme Stretch, steep filters and resampling can sound different from Live.
 
@@ -73,10 +75,10 @@ Drum Buss, Dynamic Tube, and Erosion support 30 Arrangement automation lanes, in
 - Put clips in Arrangement View, use a fixed tempo, unfreeze tracks and leave crossfader assignments off. Track Delay accepts positive or negative offsets up to one second, in milliseconds or samples.
 - Route tracks to Main, nested groups, another audio track’s **Track In**, or **Sends Only**. Route returns to Main. Avoid feedback loops.
 - For internal audio routing, set the receiving track to **Monitor In** or arm it with **Auto**. Its monitored input replaces its clips. **Audio From** can tap **Pre FX**, **Post FX** or **Post Mixer**. If you also route the source’s **Audio To** to this track, both signals add. Turn monitoring off for external inputs.
-- On a MIDI track that produces audio, place MIDI effects before one supported instrument and audio effects after it. A MIDI-only track can feed Corpus or Shifter. Remove per-note expression and grouped note probability.
+- On a MIDI track that produces audio, place MIDI effects before one supported instrument and audio effects after it. A MIDI-only track can feed Corpus or Shifter. Remove grouped note probability. Keep per-note expression only on tracks where every instrument is Sampler.
 - MIDI clips use the saved Groove Pool pattern, including quantization, timing, velocity, random timing and global amount. Trims skip earlier attacks. Loop wraps cut sustained notes, except pickups that start before the loop and extend past its end.
 - Conversion writes one repeatable take into the editable notes. Note probability and velocity deviation reroll on each loop, while groove timing repeats. Pass `--seed 42` to `convert.py` or `ableton2dawdreamer export` to change the take (default `0`). Random choices can differ from Live.
-- Keep local, nonempty mono or stereo source files available at conversion time. Arrangement audio clips and Impulse accept WAV, AIFF, FLAC, and Ogg. Simpler and Drum Sampler accept WAV, FLAC, and Ogg. Replace factory-pack sample references with local files. For **Simpler Snap**, keep Live’s analysis sidecar beside the WAV, for example `Glass.wav.asd` beside `Glass.wav`. The converter resolves the sample end from the sidecar and bundles the WAV with the resolved bounds.
+- Keep local, nonempty mono or stereo source files available at conversion time. Arrangement audio clips, Sampler and Impulse accept WAV, AIFF, FLAC, and Ogg. Simpler and Drum Sampler accept WAV, FLAC, and Ogg. Replace factory-pack sample references with local files. For **Simpler Snap**, keep Live’s analysis sidecar beside the WAV, for example `Glass.wav.asd` beside `Glass.wav`. The converter resolves the sample end from the sidecar and bundles the WAV with the resolved bounds.
 - For Arrangement audio, keep **Hi-Q** on. Clips support trims, gain, coarse and fine pitch, default and custom fades, and crossfades between touching clips. With Warp off, transposition changes playback speed and clip envelopes stay inactive.
 - For warped clips, use **Beats** with **Preserve** set to **Transients**, **Loop Back-and-Forth**, and **Transient Envelope** at **100**. Use at least two Warp Markers in increasing beat and source-time order. Warp enables clip looping and curved gain and transposition envelopes, including independent envelope loops. Remove other clip envelopes, audio grooves, custom transient edits and tempo-leader settings.
 - DawDreamer uses Rubber Band to stretch audio between Warp Markers. The renderer estimates attacks and holds the envelope pitch between them. Check pitch changes, timing and tone on sustained or densely layered audio.
@@ -93,13 +95,16 @@ python -m pip install .
 ableton2dawdreamer drum-rack "Kit.sfz" "Kit.adg"
 ```
 
-Drag the new `.adg` onto a MIDI track. Each mapped note gets one pad with a Classic Simpler. Its sample zones preserve inclusive `lovel`/`hivel` splits and explicit velocity crossfades. SFZ C4 is MIDI 60, displayed as C3 in Live.
+Drag the new `.adg` onto a MIDI track. Each mapped note gets a pad. Multisampled voices use Sampler. Single samples use Simpler in Classic mode. SFZ C4 is MIDI 60, displayed as C3 in Live.
 
 The preset references the original samples by absolute path. Use **Collect All and Save** in Live before moving the Set. For relative includes or samples above the SFZ folder, pass `--asset-root` with the library root.
 
-- Supports local mono/stereo WAV, FLAC and Ogg, key ranges, gain, pan, tuning, sample bounds, `one_shot` or gated `no_loop` playback, and matching `group`/`off_by` choke groups.
-- Simpler approximates sfizz’s velocity-to-volume curve. Complete `seq_length`/`seq_position` cycles advance independently per velocity range in Live, so switching ranges can change the order.
-- Use the sfizz plug-in for maps with random selection, controller switching, release triggers, sustained loops or other unsupported opcodes. Conversion reports unsupported mappings before creating the preset.
+- Supports local mono/stereo WAV, FLAC and Ogg, relative includes, simple `#define` substitutions, key and velocity ranges, velocity crossfades, gain, pan, tuning, sample bounds, attack and release, and `one_shot` or gated `no_loop` playback.
+- Sequential takes cycle independently per velocity band. Random takes get equal probabilities. Linked random mic layers share one choice across the pad (up to 24 takes with matching intervals). Separate SFZ outputs mix to stereo.
+- For pedal-switched pads, MIDI-map CC4 or CC64 to the labeled rack macro in Live, or automate it. Compatible layers use Sampler’s sample selector. The preset retains the initial value. External MIDI assignments belong to the Set.
+- Velocity curves are approximate. Directed chokes become mutual choke groups. The converter reports approximations, omitted tone settings and mixer controls fixed at their initial values.
+
+Use `--skip-articulations` to drop release-triggered hits and select the zero-pressure layers of polyphonic aftertouch maps. By default these maps fail conversion. Use sfizz for keyswitches, sustained loops or more complex controller logic.
 
 ### sfizz
 

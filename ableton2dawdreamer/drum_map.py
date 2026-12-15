@@ -1,0 +1,257 @@
+"""Resolve SFZ drum regions into pads, pedal ranges and sample takes."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import re
+
+from .runtime.sfz_files import read_sfz
+
+
+_REGION = set("""
+    sample lokey hikey pitch_keycenter pitch_keytrack transpose tune offset end
+    lovel hivel xfin_lovel xfin_hivel xfout_lovel xfout_hivel xf_velcurve
+    volume amplitude pan amp_veltrack loop_mode ampeg_attack ampeg_release
+    seq_length seq_position group off_by off_mode trigger output group_label region_label
+    master_label global_label global_volume master_volume group_volume
+    lorand hirand locc4 hicc4 locc64 hicc64
+""".split())
+_TONE = set("""
+    width position polyphony note_polyphony off_time cutoff resonance fil_type
+    ampeg_hold ampeg_decay ampeg_sustain ampeg_start amp_random pitch_random pan_random
+""".split())
+
+
+@dataclass(frozen=True)
+class Layer:
+    region: dict
+    velocity: tuple
+    pedal: tuple
+    output: int
+    chance: tuple
+    position: int
+    length: int
+    play_key: int = 60
+
+    @property
+    def voice(self):
+        """Zones can share an instrument when their device-wide controls agree."""
+        settings = tuple(self.region.get(k) for k in ("loop_mode", "ampeg_attack", "ampeg_release",
+                                                       "amp_veltrack", "xf_velcurve"))
+        curve = tuple(sorted((k, v) for k, v in self.region.items() if k.startswith("amp_velcurve_")))
+        return self.output, self.length > 1, self.chance != (0, 1), settings, curve
+
+
+def _key(value):
+    match = re.fullmatch(r"([A-Ga-g])([#b]?)(-?[0-9]+)", value)
+    if match:
+        letter, accidental, octave = match.groups()
+        note = (int(octave) + 1) * 12 + "C D EF G A B".index(letter.upper())
+        note += {"#": 1, "b": -1, "": 0}[accidental]
+    else:
+        note = int(value)
+    if not 0 <= note <= 127:
+        raise ValueError(f"invalid MIDI key {value}")
+    return note
+
+
+def _number(region, name, default, low, high):
+    value = float(region.get(name, default))
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be in {low}..{high}")
+    return value
+
+
+def _velocity(region):
+    def velocity(name, default, minimum=0):
+        value = int(region.get(name, default))
+        if not minimum <= value <= 127:
+            raise ValueError(f"invalid {name}={value}")
+        return max(1, value)  # MIDI velocity zero is note-off.
+
+    low, high = velocity("lovel", 1), velocity("hivel", 127, 1)
+    for prefix in ("xfin_", "xfout_"):
+        if (prefix + "lovel" in region) != (prefix + "hivel" in region):
+            raise ValueError("velocity crossfades need both lovel and hivel endpoints")
+    # Live ties each fade's outside edge to the edge of its zone.
+    left, fade_in = velocity("xfin_lovel", low), velocity("xfin_hivel", low)
+    fade_out, right = velocity("xfout_lovel", high), velocity("xfout_hivel", high, 1)
+    if not low <= left <= fade_in <= fade_out <= right <= high:
+        raise ValueError("invalid, clipped or overlapping velocity fades")
+    return left, right, fade_in, fade_out
+
+
+def _pedal(region):
+    controls = [cc for cc in (4, 64) if f"locc{cc}" in region or f"hicc{cc}" in region]
+    if not controls:
+        return None, 0, 127
+    if len(controls) > 1:
+        raise ValueError("a pad cannot require both CC4 and CC64")
+    cc = controls[0]
+    low = int(region.get(f"locc{cc}", 0))
+    high = int(region.get(f"hicc{cc}", 127))
+    if not 0 <= low <= high <= 127:
+        raise ValueError(f"invalid CC{cc} range")
+    return cc, low, high
+
+
+def _settings(region, defaults, warnings):
+    for key in sorted(region.keys() - _REGION):
+        if key in _TONE:
+            warnings.add(f"omitted {key}")
+        elif match := re.fullmatch(r"(amplitude|pan|volume)_oncc(\d+)", key):
+            name, cc = match.groups()
+            amount = _number(region, key, 0, -1000, 1000) * defaults.get(int(cc), 0)
+            # SFZ amplitude CCs multiply the level; pan and dB offsets add.
+            if name == "amplitude":
+                region[name] = float(region.get(name, 100)) * amount / 100
+            else:
+                region[name] = float(region.get(name, 0)) + amount
+            warnings.add("fixed mixer CCs at their initial values")
+        elif not re.fullmatch(r"amp_velcurve_\d+", key):
+            raise ValueError(f"unsupported drum rack opcode {key}")
+    if not isinstance(region.get("sample"), Path):
+        raise ValueError(f"Drum Rack requires sample files, got {region.get('sample')}")
+    output = int(region.get("output", 0))
+    if output < 0:
+        raise ValueError("negative SFZ output")
+    if output:
+        warnings.add("mixed SFZ outputs to stereo")
+    chance = (_number(region, "lorand", 0, 0, 1), _number(region, "hirand", 1, 0, 1))
+    position, length = int(region.get("seq_position", 1)), int(region.get("seq_length", 1))
+    if not 1 <= position <= length:
+        raise ValueError("seq_position must be within seq_length")
+    if chance[0] >= chance[1] or (length > 1 and chance != (0, 1)):
+        raise ValueError("invalid or combined random and sequential selection")
+    return Layer(region, _velocity(region), _pedal(region), output, chance, position, length)
+
+
+def _chokes(pads, omitted, warnings):
+    # Only IDs targeted by off_by participate. Unrelated SFZ groups may ring together.
+    targets = {int(layer.region.get("off_by", 0)) for layers in pads.values() for layer in layers} - {0}
+    groups = {int(layer.region.get("group", 0)) for layers in pads.values() for layer in layers}
+    if (targets - groups) & omitted:
+        warnings.add("omitted chokes triggered only by skipped articulations")
+        targets -= omitted - groups
+    if targets - groups or any(key < 0 for key in targets):
+        raise ValueError(f"unmatched off_by group {sorted(targets - groups)}")
+    if len(targets) > 16:
+        raise ValueError("Live supports at most 16 choke groups")
+    ids = {key: i for i, key in enumerate(sorted(targets), 1)}
+    chokes = {}
+    for note, layers in pads.items():
+        pad = set()
+        for layer in layers:
+            r = layer.region
+            group, off = int(r.get("group", 0)), int(r.get("off_by", 0))
+            active = {group, off} & targets
+            pad.update(active)
+            if active and (group != off or r.get("off_mode", "fast") != "fast"):
+                warnings.add("approximated directed or timed chokes with mutual Live choke groups")
+        if len(pad) > 1:
+            raise ValueError(f"note {note} needs more than one choke group")
+        chokes[note] = ids[pad.pop()] if pad else 0
+    return chokes
+
+
+def drum_map(sfz, asset_root, skip_articulations):
+    _, blocks = read_sfz(sfz, asset_root, drum_rack=True)
+    pads, labels, defaults, warnings = defaultdict(list), {}, {}, set()
+    skipped = 0
+    omitted = set()
+    for header, region in blocks:
+        if header == "control":
+            for name, text in region.items():
+                if name.startswith("label_key"):
+                    labels[_key(name.removeprefix("label_key"))] = text
+                elif match := re.fullmatch(r"set_(hd)?cc(\d+)", name):
+                    limit = 1 if match[1] else 127
+                    defaults[int(match[2])] = _number(region, name, 0, 0, limit) / limit
+                elif name not in ("default_path", "image", "image_controls") and not name.startswith("label_cc"):
+                    raise ValueError(f"unsupported drum rack control {name}")
+            continue
+        if header != "region":
+            raise ValueError(f"unsupported drum rack header <{header}>")
+        if region.get("trigger") in ("release", "release_key") or "hipolyaft" in region or "lopolyaft" in region:
+            if not skip_articulations:
+                raise ValueError("release or polyphonic pressure regions require --skip-articulations")
+            if region.get("trigger") in ("release", "release_key") or int(region.get("lopolyaft", 0)) > 0:
+                skipped += 1
+                omitted.add(int(region.get("group", 0)))
+                continue
+            region.pop("hipolyaft", None)
+            region.pop("lopolyaft", None)
+            warnings.add("used unpressured articulations")
+        if region.get("trigger", "attack") != "attack":
+            raise ValueError("Drum Rack requires trigger=attack")
+        if not {"lokey", "hikey"} <= region.keys():
+            raise ValueError("drum regions need key or both lokey and hikey")
+        first, last = _key(region["lokey"]), _key(region["hikey"])
+        if first > last:
+            raise ValueError("lokey exceeds hikey")
+        layer = _settings(region, defaults, warnings)
+        for note in range(first, last + 1):
+            pads[note].append(layer)
+    if skipped:
+        warnings.add(f"skipped {skipped} release or pressure regions")
+    if not pads:
+        raise ValueError("no playable drum regions")
+    chokes = _chokes(pads, omitted, warnings)
+    controls = sorted({l.pedal[0] for layers in pads.values() for l in layers if l.pedal[0]})
+    macros = {cc: (i, round(127 * defaults.get(cc, 0))) for i, cc in enumerate(controls)}
+    return pads, labels, chokes, macros, warnings
+
+
+def takes(layers, warnings):
+    """Order the takes within each velocity band. Return shared MIDI choices if needed."""
+    bands = defaultdict(list)
+    for layer in layers:
+        bands[layer.pedal, layer.velocity].append(layer)
+    linked = False
+    grids = set()
+    for band in bands.values():
+        grid = tuple(sorted({layer.chance for layer in band}))
+        if grid == ((0, 1),):
+            continue
+        if grid[0][0] != 0 or grid[-1][1] != 1 or any(a[1] != b[0] for a, b in zip(grid, grid[1:])):
+            raise ValueError("random intervals must cover 0..1 without gaps or overlaps")
+        if any(not math.isclose(b-a, 1/len(grid)) for a, b in grid):
+            warnings.add("used equal chances for weighted random takes")
+        grids.add(grid)
+        linked |= len(grid) < len(band) or len({layer.voice for layer in band}) > 1
+    if not linked:
+        return {}
+    # A single upstream Random decides the take for every microphone.
+    if len(grids) != 1 or (0, 1) in (layer.chance for layer in layers):
+        raise ValueError("linked random layers require the same intervals across the pad")
+    grid = grids.pop()
+    if len(grid) > 24:
+        raise ValueError("linked takes exceed MIDI Random's 24 choices")
+    return {chance: 61+i for i, chance in enumerate(grid)}
+
+
+def velocity_curve(region, warnings):
+    """Return the dB gain per velocity step and an optional SFZ amplitude curve."""
+    tracking = _number(region, "amp_veltrack", 100, 0, 100) / 100
+    points = {int(k[13:]): _number(region, k, 0, 0, 1) for k in region if k.startswith("amp_velcurve_")}
+    if not points:
+        # Match the default power law at velocities 64 and 127.
+        return 40 * math.log10(127/64) / 63 * tracking, None
+    if min(points) < 0 or max(points) > 127:
+        raise ValueError("invalid velocity curve index")
+    points.setdefault(0, 0)
+    points.setdefault(127, 1)
+    warnings.add("fitted custom velocity curves to instrument volume and zone levels")
+    values = [0.] * 128
+    previous = 0
+    for end in sorted(points):
+        for v in range(previous+1, end+1):
+            t = (v-previous)/(end-previous)
+            values[v] = ((1-t)*points[previous] + t*points[end]) ** tracking
+        previous = end
+    # Fit one common slope and compensate each velocity zone at its center.
+    if values[127] <= 0 or any(a > b for a, b in zip(values, values[1:])):
+        raise ValueError("velocity curve must be increasing")
+    slope = 20*math.log10(values[127]/max(1e-9, values[1])) / 126
+    return min(.4, slope), values

@@ -440,7 +440,7 @@ def _note_length(notes, device, tempo, end_beat):
 
 
 def apply_midi(notes, devices, tempo, *, quantize_velocity=True, include_release_velocity=False,
-               end_beat=None, echo_end_beat=None, keep_context=False):
+               end_beat=None, echo_end_beat=None, keep_context=False, include_expression=False):
     """Process one track. Round once for MIDI 1 scheduling; use raw values for Live comparisons."""
     if not math.isfinite(tempo) or tempo <= 0:
         raise ValueError("MIDI tempo must be finite and positive")
@@ -473,8 +473,8 @@ def apply_midi(notes, devices, tempo, *, quantize_velocity=True, include_release
                  for note in notes if note[2] < echo_end_beat]
     if keep_context:
         return notes
-    fields = 5 if include_release_velocity else 4
+    fields = 7 if include_expression else 5 if include_release_velocity else 4
     if quantize_velocity:
-        return [(p, _round_velocity(v), t, length, _round_velocity(release))[:fields]
-                for p, v, t, length, release, *_ in notes]
+        return [(p, _round_velocity(v), t, length, _round_velocity(release), *context)[:fields]
+                for p, v, t, length, release, *context in notes]
     return [note[:fields] for note in notes]

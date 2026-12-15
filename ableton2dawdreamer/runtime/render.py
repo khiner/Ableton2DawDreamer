@@ -11,7 +11,7 @@ import numpy as np
 import soundfile as sf
 
 from . import (ROOT, audio_clips, dsp_file, eq8_source, impulse, instruments, midi_sidechain,
-               operator_controllers, operator_oversample, physical, racks, sfizz, voice_schedule)
+               operator_controllers, operator_oversample, physical, racks, sampler, sfizz, voice_schedule)
 from . import mix_stems as stem_export
 from .automation import (
     LATENCY_ALIGNED_AUTOMATION, activator_curve, automate, control_values, controller_curve, effect_automation_block,
@@ -296,7 +296,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             routed = list(racks.branches(patch, notes, tempo, arrangement_end, echo_end))
             children[key] = routed
             return [part for chain, selected, _ in routed for part in schedule(chain, selected, echo_end)]
-        if "sample_layers" in patch:
+        if "sample_layers" in patch and patch["kind"] != "sampler":
             layers = ((f"{key}-layer-{i}", layer, active) for i, layer in enumerate(patch["sample_layers"])
                       if (active := instruments.layer_notes(layer, notes)))
         else:
@@ -465,6 +465,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
 
     def synthesize(track_name, part):
         key, instrument, notes, note_end = part
+        if instrument["kind"] == "sampler":
+            audio = sampler.render(instrument, root, notes, seconds_per_beat, rate, render_limit)
+            return playback(key, audio, audio.shape[1] / rate)
         if instrument["kind"] == "impulse_slot":
             audio = impulse.render(instrument, root, notes, seconds_per_beat, rate, crc32(key.encode()), render_limit)
             return playback(key, audio, audio.shape[1] / rate)

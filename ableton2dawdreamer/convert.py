@@ -39,7 +39,8 @@ from .sample_assets import SAMPLE_EXTENSIONS, sample_info
 DEVICES = "DeviceChain/DeviceChain/Devices/"
 MIXER = "DeviceChain/Mixer"
 SEND_HOLDERS = MIXER + "/Sends/TrackSendHolder"
-SFIZZ_CLIP_CONTROLLERS = {PITCH_BEND: "pitch_bend", "opHostChannelPressure": "channel_pressure"}
+SAMPLE_CONTROLLERS = {PITCH_BEND: "pitch_bend", "opHostChannelPressure": "channel_pressure",
+                      "opHostModWheel": "cc1"}
 
 
 def clip_scale(clip, *, field="IsInKey"):
@@ -89,8 +90,10 @@ def clip_segments(bounds, loop):
         position = loop["loop_start"]
 
 
-def clip_controller_lanes(track, clip, *, sfizz=False):
+def clip_controller_lanes(track, clip, *, sfizz=False, sampler=False):
     indexes = {index: label for label, (index, *_) in CLIP_CONTROLLERS.items()}
+    if sampler:
+        indexes[6] = "cc4"
     if sfizz:
         # Live reserves slots 0 and 1 for bend and pressure; CCn is slot n + 2.
         indexes.update((cc + 2, f"cc{cc}") for cc in range(120))
@@ -138,7 +141,7 @@ def add_controller_lanes(item, track, clip, *, midi_key_source=False):
     if "sfizz" in kinds and any(value(clip, field, "-1") != "-1"
                                 for field in ("BankSelectCoarse", "BankSelectFine", "ProgramChange")):
         raise ValueError("sfizz clip MIDI bank and program changes are unsupported")
-    lanes = clip_controller_lanes(track, clip, sfizz=kinds == {"sfizz"})
+    lanes = clip_controller_lanes(track, clip, sfizz=kinds == {"sfizz"}, sampler="sampler" in kinds)
     if midi_key_source and PITCH_BEND in lanes:
         _append_controller_lane(item.setdefault("midi_controllers", {}), "bend", lanes[PITCH_BEND])
     if not lanes:
@@ -151,11 +154,14 @@ def add_controller_lanes(item, track, clip, *, midi_key_source=False):
 
 def bind_controller_lanes(instrument, lanes):
     kind = instrument["kind"]
-    if kind == "sfizz":
+    if kind in ("sampler", "sfizz"):
         controllers = instrument.setdefault("midi_controllers", {})
         for key, points in lanes.items():
-            _append_controller_lane(controllers, SFIZZ_CLIP_CONTROLLERS.get(key, key), points, zero_at_start=False)
+            _append_controller_lane(controllers, SAMPLE_CONTROLLERS.get(key, key), points,
+                                    zero_at_start=kind == "sampler")
         return
+    if "cc4" in lanes:
+        raise ValueError(f"unsupported clip MIDI CC4 for {kind}")
     if kind not in ("operator_fm", "drift") and kind not in STRIKE_CONTROLLERS:
         raise ValueError(f"unsupported clip MIDI controllers for {kind}")
     controls = instrument["controls"]
@@ -178,9 +184,33 @@ def bind_controller_lanes(instrument, lanes):
         _append_controller_lane(instrument.setdefault("automation", {}), key, points)
 
 
+def note_expression(clip):
+    """Live stores note-relative times in beats and values in MIDI units."""
+    controllers = {"-2": "note_bend", "-1": "channel_pressure", "74": "slide"}
+    lanes = defaultdict(dict)
+    for lane in clip.findall("Notes/PerNoteEventStore/EventLists/*"):
+        key = controllers.get(lane.get("CC"))
+        note = lanes[lane.get("NoteId")]
+        if not key or key in note or lane.tag != "PerNoteEventList":
+            raise ValueError("unknown or duplicate per-note expression lane")
+        low, high, divisor = (-8192, 8192, 8192) if key == "note_bend" else (0, 127, 127)
+        points = []
+        for point in lane.findall("Events/*"):
+            time = float(point.get("TimeOffset", "nan"))
+            level = float(point.get("Value", "nan"))
+            if (point.tag != "PerNoteEvent" or not low <= level <= high or not math.isfinite(time)
+                    or time < (points[-1][0] if points else 0)):
+                raise ValueError(f"invalid per-note {key} event")
+            points.append([time, level/divisor])
+        if points:
+            note[key] = points
+    return lanes
+
+
 def clip_events(clip, groove, loop_start, scale, seed):
     """Apply the groove once, before drawing probability and velocity on each pass."""
     lanes = defaultdict(list)
+    expression = note_expression(clip)
     for pitch, note in enabled_notes(clip):
         probability = float(note.get("Probability", 1))
         deviation = float(note.get("VelocityDeviation", 0))
@@ -197,6 +227,8 @@ def clip_events(clip, groove, loop_start, scale, seed):
         extra = (release_velocity,) if release_velocity != 64 or scale is not None else ()
         if scale is not None:
             extra += (scale,)
+        if curves := expression.get(note.get("NoteId")):
+            extra = (release_velocity, scale, curves)
         lanes[pitch].append((pitch, velocity, beat, duration, probability, deviation, *extra))
     for lane in lanes.values():
         if groove:
@@ -211,7 +243,7 @@ def clip_events(clip, groove, loop_start, scale, seed):
     return list(heapq.merge(*(lanes[p] for p in sorted(lanes)), key=lambda n: (n[2], next(sequence))))
 
 
-def clip_notes(clip, *, include_scale=False, grooves=None, seed=0):
+def clip_notes(clip, *, include_scale=False, allow_expression=False, grooves=None, seed=0):
     if value(clip, "Disabled", "false") == "true":
         return []
     groove_id = value(clip, "GrooveSettings/GrooveId", "-1")
@@ -222,7 +254,7 @@ def clip_notes(clip, *, include_scale=False, grooves=None, seed=0):
         groove = grooves(groove_id)
     if clip.find("Notes/NoteProbabilityGroups/*") is not None:
         raise ValueError("grouped note probability")
-    if clip.find("Notes/PerNoteEventStore/EventLists/*") is not None:
+    if not allow_expression and clip.find("Notes/PerNoteEventStore/EventLists/*") is not None:
         raise ValueError("per-note expression")
     scale = clip_scale(clip) if include_scale else None
     bounds = clip_bounds(clip)
@@ -260,6 +292,9 @@ AUTOMATION_FIELDS = {
     **DEVICE_AUTOMATION,
     **{tag: macros.fields(tag) for tag in racks.RACKS},
     "LoungeLizard": ELECTRIC_KNOBS,
+    "MultiSampler": {"Player/SampleSelector": "selector", "VolumeAndPan/Volume": "volume",
+                     "VolumeAndPan/Panorama": "pan", "Filter/Slot/Value/SimplerFilter/Freq": "cutoff",
+                     "Filter/Slot/Value/SimplerFilter/Res": "resonance"},
     "InstrumentImpulse": {f"{name}.{i}": f"{control}.{i}" for i in range(len(racks.PAD_KEYS))
                           for name, control in racks.PAD_LANES.items()},
     "Corpus": {"Frequency": "frequency", "DryWet": "wet", "Drive": "drive",
@@ -699,6 +734,7 @@ def parse(path, *, asset_root=None, seed=0):
                 continue
             include_scale = is_midi and any(device["enabled"] and device.get("use_current_scale")
                                             for strip in rack_strips(item) for device in strip.get("midi", ()))
+            expression = is_midi and {p["kind"] for p in rack_instruments(rack_strips(item))} == {"sampler"}
             # Keep equal-start MIDI clips in Arrangement order.
             order = (lambda c: clips[c][0]) if is_midi else clips.__getitem__
             for clip in sorted(clips, key=order):
@@ -706,7 +742,7 @@ def parse(path, *, asset_root=None, seed=0):
                     if is_midi:
                         add_controller_lanes(item, track, clip, midi_key_source=midi_key_source)
                         clip_seed = f"{seed}:{item['id']}:{clip.get('Id')}:{clips[clip][0]}"
-                        item["notes"].extend(clip_notes(clip, include_scale=include_scale,
+                        item["notes"].extend(clip_notes(clip, include_scale=include_scale, allow_expression=expression,
                                                        grooves=grooves, seed=clip_seed))
                     else:
                         append_audio_clip(item["audio_clips"], track, clip, path, tempo, *clips[clip])
@@ -795,7 +831,7 @@ def convert(source, output, *, asset_root=None, seed=0):
         instruments = list(rack_instruments(strips))
         sources = [source for instrument in instruments for source in instrument.get("sample_layers", [instrument])]
         for device in sources:
-            if device["kind"] not in ("sfizz", "impulse_slot"):
+            if device["kind"] not in ("sfizz", "impulse_slot", "sampler"):
                 required.add(device.get("sample_dsp", "sample") if device.get("sample") else device["kind"])
         copy_runtime(project, required)
         for index, device in enumerate(instruments):

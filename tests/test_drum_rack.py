@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,7 +25,7 @@ class DrumRackTests(unittest.TestCase):
         for name in ("Soft hit", "Hard"):
             sf.write(self.root / f"{name}.wav", [0.1] * 1200, 48000)
 
-    def test_cli_layered_simpler(self):
+    def test_cli_sampler_and_simpler(self):
         self.sfz.write_text('<control> default_path=../ label_key36=Kick & Sub\n'
                             '<global> loop_mode=one_shot group=85 off_by=85 amp_veltrack=0\n'
                             '<master> key=C2\n#include "hits.sfz"\n')
@@ -37,8 +39,9 @@ class DrumRackTests(unittest.TestCase):
         self.assertEqual([value(p, "ZoneSettings/ReceivingNote") for p in (a, b)], ["92", "91"])
         for pad in (a, b):
             self.assertEqual(value(pad, "ZoneSettings/ChokeGroup"), "1")
-            self.assertEqual(len(pad.findall(".//OriginalSimpler")), 1)
-        soft, hard = a.findall(".//OriginalSimpler/Player/MultiSampleMap/SampleParts/MultiSamplePart")
+        self.assertEqual(value(a, ".//MultiSampler/Globals/IsSimpler"), "false")
+        self.assertEqual(value(b, ".//OriginalSimpler/Globals/IsSimpler"), "true")
+        soft, hard = a.findall(".//MultiSampler/Player/MultiSampleMap/SampleParts/MultiSamplePart")
         self.assertEqual(Path(value(soft, "SampleRef/FileRef/Path")), (self.root / "Soft hit.wav").resolve())
         self.assertEqual((value(soft, "VelocityRange/Max"), value(hard, "VelocityRange/Min")), ("63", "64"))
         self.assertAlmostEqual(float(value(hard, "Volume")), 10 ** (-6 / 20))
@@ -64,23 +67,105 @@ class DrumRackTests(unittest.TestCase):
                           for zone in blend.findall(".//VelocityRange")], [[1, 1, 56, 80], [56, 80, 127, 127]])
         self.assertEqual(value(cycle, "RoundRobin"), "true")
         self.assertEqual([value(p, "Name") for p in cycle.findall(".//MultiSamplePart")], ["Soft hit", "Hard"])
-        # A saved Set wraps the same sample map in a fully populated Simpler.
-        device = read(FIXTURES / "devices/Simpler.als").find(".//OriginalSimpler")
-        player = device.find("Player")
-        set_value(player, "Snap", value(rack, ".//OriginalSimpler/Player/Snap"))
-        player.remove(player.find("MultiSampleMap"))
-        player.append(blend)
-        self.assertTrue(simpler(device, self.sfz)["sample_layers"][0]["controls"]["layerPower"])
-        player.remove(blend)
-        player.append(cycle)
-        first, second = simpler(device, self.sfz)["sample_layers"]
+        self.assertTrue(self.layers(blend)[0]["controls"]["layerPower"])
+        first, second = self.layers(cycle)
         notes = [(60, v, i, .1) for i, v in enumerate([90, 10, 90, 90])]
         self.assertEqual(layer_notes(first, notes), [notes[0], notes[3]])
         self.assertEqual(layer_notes(second, notes), [notes[2]])
 
+    def layers(self, sample_map):
+        # A saved Set wraps the same sample map in a fully populated Simpler.
+        device = read(FIXTURES / "devices/Simpler.als").find(".//OriginalSimpler")
+        player = device.find("Player")
+        set_value(player, "Snap", False)
+        player.remove(player.find("MultiSampleMap"))
+        player.append(sample_map)
+        return simpler(device, self.sfz)["sample_layers"]
+
+    def test_pedal_macros_and_chokes(self):
+        self.sfz.write_text("""#define $HAT F#2
+            #define $FILE hats.sfz
+            <control> default_path=../ set_cc4=64 set_hdcc64=1
+            <global> loop_mode=one_shot amp_velcurve_1=.25 amp_velcurve_64=.75
+            #include "$FILE"
+            <group> key=46 group=2 off_by=1
+            <region> sample=Hard.wav locc64=80""")
+        (self.sfz.parent / "hats.sfz").write_text("""<group> key=$HAT group=1
+            <region> sample=Soft hit.wav hicc4=63
+            <region> sample=Hard.wav locc4=64""")
+        warnings = write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        self.assertTrue(any("mutual" in w for w in warnings))
+        self.assertTrue(any("velocity curves" in w for w in warnings))
+        rack = read(self.rack)
+        drum = rack.find(".//DrumGroupDevice")
+        self.assertEqual([value(drum, f"MacroControls.{i}") for i in (0, 1)], ["64", "127"])
+        a, b = rack.findall(".//DrumBranchPreset")
+        for pad in (a, b):
+            self.assertEqual(value(pad, "ZoneSettings/ChokeGroup"), "1")
+        player = a.find(".//MultiSampler/Player")
+        self.assertEqual(value(player, "SampleSelector/KeyMidi/NoteOrController"), "0")
+        group = b.find(".//InstrumentGroupDevice")
+        self.assertEqual(value(group, "MacroControls.0/KeyMidi/NoteOrController"), "1")
+        self.assertEqual(value(group, "ChainSelector/KeyMidi/NoteOrController"), "0")
+        ranges = player.findall(".//SelectorRange") + b.findall(".//BranchSelectorRange")
+        self.assertEqual([(value(z, "Min"), value(z, "Max")) for z in ranges],
+                         [("0", "63"), ("64", "127"), ("80", "127")])
+
+    def test_random_and_linked_mics(self):
+        pair = "<region> sample=Soft hit.wav hirand=.3\n<region> sample=Hard.wav lorand=.3\n"
+        self.sfz.write_text("<control> default_path=../\n<group> key=36\n" + pair +
+                            "<group> key=38 output=0\n" + pair + "<group> key=38 output=1\n" + pair)
+        warnings = write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        self.assertTrue(any("equal chances" in w for w in warnings))
+        single, linked = read(self.rack).findall(".//DrumBranchPreset")
+        sample_map = single.find(".//MultiSampleMap")
+        self.assertEqual(value(sample_map, "RoundRobinMode"), "3")
+        notes = [(60, 95, i, .1) for i in range(30)]
+        selections = [layer_notes(layer, notes) for layer in self.layers(sample_map)]
+        self.assertTrue(all(selections))
+        self.assertCountEqual(sum(selections, []), notes)
+        self.assertEqual(len(linked.findall(".//MidiRandom")), 1)
+        self.assertEqual(value(linked, ".//MidiRandom/Choices"), "2")
+        mics = linked.findall(".//MultiSampler")
+        self.assertEqual(len(mics), 2)
+        for mic in mics:
+            self.assertEqual(value(mic, "Globals/RetriggerMode"), "false")
+            self.assertEqual([(value(p, "RootKey"), value(p, "KeyRange/Min"), value(p, "KeyRange/Max"))
+                              for p in mic.findall(".//MultiSamplePart")], [("61",)*3, ("62",)*3])
+
+    def test_articulations_require_opt_in(self):
+        self.sfz.write_text("""<group> key=49 sample=../Hard.wav
+            <region> hipolyaft=0 off_by=7
+            <region> trigger=release_key
+            <region> lopolyaft=1 group=7""")
+        with self.assertRaisesRegex(ValueError, "--skip-articulations"):
+            write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        messages = StringIO()
+        with redirect_stderr(messages):
+            main(["drum-rack", str(self.sfz), str(self.rack), "--asset-root", str(self.root),
+                  "--skip-articulations"])
+        self.assertIn("skipped 2", messages.getvalue())
+        self.assertEqual(len(read(self.rack).findall(".//MultiSamplePart")), 1)
+
+    def test_parallel_cycles_on_one_output(self):
+        self.sfz.write_text("<control> default_path=../\n<global> key=36 loop_mode=one_shot\n" +
+                            "".join(f"<region> sample={mic}.wav lovel={lo} hivel={hi} "
+                                    f"seq_length={count} seq_position={i} region_label={mic}-{i}\n"
+                                    for mic in ("Soft hit", "Hard")
+                                    for lo, hi, count in ((1, 90, 2), (91, 127, 3))
+                                    for i in range(1, count + 1)))
+        write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        samples = read(self.rack).findall(".//MultiSampleMap")
+        self.assertEqual(len(samples), 2)
+        notes = [(60, v, i, .1) for i, v in enumerate([90, 91, 91, 90, 91, 91])]
+        for sample_map in samples:
+            hits = [layer_notes(layer, notes) for layer in self.layers(sample_map)]
+            self.assertEqual(hits, [[notes[0]], [notes[3]], [notes[1], notes[5]], [notes[2]], [notes[4]]])
+
     def test_rejects_unrepresentable_maps_before_writing(self):
         for opcode in ("seq_length=2", "trigger=release", "off_by=2", "lorand=0.1",
-                       "loop_mode=loop_continuous", "lovel=90 hivel=40"):
+                       "loop_mode=loop_continuous", "lovel=90 hivel=40", "locc4=20 hicc4=10",
+                       "locc11=55", "tune=$UNDEFINED", "trigger=legato"):
             self.sfz.write_text(f"<region> key=38 sample=../Hard.wav {opcode}")
             with self.subTest(opcode=opcode), self.assertRaises(ValueError):
                 write_drum_rack(self.sfz, self.rack, asset_root=self.root)

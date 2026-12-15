@@ -7,6 +7,7 @@ import re
 _TOKEN = re.compile(
     r'(?P<space>[ \t\r\n]+)|(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)'
     r'|<(?P<header>[a-z_][a-z_0-9]*)>|#include[ \t]+"(?P<include>[^"\r\n]+)"'
+    r'|#define[ \t]+(?P<define>\$\w+[ \t]+\S+)'
     r'|(?P<opcode>[A-Za-z0-9_]+)='
 )
 _VALUE_END = re.compile(r"\r|\n|<|//|/\*|[ \t]+(?=[A-Za-z0-9_]+=|#)")
@@ -26,10 +27,18 @@ def resolve_binding(root, supplied, suffix=None):
     return path
 
 
-def _tokens(path):
-    text = path.read_bytes().decode("utf-8")
+def _tokens(path, macros):
+    text = path.read_text(encoding="utf-8-sig")
     if "\0" in text:
         raise ValueError(f"NUL in SFZ text: {path.name}")
+    def expand(value):
+        def lookup(match):
+            if match[0] not in macros:
+                raise ValueError(f"undefined SFZ macro {match[0]} in {path.name}")
+            return macros[match[0]]
+
+        return re.sub(r"\$\w+", lookup, value) if macros is not None and "$" in value else value
+
     pos = 0
     while pos < len(text):
         match = _TOKEN.match(text, pos)
@@ -42,14 +51,23 @@ def _tokens(path):
             if match[kind] not in _HEADERS:
                 raise ValueError(f"unsupported SFZ header <{match[kind]}>: {path.name}")
             yield kind, match[kind], ""
+        elif kind == "define":
+            if macros is None:
+                raise ValueError(f"unsupported SFZ macro syntax in {path.name}")
+            name, value = match[kind].split()
+            replacement = expand(value)
+            if len(replacement) > 4096:
+                raise ValueError(f"excessive SFZ macro expansion in {path.name}")
+            macros[name] = replacement
         elif kind == "include":
-            yield kind, "", match[kind]
+            yield kind, "", expand(match[kind])
         elif kind == "opcode":
             boundary = _VALUE_END.search(text, pos)
             end = boundary.start() if boundary else len(text)
             name, value = match[kind].lower(), text[pos:end].strip(" \t")
             if end == pos and pos < len(text) and text[pos] in " \t":
                 raise ValueError(f"empty SFZ opcode {name}: {path.name}")
+            value = expand(value)
             if "$" in value or name == "base64data":
                 raise ValueError(f"unsupported SFZ macro or embedded data: {path.name}")
             yield kind, name, value
@@ -71,7 +89,7 @@ def sfz_dependencies(sfz, asset_root=None):
     return read_sfz(sfz, asset_root)[0]
 
 
-def read_sfz(sfz, asset_root=None):
+def read_sfz(sfz, asset_root=None, *, drum_rack=False):
     """Return dependencies and ordered blocks with inherited region settings.
 
     sfizz 1.2.3 resolves nested includes and samples against the original map
@@ -83,6 +101,10 @@ def read_sfz(sfz, asset_root=None):
     if not sfz.is_relative_to(root):
         raise ValueError("SFZ map is outside its asset tree")
     files = {}
+    # A rack consumes the expanded map. Portable sfizz bindings retain the
+    # original text and must keep their static-path and stereo guarantees.
+    macros = {} if drum_rack else None
+    listings = {}
     visits = 0
 
     def file(raw, prefix=()):
@@ -94,7 +116,9 @@ def read_sfz(sfz, asset_root=None):
                 candidate = candidate.parent
             else:
                 # Check exact names even on case-insensitive filesystems.
-                if not candidate.is_dir() or part not in os.listdir(candidate):
+                if candidate not in listings and candidate.is_dir():
+                    listings[candidate] = set(os.listdir(candidate))
+                if part not in listings.get(candidate, ()):
                     raise ValueError(f"missing SFZ dependency: {raw}")
                 candidate /= part
                 if candidate.is_symlink():
@@ -109,7 +133,7 @@ def read_sfz(sfz, asset_root=None):
         visits += 1
         if path in active or len(active) >= 32 or visits > 1024:
             raise ValueError("cyclic or excessive SFZ includes")
-        for kind, name, value in _tokens(path):
+        for kind, name, value in _tokens(path, macros):
             if kind == "include":
                 yield from tokens(file(value), (*active, path))
             else:
@@ -154,6 +178,9 @@ def read_sfz(sfz, asset_root=None):
         if header == "region":
             settings = {key: value for level in (*scope.values(), settings) for key, value in level.items()}
             sample = settings.get("sample")
+            if not sample and drum_rack and settings.get("trigger") in ("release", "release_key"):
+                blocks.append((header, settings))
+                return
             if not sample:
                 raise ValueError("SFZ region has no sample or built-in generator")
             if sample.startswith("*"):
@@ -169,7 +196,7 @@ def read_sfz(sfz, asset_root=None):
             block(header, fields)
             header, fields = name, []
         else:
-            if name == "output" and value != "0":
+            if not drum_rack and name == "output" and value != "0":
                 raise ValueError("unsupported SFZ non-stereo output routing")
             fields.append((name, value))
     block(header, fields)

@@ -29,7 +29,8 @@ def post_fx(track, notes, tempo, end_beat, echo_end=None):
     """Keep scale and release metadata until the final chain's MIDI effects."""
     patch = track.get("instrument") or {}
     return apply_midi(notes, track["midi"], tempo, end_beat=end_beat, echo_end_beat=echo_end,
-                      include_release_velocity=patch.get("kind") == "sfizz", keep_context="chains" in patch)
+                      include_release_velocity=patch.get("kind") in ("sfizz", "sampler"),
+                      include_expression=patch.get("kind") == "sampler", keep_context="chains" in patch)
 
 
 def zone_gain(zone, position, *, selector=False):
