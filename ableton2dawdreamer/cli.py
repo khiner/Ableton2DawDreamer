@@ -25,6 +25,10 @@ def main(argv=None):
     add_source_options(exporter)
     exporter.add_argument("--asset-root", type=Path, help="directory containing the source assets (default: Live project)")
     add_geometry(exporter)
+    rack = commands.add_parser("drum-rack", help="convert an SFZ drum map to a Live 12 Drum Rack")
+    rack.add_argument("sfz", type=Path, metavar="KIT.sfz")
+    rack.add_argument("output", type=Path, metavar="KIT.adg")
+    rack.add_argument("--asset-root", type=Path, help="sample library root (default: SFZ directory)")
     renderer = commands.add_parser("render", help="render a portable Arrangement to WAV")
     renderer.add_argument("arrangement", type=Path)
     renderer.add_argument("--assets", required=True, type=Path, metavar="FILE")
@@ -35,6 +39,9 @@ def main(argv=None):
     try:
         if args.command == "export":
             export(args.set, args.output, asset_root=args.asset_root, seed=args.seed, **geometry(args))
+        elif args.command == "drum-rack":
+            from .drum_rack import write_drum_rack
+            write_drum_rack(args.sfz, args.output, asset_root=args.asset_root)
         else:
             _render(args)
     except (ValueError, OSError, RuntimeError, ET.ParseError, EOFError, KeyError, TypeError) as error:

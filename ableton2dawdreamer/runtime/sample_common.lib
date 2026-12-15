@@ -11,9 +11,13 @@ sensitivity = nentry("sensitivity",0,0,1,0.001);
 velocityGain(v) = pow(10,sensitivity*(v*127-70)*0.4/20);
 sampleNormalization(fullLevel) = select2(fullLevel|(warpSpeed>0),0.9896,1);
 
-layerWeight(value,low,inWidth,high,outWidth) =
+layerWeight(value,low,inWidth,high,outWidth) = select2(power,weight,sin(weight*ma.PI/2))
+with {
+    power = checkbox("layerPower");
+    weight =
     select2(inWidth>0,1,min(1,max(0,(value-low)/max(1,inWidth)))) *
     select2(outWidth>0,1,min(1,max(0,(high-value)/max(1,outWidth))));
+};
 layerMidiKey(hz) = floor(69.5+12*log(max(1,hz)/440)/log(2));
 simplerPan(hz) = base + tracking*(layerMidiKey(hz)-70)/64
 with {

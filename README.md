@@ -84,6 +84,23 @@ Drum Buss, Dynamic Tube, and Erosion support 30 Arrangement automation lanes, in
 
 Unsupported settings produce conversion diagnostics with the relevant track, clip, or device where available. To carry unsupported processing into the render, bounce it to a supported audio clip in Live before conversion.
 
+### SFZ to Drum Rack
+
+Build a native Live 12 Drum Rack from an sfizz drum map without installing the plug-in.
+
+```sh
+python -m pip install .
+ableton2dawdreamer drum-rack "Kit.sfz" "Kit.adg"
+```
+
+Drag the new `.adg` onto a MIDI track. Each mapped note gets one pad with a Classic Simpler. Its sample zones preserve inclusive `lovel`/`hivel` splits and explicit velocity crossfades. SFZ C4 is MIDI 60, displayed as C3 in Live.
+
+The preset references the original samples by absolute path. Use **Collect All and Save** in Live before moving the Set. For relative includes or samples above the SFZ folder, pass `--asset-root` with the library root.
+
+- Supports local mono/stereo WAV, FLAC and Ogg, key ranges, gain, pan, tuning, sample bounds, `one_shot` or gated `no_loop` playback, and matching `group`/`off_by` choke groups.
+- Simpler approximates sfizz’s velocity-to-volume curve. Complete `seq_length`/`seq_position` cycles advance independently per velocity range in Live, so switching ranges can change the order.
+- Use the sfizz plug-in for maps with random selection, controller switching, release triggers, sustained loops or other unsupported opcodes. Conversion reports unsupported mappings before creating the preset.
+
 ### sfizz
 
 In Live, load your `.sfz` in **sfizz 1.2.3 stereo VST3** and save the Set. Install the same plug-in on each rendering machine.

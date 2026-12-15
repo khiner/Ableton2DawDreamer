@@ -67,7 +67,12 @@ def _relative(raw, prefix=()):
 
 
 def sfz_dependencies(sfz, asset_root=None):
-    """Return {map-directory-relative POSIX name: absolute Path} for a static SFZ.
+    """Return {map-directory-relative POSIX name: absolute Path} for a static SFZ."""
+    return read_sfz(sfz, asset_root)[0]
+
+
+def read_sfz(sfz, asset_root=None):
+    """Return dependencies and ordered blocks with inherited region settings.
 
     sfizz 1.2.3 resolves nested includes and samples against the original map
     directory. Sample/default_path concatenation uses the region's current
@@ -112,15 +117,16 @@ def sfz_dependencies(sfz, asset_root=None):
 
     scope = {}
     default = ()
-    seen_region = False
+    blocks = []
 
     def block(header, fields):
-        nonlocal default, seen_region
+        nonlocal default
         if header is None:
             if fields:
                 raise ValueError("SFZ opcode outside a header")
             return
         if header == "control":
+            blocks.append((header, dict(fields)))
             default = ()
             for name, value in fields:
                 if name == "default_path":
@@ -133,23 +139,29 @@ def sfz_dependencies(sfz, asset_root=None):
                 elif name in ("image", "image_controls") and value:
                     file(value, default)
             return
-        sample = next((value for name, value in reversed(fields) if name == "sample" and value), "")
+        settings = {}
+        for name, value in fields:
+            if name == "key":
+                settings.update(lokey=value, hikey=value, pitch_keycenter=value)
+            elif name != "sample" or value:
+                settings[name] = value
         if header in ("global", "master", "group"):
             order = ("global", "master", "group")
             for child in order[order.index(header):]:
                 scope.pop(child, None)
-            if sample:
-                scope[header] = sample
+            scope[header] = settings
+            return
         if header == "region":
-            seen_region = True
-            sample = sample or next(reversed(scope.values()), "")
+            settings = {key: value for level in (*scope.values(), settings) for key, value in level.items()}
+            sample = settings.get("sample")
             if not sample:
                 raise ValueError("SFZ region has no sample or built-in generator")
             if sample.startswith("*"):
                 if not re.fullmatch(r"\*[a-z0-9_]+", sample):
                     raise ValueError(f"unsupported SFZ generator {sample!r}")
             else:
-                file(sample, default)
+                settings["sample"] = file(sample, default)
+        blocks.append((header, settings))
 
     header, fields = None, []
     for kind, name, value in tokens(sfz, ()):
@@ -161,9 +173,9 @@ def sfz_dependencies(sfz, asset_root=None):
                 raise ValueError("unsupported SFZ non-stereo output routing")
             fields.append((name, value))
     block(header, fields)
-    if not seen_region:
+    if not any(header == "region" for header, _ in blocks):
         raise ValueError("SFZ map has no regions")
-    return files
+    return files, blocks
 
 
 def validate_scala(path):

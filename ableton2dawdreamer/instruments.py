@@ -270,8 +270,12 @@ def simpler_snap_end(sample, frames, begin, end):
 
 def simpler(d, set_path, tempo=120):
     selector = number(d, "Player/SampleSelector", 0, 127)
+    sample_map = d.find("Player/MultiSampleMap")
+    if sample_map is None:
+        raise ValueError("Simpler requires a sample map")
+    power = value(sample_map, "LayerCrossfade", "0") == "1"
     active = []
-    for part in d.findall("Player/MultiSampleMap/SampleParts/*"):
+    for part in sample_map.findall("SampleParts/*"):
         low = number(part, "SelectorRange/Min", 0, 127)
         high = number(part, "SelectorRange/Max", 0, 127) if low <= selector else None
         if flag(part, "IsActive") and high is not None and selector <= high:
@@ -302,6 +306,8 @@ def simpler(d, set_path, tempo=120):
             if prefix:
                 controls.update({prefix + "Low": low, prefix + "High": high,
                                  prefix + "FadeIn": fade_in - low, prefix + "FadeOut": high - fade_out})
+                if power:
+                    controls["layerPower"] = 1
             else:
                 controls["level"] *= min(1, (selector - low) / max(1, fade_in - low) if fade_in > low else 1,
                                          (high - selector) / max(1, high - fade_out) if fade_out < high else 1)
@@ -313,6 +319,16 @@ def simpler(d, set_path, tempo=120):
         return layers[0]
     if any("slices" in layer or "mono_schedule" in layer for layer in layers):
         raise ValueError("Simpler sample layers require Classic or One-Shot without mono portamento")
+    if value(sample_map, "RoundRobin", "false") == "true":
+        require(sample_map, {"RoundRobinMode": 0, "RoundRobinResetPeriod": 0})
+        # Live advances the cycle independently within each velocity zone.
+        cycles = {}
+        for layer in layers:
+            zone = (*layer.get("keys", (0, 127)), *layer.get("velocities", (1, 127)))
+            cycles.setdefault(zone, []).append(layer)
+        for cycle in cycles.values():
+            for index, layer in enumerate(cycle):
+                layer["round_robin"] = [index, len(cycle)]
     return {"kind": "simpler", "sample_layers": layers}
 
 

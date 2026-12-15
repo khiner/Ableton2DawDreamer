@@ -231,7 +231,11 @@ def layer_notes(layer, notes):
     """Select notes within the saved inclusive key and velocity zones."""
     low, high = layer.get("keys", (0, 127))
     quiet, loud = layer.get("velocities", (1, 127))
-    return [note for note in notes if low <= note[0] <= high and quiet <= note[1] <= loud]
+    selected = [note for note in notes if low <= note[0] <= high and quiet <= note[1] <= loud]
+    if "round_robin" in layer:
+        index, count = layer["round_robin"]
+        return selected[index::count]
+    return selected
 
 
 def validate_instrument_notes(device, notes, tempo=60, *, end_beat=None):
