@@ -30,8 +30,6 @@ def main(argv=None):
     rack.add_argument("sfz", type=Path, metavar="KIT.sfz")
     rack.add_argument("output", type=Path, metavar="KIT.adg")
     rack.add_argument("--asset-root", type=Path, help="sample library root (default: SFZ directory)")
-    rack.add_argument("--skip-articulations", action="store_true",
-                      help="omit release triggers and use zero polyphonic pressure")
     renderer = commands.add_parser("render", help="render a portable Arrangement to WAV")
     renderer.add_argument("arrangement", type=Path)
     renderer.add_argument("--assets", required=True, type=Path, metavar="FILE")
@@ -44,8 +42,7 @@ def main(argv=None):
             export(args.set, args.output, asset_root=args.asset_root, seed=args.seed, **geometry(args))
         elif args.command == "drum-rack":
             from .drum_rack import write_drum_rack
-            for warning in write_drum_rack(args.sfz, args.output, asset_root=args.asset_root,
-                                           skip_articulations=args.skip_articulations):
+            for warning in write_drum_rack(args.sfz, args.output, asset_root=args.asset_root):
                 print(f"warning: {warning}", file=sys.stderr)
         else:
             _render(args)

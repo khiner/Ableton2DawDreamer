@@ -5,7 +5,9 @@ from dataclasses import replace
 from functools import cache
 import gzip
 from itertools import groupby
+import math
 from pathlib import Path
+from struct import unpack
 import xml.etree.ElementTree as ET
 
 from .drum_map import _key, _number, drum_map, takes, velocity_curve
@@ -30,6 +32,51 @@ def _device(preset, tag):
     return device
 
 
+def _wav_loop(path):
+    """Read the first RIFF sampler loop without scanning the PCM data."""
+    with path.open("rb") as source:
+        header = source.read(12)
+        if len(header) != 12 or header[:4] != b"RIFF" or header[8:] != b"WAVE":
+            return None
+        limit = min(path.stat().st_size, 8 + unpack("<I", header[4:8])[0])
+        while source.tell() + 8 <= limit:
+            kind, size = unpack("<4sI", source.read(8))
+            next_chunk = source.tell() + size + size % 2
+            if source.tell() + size > limit:
+                break
+            if kind == b"smpl":
+                if size < 36:
+                    raise ValueError(f"truncated WAV loop metadata: {path.name}")
+                count = unpack("<9I", source.read(36))[7]
+                if not count:
+                    return None
+                if size < 36 + 24 * count:
+                    raise ValueError(f"truncated WAV loop metadata: {path.name}")
+                # SFZ uses the first embedded loop's bounds, not its RIFF direction.
+                _, _, start, end, _, _ = unpack("<6I", source.read(24))
+                return start, end
+            source.seek(next_chunk)
+    return None
+
+
+def _write_loop(part, region, info, start, end):
+    mode = region.get("loop_mode")
+    if mode not in ("loop_continuous", "loop_sustain"):
+        return
+    low, high = start, end
+    if info.format in ("WAV", "WAVEX") and not {"loop_start", "loop_end"} <= region.keys():
+        low, high = _wav_loop(region["sample"]) or (low, high)
+    low = int(region.get("loop_start", low))
+    high = int(region.get("loop_end", high))
+    if not 0 <= low < high <= end or high < start:
+        raise ValueError(f"invalid loop_start/loop_end for {region['sample'].name}")
+    _fields(part, Link=False)
+    _fields(ET.SubElement(part, "SustainLoop"), Mode=1, Start=low, End=high,
+            Crossfade=0, Detune=0)
+    # Live's Same as Sustain (3) keeps looping through the release envelope.
+    _fields(ET.SubElement(part, "ReleaseLoop"), Mode=3 if mode == "loop_continuous" else 0)
+
+
 def _part(parts, note, layer, info, slope, curve, selector):
     region, velocity, play = layer.region, layer.velocity, layer.play_key
     path = region["sample"]
@@ -44,12 +91,19 @@ def _part(parts, note, layer, info, slope, curve, selector):
     semitones = round(cents / 100)
     if not 0 <= play - semitones <= 127:
         raise ValueError(f"pitch outside MIDI root key range for {path.name}")
-    db = sum(_number(region, field, 0, -144, 24)
+    db = sum(float(region.get(field, 0))
              for field in ("global_volume", "master_volume", "group_volume", "volume"))
-    volume = 10 ** (db / 20) * _number(region, "amplitude", 100, 0, 100) / 100
+    if not math.isfinite(db):
+        raise ValueError(f"non-finite SFZ gain for {path.name}")
+    try:
+        volume = layer.gain * 10 ** (db / 20) * (_number(region, "amplitude", 100, 0, 100) / 100)
+    except OverflowError as error:
+        raise ValueError(f"SFZ gain overflows linear volume for {path.name}") from error
     if curve is not None:
         center = (velocity[0] + velocity[1]) // 2
         volume *= curve[center] * 10 ** ((127-center)*slope/20)
+    if not math.isfinite(volume):
+        raise ValueError(f"SFZ gain overflows linear volume for {path.name}")
     part = ET.SubElement(parts, "MultiSamplePart", Id=str(len(parts)))
     _fields(part, Name=region.get("region_label", path.stem), IsActive=True,
             RootKey=play - semitones, Detune=cents - semitones * 100, TuneScale=100,
@@ -65,6 +119,7 @@ def _part(parts, note, layer, info, slope, curve, selector):
     _fields(ET.SubElement(sample, "FileRef"), RelativePathType=1, Path=path, Type=2)
     _fields(sample, DefaultDuration=info.frames, DefaultSampleRate=info.samplerate)
     _fields(ET.SubElement(part, "SampleWarpProperties"), IsWarped=False)
+    _write_loop(part, region, info, start, end)
     return (end - start + 1) / info.samplerate * 2 ** (-cents / 1200)
 
 
@@ -76,6 +131,14 @@ def _mixer(branch):
     _preset(ET.SubElement(branch, "MixerPreset"), "AudioBranchMixerDevice")
 
 
+def _envelope_ms(seconds, name, warnings):
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(f"{name} must be finite and nonnegative")
+    if seconds > 60:
+        warnings.add(f"limited {name} to Live's 60-second envelope maximum")
+    return min(seconds, 60) * 1000
+
+
 def _player(devices, note, name, layers, inspect, warnings, macro=None):
     layers.sort(key=lambda l: (l.pedal, l.velocity, l.chance, l.position))
     first = layers[0]
@@ -85,8 +148,11 @@ def _player(devices, note, name, layers, inspect, warnings, macro=None):
     shape = region.get("xf_velcurve", "power")
     if shape not in ("power", "gain"):
         raise ValueError("expected xf_velcurve=power or gain")
-    slope, curve = velocity_curve(region, warnings)
-    multi = len(layers) > 1
+    slope, _ = velocity_curve(region, warnings)
+    mode = region.get("loop_mode", "no_loop")
+    if mode not in ("one_shot", "no_loop", "loop_continuous", "loop_sustain"):
+        raise ValueError(f"unsupported loop_mode={mode}")
+    multi = len(layers) > 1 or mode in ("loop_continuous", "loop_sustain")
     device = _preset(devices, "MultiSampler" if multi else "OriginalSimpler")
     _fields(device, UserName=name)
     player = ET.SubElement(device, "Player")
@@ -108,26 +174,23 @@ def _player(devices, note, name, layers, inspect, warnings, macro=None):
         for layer in band:
             info = inspect(layer.region["sample"])
             selector = pedal[1:] if macro is not None else (0, 127)
+            _, curve = velocity_curve(layer.region, warnings)
             longest = max(longest, _part(parts, note, layer, info, slope, curve, selector))
         previous[pedal] = velocity[1]
 
     # Classic supports simultaneous zones. Its Trigger envelope plays through note-off.
-    mode = region.get("loop_mode", "no_loop")
-    if mode not in ("one_shot", "no_loop"):
-        raise ValueError(f"unsupported loop_mode={mode}")
     trigger = mode == "one_shot"
-    attack = _number(region, "ampeg_attack", 0, 0, 60)
-    release = _number(region, "ampeg_release", .005, 0, 60)
-    if trigger and longest > 60:
-        raise ValueError("one-shot exceeds the 60-second stage limit")
+    attack = _envelope_ms(float(region.get("ampeg_attack", 0)), "attack", warnings)
+    release = _envelope_ms(float(region.get("ampeg_release", .005)), "release", warnings)
+    decay = _envelope_ms(longest, "one-shot decay", warnings) if trigger else 1
     # Repeated hits may ring together unless the pad belongs to a choke group.
     _fields(ET.SubElement(device, "Globals"), IsSimpler=not multi, PlaybackMode=0,
             LegacyMode=False, RetriggerMode=False)
     amp = ET.SubElement(device, "VolumeAndPan")
     _manual(amp, Volume=(70 - 127) * slope, VolumeVelScale=slope / .4)
     _manual(ET.SubElement(amp, "Envelope"), LoopMode=4 if trigger else 0,
-            AttackTime=max(.1, attack * 1000), DecayTime=max(1, longest * 1000) if trigger else 1,
-            SustainLevel=1, ReleaseTime=max(1, release * 1000))
+            AttackTime=max(.1, attack), DecayTime=max(1, decay),
+            SustainLevel=1, ReleaseTime=max(1, release))
 
 
 def _bind(device, control, index):
@@ -158,6 +221,32 @@ def _pad(branch, note, layers, label, choke, macros, inspect, warnings):
     devices = ET.SubElement(branch, "DevicePresets")
     _mixer(branch)
     _fields(ET.SubElement(branch, "ZoneSettings"), ReceivingNote=128 - note, SendingNote=60, ChokeGroup=choke)
+    attack = [layer for layer in layers if layer.region.get("trigger") != "release_key"]
+    release = [layer for layer in layers if layer.region.get("trigger") == "release_key"]
+    if not release:
+        _voices(devices, note, name, attack, macros, inspect, warnings)
+        return
+    if attack:
+        rack = ET.SubElement(devices, "GroupDevicePreset", Id=str(len(devices)))
+        instrument = _device(rack, "InstrumentGroupDevice")
+        _fields(instrument, UserName=name)
+        for cc in sorted({layer.pedal[0] for layer in layers} - {None}):
+            index, default = macros[cc]
+            control = f"MacroControls.{index}"
+            _bind(instrument, control, index)
+            instrument.find(f"{control}/Manual").set("Value", str(default))
+        branches = ET.SubElement(rack, "BranchPresets")
+        _voices(_chain(branches, "Attack", 0, 127), note, name, attack, macros, inspect, warnings)
+        devices = _chain(branches, "Key Release", 0, 127)
+        ET.SubElement(rack, "ReturnBranchPresets")
+    # sfizz uses the strike velocity at key-up; the one-shot ignores its generated note length.
+    length = _preset(devices, "MidiNoteLength")
+    _manual(length, Mode=True, Latch=False, SyncState=False, TimeLength=10, Gate=100,
+            Balance=0, DecayTime=60000, DecayKeyScale=0)
+    _voices(devices, note, name, release, macros, inspect, warnings)
+
+
+def _voices(devices, note, name, layers, macros, inspect, warnings):
     keys = takes(layers, warnings)
     if keys:
         random = _preset(devices, "MidiRandom")
@@ -203,12 +292,12 @@ def _pad(branch, note, layers, label, choke, macros, inspect, warnings):
         ET.SubElement(rack, "ReturnBranchPresets")
 
 
-def write_drum_rack(sfz, output, *, asset_root=None, skip_articulations=False):
+def write_drum_rack(sfz, output, *, asset_root=None):
     """Write a new .adg referencing local samples and return conversion warnings."""
     output = Path(output)
     if output.suffix.lower() != ".adg":
         raise ValueError("Drum Rack output must end in .adg")
-    pads, labels, chokes, macros, warnings = drum_map(sfz, asset_root, skip_articulations)
+    pads, labels, chokes, macros, warnings = drum_map(sfz, asset_root)
     root = ET.Element("Ableton", MajorVersion="5", MinorVersion="12.0_12402", SchemaChangeCount="5",
                       Creator="Ableton2DawDreamer")
     rack = ET.SubElement(root, "GroupDevicePreset")

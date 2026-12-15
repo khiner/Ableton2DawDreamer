@@ -95,16 +95,16 @@ python -m pip install .
 ableton2dawdreamer drum-rack "Kit.sfz" "Kit.adg"
 ```
 
-Drag the new `.adg` onto a MIDI track. Each mapped note gets a pad. Multisampled voices use Sampler. Single samples use Simpler in Classic mode. SFZ C4 is MIDI 60, displayed as C3 in Live.
+Drag the new `.adg` onto a MIDI track. Each mapped note gets a pad. Multisampled or looping voices use Sampler. Other single samples use Simpler in Classic mode. SFZ C4 is MIDI 60, displayed as C3 in Live.
 
 The preset references the original samples by absolute path. Use **Collect All and Save** in Live before moving the Set. For relative includes or samples above the SFZ folder, pass `--asset-root` with the library root.
 
-- Supports local mono/stereo WAV, FLAC and Ogg, relative includes, simple `#define` substitutions, key and velocity ranges, velocity crossfades, gain, pan, tuning, sample bounds, attack and release, and `one_shot` or gated `no_loop` playback.
+- Supports local mono/stereo WAV, FLAC and Ogg, relative includes, simple `#define` substitutions, key and velocity ranges, velocity crossfades, gain, pan, tuning, sample bounds, and attack and release. Sampler preserves `loop_continuous` and `loop_sustain` using explicit SFZ loop points or the first embedded WAV loop, falling back to the sample region if neither is set. Continuous loops repeat during release; sustain loops stop repeating at note-off.
 - Sequential takes cycle independently per velocity band. Random takes get equal probabilities. Linked random mic layers share one choice across the pad (up to 24 takes with matching intervals). Separate SFZ outputs mix to stereo.
-- For pedal-switched pads, MIDI-map CC4 or CC64 to the labeled rack macro in Live, or automate it. Compatible layers use Sampler’s sample selector. The preset retains the initial value. External MIDI assignments belong to the Set.
-- Velocity curves are approximate. Directed chokes become mutual choke groups. The converter reports approximations, omitted tone settings and mixer controls fixed at their initial values.
+- For pedal-switched pads, MIDI-map CC4 or CC64 to the labeled rack macro in Live, or automate it. Compatible layers use Sampler’s sample selector. Other CC conditions and crossfades use their initial values. External MIDI assignments belong to the Set.
+- Velocity curves are approximate. Directed chokes become mutual choke groups, and groups that share a pad are merged. The converter reports approximations, omitted tone settings, and mixer controls fixed at their initial values. Envelope times outside Live’s supported range are limited when writing the preset.
 
-Use `--skip-articulations` to drop release-triggered hits and select the zero-pressure layers of polyphonic aftertouch maps. By default these maps fail conversion. Use sfizz for keyswitches, sustained loops or more complex controller logic.
+SFZ `trigger=release_key` uses a Note Length effect in Note Off mode to play a one-shot at key-up with the original strike velocity. Pedal-deferred `trigger=release` and polyphonic aftertouch regions are not supported and stop conversion. Use sfizz for those articulations, keyswitches, or more complex controller behavior.
 
 ### sfizz
 

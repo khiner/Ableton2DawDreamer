@@ -178,9 +178,6 @@ def read_sfz(sfz, asset_root=None, *, drum_rack=False):
         if header == "region":
             settings = {key: value for level in (*scope.values(), settings) for key, value in level.items()}
             sample = settings.get("sample")
-            if not sample and drum_rack and settings.get("trigger") in ("release", "release_key"):
-                blocks.append((header, settings))
-                return
             if not sample:
                 raise ValueError("SFZ region has no sample or built-in generator")
             if sample.startswith("*"):

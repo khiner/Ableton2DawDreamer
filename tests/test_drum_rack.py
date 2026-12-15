@@ -1,6 +1,5 @@
-from contextlib import redirect_stderr
-from io import StringIO
 from pathlib import Path
+from struct import pack, pack_into
 import tempfile
 import unittest
 
@@ -10,7 +9,10 @@ from ableton2dawdreamer.cli import main
 from ableton2dawdreamer.drum_rack import write_drum_rack
 from ableton2dawdreamer.instruments import simpler
 from ableton2dawdreamer.live_xml import value
+from ableton2dawdreamer.midi_devices import parse_midi
 from ableton2dawdreamer.runtime.instruments import layer_notes
+from ableton2dawdreamer.runtime.midi import apply_midi
+from ableton2dawdreamer.runtime.sampler import render as render_sampler
 from tests.live_set_xml import FIXTURES, read, set_value
 
 
@@ -133,19 +135,41 @@ class DrumRackTests(unittest.TestCase):
             self.assertEqual([(value(p, "RootKey"), value(p, "KeyRange/Min"), value(p, "KeyRange/Max"))
                               for p in mic.findall(".//MultiSamplePart")], [("61",)*3, ("62",)*3])
 
-    def test_articulations_require_opt_in(self):
-        self.sfz.write_text("""<group> key=49 sample=../Hard.wav
-            <region> hipolyaft=0 off_by=7
-            <region> trigger=release_key
-            <region> lopolyaft=1 group=7""")
-        with self.assertRaisesRegex(ValueError, "--skip-articulations"):
-            write_drum_rack(self.sfz, self.rack, asset_root=self.root)
-        messages = StringIO()
-        with redirect_stderr(messages):
-            main(["drum-rack", str(self.sfz), str(self.rack), "--asset-root", str(self.root),
-                  "--skip-articulations"])
-        self.assertIn("skipped 2", messages.getvalue())
-        self.assertEqual(len(read(self.rack).findall(".//MultiSamplePart")), 1)
+    def test_key_release_preserves_the_attack_and_fires_once_at_key_up(self):
+        self.sfz.write_text('''<group> key=38 sample=../Hard.wav
+            <region> loop_mode=loop_sustain loop_start=10 loop_end=999
+            <region> trigger=release_key sample=../Soft hit.wav lovel=80
+            <region> trigger=release_key sample=../Hard.wav output=1 lovel=80''')
+        write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        attack, release = read(self.rack).findall(
+            "GroupDevicePreset/BranchPresets/DrumBranchPreset/DevicePresets/"
+            "GroupDevicePreset/BranchPresets/InstrumentBranchPreset")
+        self.assertEqual(value(attack, "Name"), "Attack")
+        self.assertIsNone(attack.find(".//MidiNoteLength"))
+        self.assertEqual(value(attack, ".//ReleaseLoop/Mode"), "0")
+        self.assertEqual(value(release, "Name"), "Key Release")
+        devices = release.find("DevicePresets")
+        length, samples = devices
+        midi = parse_midi(length.find("Device/MidiNoteLength"), 120)
+        self.assertTrue(midi["note_off"])
+        notes = [(60, 100, 0., 2., 15), (60, 90, 3., .5, 20)]
+        self.assertEqual(apply_midi(notes, [midi], 120, include_release_velocity=True),
+                         [(60, 100, 2., .02, 15), (60, 90, 3.5, .02, 20)])
+        self.assertCountEqual([value(p, "Name") for p in samples.findall(".//MultiSamplePart")],
+                              ["Soft hit", "Hard"])
+        self.assertEqual([value(p, "LoopMode") for p in samples.findall(".//Envelope")], ["4", "4"])
+        self.assertEqual([value(p, "Min") for p in samples.findall(".//MultiSamplePart/VelocityRange")],
+                         ["80", "80"])
+
+    def test_rejects_unsupported_articulations_without_writing(self):
+        for opcode, error in (("trigger=release", "pedal-deferred trigger=release"),
+                              ("lopolyaft=1", "polyphonic aftertouch"),
+                              ("hipolyaft=0", "polyphonic aftertouch")):
+            self.sfz.write_text(f"<group> key=49 sample=../Hard.wav\n<region>\n<region> {opcode}\n")
+            with self.subTest(opcode=opcode):
+                with self.assertRaisesRegex(ValueError, error):
+                    write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+                self.assertFalse(self.rack.exists())
 
     def test_parallel_cycles_on_one_output(self):
         self.sfz.write_text("<control> default_path=../\n<global> key=36 loop_mode=one_shot\n" +
@@ -162,10 +186,110 @@ class DrumRackTests(unittest.TestCase):
             hits = [layer_notes(layer, notes) for layer in self.layers(sample_map)]
             self.assertEqual(hits, [[notes[0]], [notes[3]], [notes[1], notes[5]], [notes[2]], [notes[4]]])
 
+    def test_keeps_a_round_robin_together_with_different_velocity_curves(self):
+        self.sfz.write_text('''<global> key=38 seq_length=2
+            <region> sample=../Soft hit.wav amp_velcurve_90=1
+            <region> sample=../Hard.wav seq_position=2 amp_velcurve_90=.5''')
+        write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        sample_map, = read(self.rack).findall(".//MultiSampleMap")
+        self.assertEqual(value(sample_map, "RoundRobin"), "true")
+        self.assertEqual([value(p, "Name") for p in sample_map.findall(".//MultiSamplePart")],
+                         ["Soft hit", "Hard"])
+
+    def test_selects_initial_cc_regions_and_preserves_silent_chokes(self):
+        self.sfz.write_text('''<control> set_cc21=64
+            <curve> curve_index=7 v000=0 v127=1
+            <region> key=42 sample=../Soft hit.wav hicc21=64
+            <region> key=42 sample=../Hard.wav locc21=65
+            <region> key=42 sample=../Hard.wav seq_position=2
+            <region> key=42 sample=*silence group=3 off_by=1
+            <region> key=42 sample=*silence group=3 off_by=2
+            <region> key=46 sample=../Hard.wav group=1
+            <region> key=47 sample=../Hard.wav group=2
+            <region> key=48 sample=../Hard.wav off_by=99''')
+        warnings = write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        closed, open_a, open_b, other = read(self.rack).findall(".//DrumBranchPreset")
+        self.assertEqual([value(p, "ZoneSettings/ChokeGroup") for p in (closed, open_a, open_b, other)],
+                         ["1", "1", "1", "0"])
+        self.assertEqual([value(p, "Name") for p in closed.findall(".//MultiSamplePart")], ["Soft hit"])
+        self.assertIn("fixed CC21 region selection at its initial value", warnings)
+        self.assertIn("omitted SFZ controller curves", warnings)
+        self.assertIn("ignored choke targets with no playable regions", warnings)
+
+    def test_preserves_sfizz_volume_above_24_db(self):
+        self.sfz.write_text('''<control> set_cc7=127
+            <global> sample=../Hard.wav global_volume=-2
+            <master> master_volume=3
+            <group> group_volume=4 amplitude=50
+            <region> key=36 volume=37.016355
+            <region> key=38 volume=23 volume_oncc7=14.016355''')
+        write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        parts = read(self.rack).findall(".//MultiSamplePart")
+        self.assertEqual(len(parts), 2)
+        for part in parts:
+            self.assertAlmostEqual(float(value(part, "Volume")), .5 * 10 ** (42.016355 / 20))
+
+    def test_preserves_valid_envelope_times_up_to_the_live_limit(self):
+        self.sfz.write_text('<control> hint_ram_based=1\n'
+                            '<region> key=36 sample=../Hard.wav ampeg_release=100\n'
+                            '<region> key=38 sample=../Hard.wav ampeg_release=.25\n')
+        warnings = write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        envelopes = read(self.rack).findall(".//OriginalSimpler/VolumeAndPan/Envelope")
+        self.assertEqual([float(value(e, "ReleaseTime")) for e in envelopes], [60000, 250])
+        self.assertIn("limited release to Live's 60-second envelope maximum", warnings)
+
+    def test_loop_points_and_note_off_behavior(self):
+        wav = self.root / "Hard.wav"
+        sf.write(wav, [0.] * 480 + [.4] * 960 + [0.] * 3360, 48000)
+        audio = bytearray(wav.read_bytes())
+        metadata = pack("<15I", 0, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0, 480, 1439, 0, 0)
+        audio += pack("<4sI", b"smpl", len(metadata)) + metadata
+        pack_into("<I", audio, 4, len(audio) - 8)
+        wav.write_bytes(audio)
+        self.sfz.write_text('''<global> sample=../Hard.wav ampeg_release=.2 amp_veltrack=0
+            <region> key=36 loop_mode=loop_continuous
+            <region> key=38 loop_mode=loop_sustain loop_start=600 loop_end=1199''')
+        write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        continuous, sustain = read(self.rack).findall(".//MultiSampler")
+        for preset, expected in ((continuous, (480, 1439, 3)), (sustain, (600, 1199, 0))):
+            with self.subTest(release_mode=expected[-1]):
+                sample_map = preset.find("Player/MultiSampleMap")
+                part = sample_map.find("SampleParts/MultiSamplePart")
+                self.assertEqual(tuple(int(value(part, key)) for key in
+                                       ("SustainLoop/Start", "SustainLoop/End", "ReleaseLoop/Mode")), expected)
+                # Use a Live-saved device shell, as Live fills defaults when inserting a preset.
+                device = read(FIXTURES / "devices/Simpler.als").find(".//OriginalSimpler")
+                device.tag = "MultiSampler"
+                for key, setting in {"Globals/IsSimpler": False, "Player/Snap": False,
+                                     "VolumeAndPan/Volume": 0, "VolumeAndPan/VolumeVelScale": 0,
+                                     "Pitch/Envelope/IsOn": False}.items():
+                    set_value(device, key, setting)
+                envelope = preset.find("VolumeAndPan/Envelope")
+                for key in ("LoopMode", "AttackTime", "DecayTime", "SustainLevel", "ReleaseTime"):
+                    set_value(device, f"VolumeAndPan/Envelope/{key}", value(envelope, key))
+                player = device.find("Player")
+                player.remove(player.find("MultiSampleMap"))
+                player.append(sample_map)
+                patch = simpler(device, self.sfz)
+                pcm = render_sampler(patch, self.root, [(60, 100, 0, .3, 64)], 1, 48000, .5)[0]
+                self.assertGreater(abs(pcm[12000:13920]).max(), .1)
+                if expected[-1] == 3:
+                    self.assertGreater(abs(pcm[18240:19200]).max(), .005)
+                else:
+                    self.assertLess(abs(pcm[18240:19200]).max(), 1e-7)
+
+    def test_fixes_cc_crossfade_at_its_initial_value(self):
+        self.sfz.write_text('''<control> set_cc1=32
+            <region> key=38 sample=../Hard.wav xfin_locc1=0 xfin_hicc1=64''')
+        warnings = write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        self.assertAlmostEqual(float(value(read(self.rack), ".//MultiSamplePart/Volume")), .5 ** .5)
+        self.assertIn("fixed CC1 crossfade at its initial value", warnings)
+
     def test_rejects_unrepresentable_maps_before_writing(self):
-        for opcode in ("seq_length=2", "trigger=release", "off_by=2", "lorand=0.1",
-                       "loop_mode=loop_continuous", "lovel=90 hivel=40", "locc4=20 hicc4=10",
-                       "locc11=55", "tune=$UNDEFINED", "trigger=legato"):
+        for opcode in ("seq_length=2", "trigger=release", "off_by=-2", "lorand=0.1",
+                       "loop_mode=loop_continuous loop_start=100 loop_end=40", "lovel=90 hivel=40", "locc4=20 hicc4=10",
+                       "ampeg_release=-1", "ampeg_release=nan", "ampeg_release=inf",
+                       "volume=nan", "volume=inf", "volume=7000", "tune=$UNDEFINED", "trigger=legato"):
             self.sfz.write_text(f"<region> key=38 sample=../Hard.wav {opcode}")
             with self.subTest(opcode=opcode), self.assertRaises(ValueError):
                 write_drum_rack(self.sfz, self.rack, asset_root=self.root)
