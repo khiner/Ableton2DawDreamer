@@ -78,7 +78,8 @@ def _write_loop(part, region, info, start, end):
 
 
 def _part(parts, note, layer, info, slope, curve, selector):
-    region, velocity, play = layer.region, layer.velocity, layer.play_key
+    region, velocity = layer.region, layer.velocity
+    play = 60 if layer.play_key is None else layer.play_key
     path = region["sample"]
     start, end = int(region.get("offset", 0)), int(region.get("end", info.frames - 1))
     if not 0 <= start <= end < info.frames:
@@ -110,7 +111,7 @@ def _part(parts, note, layer, info, slope, curve, selector):
             Panorama=_number(region, "pan", 0, -100, 100) / 100, Volume=volume,
             SampleStart=start, SampleEnd=end)
     full = (0, 127, 0, 127)
-    keys = full if play == 60 else (play,) * 4
+    keys = full if layer.play_key is None else (play,) * 4
     lo, hi = selector
     for name, (low, high, left, right) in (("KeyRange", keys), ("VelocityRange", velocity),
                                            ("SelectorRange", (lo, hi, lo, hi))):
@@ -139,12 +140,36 @@ def _envelope_ms(seconds, name, warnings):
     return min(seconds, 60) * 1000
 
 
+def _random_device(devices, count, *, alternate=False):
+    random = _preset(devices, "MidiRandom")
+    _manual(random, Chance=1, Choices=count, Scale=1, Sign=0, Alternate=alternate, UseCurrentScale=False)
+
+
+def _sequence(devices, layers):
+    """Use a shared take key if native RR cannot express the authored zones."""
+    ends = {}
+    native = True
+    for (pedal, velocity), items in groupby(layers, key=lambda l: (l.pedal, l.velocity)):
+        band = list(items)
+        complete = all(l.length == len(band) and l.position == i for i, l in enumerate(band, 1))
+        native &= complete and velocity[0] > ends.get(pedal, 0)
+        ends[pedal] = max(ends.get(pedal, 0), velocity[1])
+    if native:
+        return True, layers
+    period = math.lcm(*(layer.length for layer in layers))
+    if period > 24:
+        raise ValueError("shared sequence exceeds MIDI Random's 24 choices")
+    _random_device(devices, period, alternate=True)
+    return False, [replace(layer, play_key=60+i) for layer in layers
+                   for i in range(layer.position-1, period, layer.length)]
+
+
 def _player(devices, note, name, layers, inspect, warnings, macro=None):
     layers.sort(key=lambda l: (l.pedal, l.velocity, l.chance, l.position))
     first = layers[0]
     region = first.region
-    random = first.chance != (0, 1) and first.play_key == 60
-    cycle = first.length > 1
+    random = first.chance != (0, 1) and first.play_key is None
+    cycle, layers = _sequence(devices, layers) if first.length > 1 else (False, layers)
     shape = region.get("xf_velcurve", "power")
     if shape not in ("power", "gain"):
         raise ValueError("expected xf_velcurve=power or gain")
@@ -152,7 +177,7 @@ def _player(devices, note, name, layers, inspect, warnings, macro=None):
     mode = region.get("loop_mode", "no_loop")
     if mode not in ("one_shot", "no_loop", "loop_continuous", "loop_sustain"):
         raise ValueError(f"unsupported loop_mode={mode}")
-    multi = len(layers) > 1 or mode in ("loop_continuous", "loop_sustain")
+    multi = len(layers) > 1 or layers[0].play_key is not None or mode in ("loop_continuous", "loop_sustain")
     device = _preset(devices, "MultiSampler" if multi else "OriginalSimpler")
     _fields(device, UserName=name)
     player = ET.SubElement(device, "Player")
@@ -166,11 +191,8 @@ def _player(devices, note, name, layers, inspect, warnings, macro=None):
     longest, previous = 0, {}
     for (pedal, velocity), items in groupby(layers, key=lambda l: (l.pedal, l.velocity)):
         band = list(items)
-        if (cycle or random) and velocity[0] <= previous.get(pedal, 0):
-            raise ValueError("round robin requires disjoint velocity ranges")
-        if cycle and (any(l.length != len(band) for l in band) or
-                      any(l.position != i for i, l in enumerate(band, 1))):
-            raise ValueError("round robin needs a complete sequence per velocity range")
+        if random and velocity[0] <= previous.get(pedal, 0):
+            raise ValueError("random takes require disjoint velocity ranges")
         for layer in band:
             info = inspect(layer.region["sample"])
             selector = pedal[1:] if macro is not None else (0, 127)
@@ -193,11 +215,11 @@ def _player(devices, note, name, layers, inspect, warnings, macro=None):
             SustainLevel=1, ReleaseTime=max(1, release))
 
 
-def _bind(device, control, index):
+def _bind(device, control, index, default=0):
     param = ET.SubElement(device, control)
     _fields(ET.SubElement(param, "KeyMidi"), PersistentKeyString="", IsNote=False, Channel=16,
             NoteOrController=index, LowerRangeNote=-1, UpperRangeNote=-1, ControllerMapMode=0)
-    _fields(param, Manual=0)
+    _fields(param, Manual=default)
     _fields(ET.SubElement(param, "MidiControllerRange"), Min=0, Max=127)
 
 
@@ -213,7 +235,21 @@ def _chain(branches, name, low, high):
     return devices
 
 
-def _pad(branch, note, layers, label, choke, macros, inspect, warnings):
+def _group(devices, name):
+    rack = ET.SubElement(devices, "GroupDevicePreset", Id=str(len(devices)))
+    inst = _device(rack, "InstrumentGroupDevice")
+    _fields(inst, UserName=name)
+    branches = ET.SubElement(rack, "BranchPresets")
+    ET.SubElement(rack, "ReturnBranchPresets")
+    return inst, branches
+
+
+def _pass_macros(inst, macros):
+    for index, default in macros.values():
+        _bind(inst, f"MacroControls.{index}", index, default)
+
+
+def _pad(branch, note, layers, label, choke, macros, switches, inspect, warnings):
     first = layers[0].region
     name = (label or first.get("master_label") or first.get("global_label") or first.get("group_label")
             or first.get("region_label") or first["sample"].stem)
@@ -221,24 +257,34 @@ def _pad(branch, note, layers, label, choke, macros, inspect, warnings):
     devices = ET.SubElement(branch, "DevicePresets")
     _mixer(branch)
     _fields(ET.SubElement(branch, "ZoneSettings"), ReceivingNote=128 - note, SendingNote=60, ChokeGroup=choke)
+    scoped = defaultdict(list)
+    for layer in layers:
+        scoped[layer.region.get("sw_last")].append(layer)
+    if set(scoped) == {None}:
+        _articulation(devices, note, name, layers, macros, inspect, warnings)
+        return
+    states, default = switches
+    inst, branches = _group(devices, name)
+    _pass_macros(inst, macros)
+    index = len(macros)
+    _bind(inst, f"MacroControls.{index}", index, default)
+    _bind(inst, "ChainSelector", index, default)
+    for key, group in scoped.items():
+        title, low, high = states[int(key)] if key is not None else ("All articulations", 0, 127)
+        _articulation(_chain(branches, title, low, high), note, title, group, macros, inspect, warnings)
+
+
+def _articulation(devices, note, name, layers, macros, inspect, warnings):
     attack = [layer for layer in layers if layer.region.get("trigger") != "release_key"]
     release = [layer for layer in layers if layer.region.get("trigger") == "release_key"]
     if not release:
         _voices(devices, note, name, attack, macros, inspect, warnings)
         return
     if attack:
-        rack = ET.SubElement(devices, "GroupDevicePreset", Id=str(len(devices)))
-        instrument = _device(rack, "InstrumentGroupDevice")
-        _fields(instrument, UserName=name)
-        for cc in sorted({layer.pedal[0] for layer in layers} - {None}):
-            index, default = macros[cc]
-            control = f"MacroControls.{index}"
-            _bind(instrument, control, index)
-            instrument.find(f"{control}/Manual").set("Value", str(default))
-        branches = ET.SubElement(rack, "BranchPresets")
+        inst, branches = _group(devices, name)
+        _pass_macros(inst, macros)
         _voices(_chain(branches, "Attack", 0, 127), note, name, attack, macros, inspect, warnings)
         devices = _chain(branches, "Key Release", 0, 127)
-        ET.SubElement(rack, "ReturnBranchPresets")
     # sfizz uses the strike velocity at key-up; the one-shot ignores its generated note length.
     length = _preset(devices, "MidiNoteLength")
     _manual(length, Mode=True, Latch=False, SyncState=False, TimeLength=10, Gate=100,
@@ -249,8 +295,7 @@ def _pad(branch, note, layers, label, choke, macros, inspect, warnings):
 def _voices(devices, note, name, layers, macros, inspect, warnings):
     keys = takes(layers, warnings)
     if keys:
-        random = _preset(devices, "MidiRandom")
-        _manual(random, Chance=1, Choices=len(keys), Scale=1, Sign=0, Alternate=False, UseCurrentScale=False)
+        _random_device(devices, len(keys))
         layers = [replace(layer, play_key=keys[layer.chance]) for layer in layers]
 
     pedals = {layer.pedal[0] for layer in layers} - {None}
@@ -274,22 +319,19 @@ def _voices(devices, note, name, layers, macros, inspect, warnings):
     elif len(groups) == 1 and not pedals:
         _player(devices, note, name, layers, inspect, warnings)
     else:
-        rack = ET.SubElement(devices, "GroupDevicePreset", Id=str(len(devices)))
-        inst = _device(rack, "InstrumentGroupDevice")
-        _fields(inst, UserName=name)
+        inst, branches = _group(devices, name)
         if pedals:
             cc = pedals.pop()
+            index, default = macros[cc]
             _fields(inst, **{"MacroDisplayNames.0": f"CC{cc}"})
-            _bind(inst, "MacroControls.0", macros[cc][0])
-            _bind(inst, "ChainSelector", 0)
-        branches = ET.SubElement(rack, "BranchPresets")
+            _bind(inst, "MacroControls.0", index, default)
+            _bind(inst, "ChainSelector", 0, default)
         for group in groups.values():
             cc, low, high = group[0].pedal
             title = f"Output {group[0].output}"
             if cc:
                 title += f" CC{cc} {low}-{high}"
             _player(_chain(branches, title, low, high), note, title, group, inspect, warnings)
-        ET.SubElement(rack, "ReturnBranchPresets")
 
 
 def write_drum_rack(sfz, output, *, asset_root=None):
@@ -297,24 +339,29 @@ def write_drum_rack(sfz, output, *, asset_root=None):
     output = Path(output)
     if output.suffix.lower() != ".adg":
         raise ValueError("Drum Rack output must end in .adg")
-    pads, labels, chokes, macros, warnings = drum_map(sfz, asset_root)
+    pads, labels, chokes, macros, switches, warnings = drum_map(sfz, asset_root)
     root = ET.Element("Ableton", MajorVersion="5", MinorVersion="12.0_12402", SchemaChangeCount="5",
                       Creator="Ableton2DawDreamer")
     rack = ET.SubElement(root, "GroupDevicePreset")
     drum = _device(rack, "DrumGroupDevice")
     _fields(drum, UserName=output.stem)
-    if macros:
-        _fields(drum, NumVisibleMacroControls=len(macros), AreMacroControlsVisible=True)
-        for cc, (index, default) in macros.items():
-            _manual(drum, **{f"MacroControls.{index}": default})
-            _fields(drum, **{f"MacroDisplayNames.{index}": f"Hi-hat CC{cc}", f"MacroDefaults.{index}": default})
+    states, default = switches
+    if macros or states:
+        _fields(drum, NumVisibleMacroControls=len(macros) + bool(states), AreMacroControlsVisible=True)
+        for cc, (index, start) in macros.items():
+            _manual(drum, **{f"MacroControls.{index}": start})
+            _fields(drum, **{f"MacroDisplayNames.{index}": f"Hi-hat CC{cc}", f"MacroDefaults.{index}": start})
             warnings.add(f"map CC{cc} to rack macro {index + 1} in Live for pedal control")
+        if states:
+            index = len(macros)
+            _manual(drum, **{f"MacroControls.{index}": default})
+            _fields(drum, **{f"MacroDisplayNames.{index}": "Articulation", f"MacroDefaults.{index}": default})
     branches = ET.SubElement(rack, "BranchPresets")
     inspect = cache(sample_info)
     for note in sorted(pads):
         branch = ET.SubElement(branches, "DrumBranchPreset", Id=str(len(branches)))
         try:
-            _pad(branch, note, pads[note], labels.get(note), chokes[note], macros, inspect, warnings)
+            _pad(branch, note, pads[note], labels.get(note), chokes[note], macros, switches, inspect, warnings)
         except ValueError as error:
             raise ValueError(f"Drum Rack note {note}: {error}") from error
     ET.SubElement(rack, "ReturnBranchPresets")

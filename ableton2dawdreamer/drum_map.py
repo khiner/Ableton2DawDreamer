@@ -12,10 +12,10 @@ from .runtime.sfz_files import read_sfz
 _REGION = set("""
     sample lokey hikey pitch_keycenter pitch_keytrack transpose tune offset end
     lovel hivel xfin_lovel xfin_hivel xfout_lovel xfout_hivel xf_velcurve
-    volume amplitude pan amp_veltrack loop_mode loop_start loop_end ampeg_attack ampeg_release
+    volume amplitude pan amp_veltrack loop_mode loop_start loop_end ampeg_attack ampeg_release ampeg_dynamic
     seq_length seq_position group off_by off_mode trigger output group_label region_label
     master_label global_label global_volume master_volume group_volume
-    lorand hirand locc4 hicc4 locc64 hicc64
+    lorand hirand locc4 hicc4 locc64 hicc64 sw_last sw_lokey sw_hikey sw_default sw_label
 """.split())
 _TONE = set("""
     width position polyphony note_polyphony off_time cutoff resonance fil_type
@@ -33,7 +33,7 @@ class Layer:
     position: int
     length: int
     gain: float = 1
-    play_key: int = 60
+    play_key: int | None = None
 
     @property
     def voice(self):
@@ -124,6 +124,10 @@ def _initial_cc_gain(region, defaults, warnings):
 
 
 def _settings(region, defaults, warnings):
+    dynamic = _number(region, "ampeg_dynamic", 0, 0, 1)
+    # Re-reading a constant envelope during playback has no effect.
+    if dynamic and any(re.fullmatch(r"ampeg_.*_(?:on|curve|smooth|step)?cc\d+", k) for k in region):
+        raise ValueError("Drum Rack does not support dynamically modulated amplitude envelopes")
     gain = _initial_cc_gain(region, defaults, warnings)
     for key in sorted(region.keys() - _REGION):
         if key in _TONE or re.fullmatch(
@@ -210,6 +214,32 @@ def _chokes(pads, silent, omitted, warnings):
     return {note: ids.get(memberships.get(note), 0) for note in pads}
 
 
+def _switches(pads):
+    """Collect last-note switch states for a single Live Articulation macro."""
+    names, defaults = {}, set()
+    for layer in (layer for layers in pads.values() for layer in layers):
+        r = layer.region
+        if "sw_default" in r:
+            defaults.add(_key(r["sw_default"]))
+        if "sw_last" not in r:
+            continue
+        key = _key(r["sw_last"])
+        if not _key(r.get("sw_lokey", "0")) <= key <= _key(r.get("sw_hikey", "127")):
+            raise ValueError("sw_last is outside the keyswitch range")
+        name = r.get("sw_label") or f"Switch {key}"
+        if names.setdefault(key, name) != name:
+            raise ValueError(f"conflicting labels for sw_last={key}")
+        r["sw_last"] = str(key)
+    if not names:
+        return {}, 0
+    if len(defaults) != 1 or not defaults <= names.keys():
+        raise ValueError("last-note keyswitches need one shared, playable sw_default")
+    count = len(names)
+    switches = {key: (names[key], i*128//count, (i+1)*128//count-1)
+                for i, key in enumerate(sorted(names))}
+    return switches, switches[defaults.pop()][1]
+
+
 def drum_map(sfz, asset_root):
     _, blocks = read_sfz(sfz, asset_root, drum_rack=True)
     pads, labels, defaults, warnings = defaultdict(list), {}, {}, set()
@@ -265,7 +295,10 @@ def drum_map(sfz, asset_root):
     chokes = _chokes(pads, silent, omitted, warnings)
     controls = sorted({l.pedal[0] for layers in pads.values() for l in layers if l.pedal[0]})
     macros = {cc: (i, round(127 * defaults.get(cc, 0))) for i, cc in enumerate(controls)}
-    return pads, labels, chokes, macros, warnings
+    switches = _switches(pads)
+    if switches[0]:
+        warnings.add("use the Articulation rack macro instead of SFZ keyswitch notes")
+    return pads, labels, chokes, macros, switches, warnings
 
 
 def takes(layers, warnings):

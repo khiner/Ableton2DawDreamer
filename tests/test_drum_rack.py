@@ -171,6 +171,42 @@ class DrumRackTests(unittest.TestCase):
                     write_drum_rack(self.sfz, self.rack, asset_root=self.root)
                 self.assertFalse(self.rack.exists())
 
+    def test_last_note_keyswitches_become_articulation_chains(self):
+        self.sfz.write_text('''<global> sw_lokey=48 sw_hikey=49 sw_default=49 key=38
+            <region> sample=../Soft hit.wav sw_last=C3 sw_label=Soft
+            <region> sample=../Hard.wav sw_last=49 sw_label=Hard''')
+        warnings = write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        root = read(self.rack)
+        self.assertEqual(value(root, ".//DrumGroupDevice/MacroDisplayNames.0"), "Articulation")
+        self.assertEqual(value(root, ".//DrumGroupDevice/MacroControls.0"), "64")
+        inst = root.find(".//InstrumentGroupDevice")
+        for control in ("MacroControls.0", "ChainSelector"):
+            self.assertEqual(value(inst, f"{control}/KeyMidi/NoteOrController"), "0")
+            self.assertEqual(value(inst, control), "64")
+        soft, hard = root.findall(".//InstrumentBranchPreset")
+        for chain, name, low, high in ((soft, "Soft", "0", "63"), (hard, "Hard", "64", "127")):
+            self.assertEqual(value(chain, "Name"), name)
+            self.assertEqual(value(chain, "BranchSelectorRange/Min"), low)
+            self.assertEqual(value(chain, "BranchSelectorRange/Max"), high)
+            self.assertIsNotNone(chain.find(".//MultiSamplePart"))
+        self.assertIn("use the Articulation rack macro instead of SFZ keyswitch notes", warnings)
+
+    def test_sparse_sequences_preserve_silent_steps_and_overlapping_layers(self):
+        self.sfz.write_text('''<global> key=38 ampeg_dynamic=1 seq_length=2
+            <region> sample=../Soft hit.wav xfin_lovel=1 xfin_hivel=64 seq_position=1
+            <region> sample=../Hard.wav xfout_lovel=64 xfout_hivel=127 seq_position=1''')
+        write_drum_rack(self.sfz, self.rack, asset_root=self.root)
+        root = read(self.rack)
+        midi = parse_midi(root.find(".//MidiRandom"), 120)
+        notes = apply_midi([(60, 64, i, .25) for i in range(4)], [midi], 120)
+        self.assertEqual([n[0] for n in notes], [60, 61, 60, 61])
+        parts = root.findall(".//MultiSamplePart")
+        self.assertEqual(len(parts), 2)
+        for part in parts:
+            self.assertEqual([value(part, key) for key in ("KeyRange/Min", "KeyRange/Max", "RootKey")],
+                             ["60", "60", "60"])
+        self.assertEqual(value(root, ".//MultiSampleMap/RoundRobin"), "false")
+
     def test_parallel_cycles_on_one_output(self):
         self.sfz.write_text("<control> default_path=../\n<global> key=36 loop_mode=one_shot\n" +
                             "".join(f"<region> sample={mic}.wav lovel={lo} hivel={hi} "
@@ -286,7 +322,7 @@ class DrumRackTests(unittest.TestCase):
         self.assertIn("fixed CC1 crossfade at its initial value", warnings)
 
     def test_rejects_unrepresentable_maps_before_writing(self):
-        for opcode in ("seq_length=2", "trigger=release", "off_by=-2", "lorand=0.1",
+        for opcode in ("seq_length=1 seq_position=2", "trigger=release", "off_by=-2", "lorand=0.1",
                        "loop_mode=loop_continuous loop_start=100 loop_end=40", "lovel=90 hivel=40", "locc4=20 hicc4=10",
                        "ampeg_release=-1", "ampeg_release=nan", "ampeg_release=inf",
                        "volume=nan", "volume=inf", "volume=7000", "tune=$UNDEFINED", "trigger=legato"):
