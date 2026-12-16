@@ -2,7 +2,7 @@ import("stdfaust.lib");
 level = hslider("level", 1, 0, 64, 0.000001);
 balance = hslider("balance", 0, -1, 1, 0.000001);
 width = hslider("width", 1, 0, 4, 0.000001);
-gain = level * (1-checkbox("mute"));
+gain = level * (1-checkbox("mute")) * hslider("pan_gain",1,0,1,.000001);
 inputMode = nentry("input_mode",1,0,3,1);
 selectChannels(l,r) = ba.if(inputMode>=2,r,l),ba.if((inputMode==0)|(inputMode==3),l,r);
 dc(x) = ba.if(checkbox("dc_filter"),x : fi.highpass(1,5) : fi.highpass(1,5),x);

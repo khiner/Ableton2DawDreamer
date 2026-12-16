@@ -10,7 +10,7 @@ import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
-from . import (ROOT, audio_clips, dsp_file, eq8_source, impulse, instruments, macros, midi_sidechain,
+from . import (ROOT, audio_clips, dsp_file, eq8_source, impulse, instruments, macros, midi_sidechain, modulators,
                operator_controllers, operator_oversample, physical, racks, sampler, sfizz, voice_schedule)
 from . import mix_stems as stem_export
 from .automation import (
@@ -78,10 +78,10 @@ def erosion_clocks(schedules, plan, frames_per_beat):
 
 
 def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
-           frames=None, start_beat=0, end_beat=None, mix_stems=None, stem_groups=None, sfizz_plugin=None):
+           frames=None, start_beat=0, end_beat=None, mix_stems=None, stem_groups=None, sfizz_plugin=None,
+           _capture=None):
     """Run from beat zero to preserve state, then trim every output to the requested range."""
     settings = render_settings(rate, tail, frames, start_beat, end_beat)
-    song = macros.prepare(song)
     tempo = song["tempo"]
     seconds_per_beat = 60 / tempo
     per_beat = 60 * rate / tempo
@@ -94,6 +94,15 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         frames = offset + settings["frames"]
     if stem_groups is not None and mix_stems is None:
         raise ValueError("stem groups require a mix-stem directory")
+    if _capture is None:
+        horizon = frames or max(1, round((song["end"]*seconds_per_beat + (tail or 0))*rate))
+
+        def capture(arrangement):
+            return render(arrangement, None, rate, root=root, frames=horizon, sfizz_plugin=sfizz_plugin,
+                          _capture={})
+
+        song = modulators.prepare(song, rate, horizon, capture)
+    song = macros.prepare(song)
     tracks, returns, main_strip = song["tracks"], song["returns"], song["main"]
     if mix_stems is not None:
         track_ids = [track["id"] for track in tracks]
@@ -214,7 +223,13 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             if input_gain is not None:
                 source = gate_signal(key + "-input", source, input_gain, shared)
         taps[key, "PreFxOut"] = source
+        if _capture is not None:
+            followers = [m for m in track.get("modulators", ()) if m["name"] == "Envelope Follower"]
         for i, effect in inserts[key]:
+            if _capture is not None:
+                for mod in followers:
+                    if mod["index"] <= i:
+                        _capture.setdefault(mod["id"], source)
             name = f"{key}-effect-{i}"
             if effect["kind"] == "audio_rack":
                 paths, branches = [], []
@@ -257,6 +272,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                     # Listen makes the detector audible, including its own tail.
                     end = max(end, inputs[1].end)
                 source = source._replace(end=end + effect_tail(effect, rate))
+        if _capture is not None:
+            for mod in followers:
+                _capture.setdefault(mod["id"], source)
         taps[key, "PostFxOut"] = source
         delay = delay_frames(track, rate)
         if delay:
@@ -615,6 +633,17 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
 
     master = taps[main_strip["id"], "PostMixerOut"]
     total_latency = max(s.latency for s in (master, *recorded.values()))
+    if _capture is not None:
+        # Resolve external detectors after all strips exist, even when the
+        # detector track is muted, unrouted or later in Arrangement order.
+        for mixer in mixers:
+            for mod in mixer.get("modulators", ()):
+                if route := mod.get("sidechain"):
+                    tap = route["track"], route["tap"]
+                    _capture[tap] = taps[tap]
+        for signal in _capture.values():
+            signal.processor.record = True
+            total_latency = max(total_latency, signal.latency)
     if frames is None:
         end = max(music_end, master.end) if tail is None else music_end + tail
         frames = max(1, round(end * rate))
@@ -629,6 +658,10 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         raise RuntimeError("DawDreamer could not load the arrangement graph")
     if not engine.render(render_frames / rate):
         raise RuntimeError("DawDreamer render failed")
+
+    if _capture is not None:
+        return {key: signal.processor.get_audio()[:, signal.latency:signal.latency + frames]
+                for key, signal in _capture.items()}
 
     def write(path, samples, latency, format=None):
         window = samples[:, latency + offset:latency + frames]

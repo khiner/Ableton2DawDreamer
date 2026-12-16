@@ -60,6 +60,8 @@ def read_rack(device, parent, lanes, read_chain, enabled):
             if muted:
                 item["level"] = 0
             elif controls:
+                if modulation := lanes.modulation.get(mixer):
+                    item["modulation"] = modulation
                 for key, points in controls.items():
                     if key in ("activator", "activator_range"):
                         item[key] = points

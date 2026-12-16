@@ -18,6 +18,10 @@ FAUST_DISCRETE_EFFECTS = LATENCY_ALIGNED_AUTOMATION | {
 MIXER_ENVELOPE_FLOOR_DB = -69.9999
 
 
+class ModulationLane(list):
+    """Control samples already interpolated on the modulator clock."""
+
+
 def erosion_strides(frames, values):
     # A frequency sweep advances by 0.1% of the log knob range per
     # update, with at least 200 samples between updates.
@@ -336,6 +340,27 @@ def chain_slew(curve, frames, rate, *, level=False):
     return delayed
 
 
+def _utility_pan(automation, frames_per_beat, processor, params):
+    """Ramp the combined left and right gains between modulation updates."""
+    beats, balance = np.asarray(automation["balance"]).T
+    level = automation.get("level")
+    gain, label = 1, "pan_gain"
+    if isinstance(level, ModulationLane):
+        times, values = np.asarray(level).T
+        grid = np.union1d(beats, times)
+        balance = np.interp(grid, beats, balance)
+        gain = np.interp(grid, times, values)
+        beats, label = grid, "level"
+    frames = beats*frames_per_beat
+    positions = np.arange(math.ceil(frames[-1])+1)
+    angle = (balance+1)*(np.pi/4)
+    left = np.interp(positions, frames, gain*np.cos(angle))
+    right = np.interp(positions, frames, gain*np.sin(angle))
+    for key, curve in ((label, np.hypot(left, right)), ("balance", np.arctan2(right, left)*(4/np.pi)-1)):
+        if not processor.set_automation(params[key]["name"], curve.astype(np.float32)):
+            raise ValueError(f"failed to automate Utility {key}")
+
+
 def automate(processor, name, kind, params, automation, *, tempo, rate, sample_rate,
              bend=None, drift_controllers=None, frame_offset=0, output_offset=0):
     if not automation:
@@ -344,7 +369,12 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
     chain = kind == "chain_mixer"
     filter_delay = kind.startswith("filter_delay")
     family = kind.removesuffix("_sidechain").removesuffix("_hq").removesuffix("_multi")
+    modulated_pan = kind == "utility" and isinstance(automation.get("balance"), ModulationLane)
+    if modulated_pan:
+        _utility_pan(automation, 60*sample_rate/tempo, processor, params)
     for key, points in automation.items():
+        if modulated_pan and key in ("level", "balance") and isinstance(points, ModulationLane):
+            continue
         param = params.get(key)
         pan = (chain or kind == "mixer") and key in PAN_OUTPUTS
         if param is None and not pan:
@@ -407,11 +437,13 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
                                       sample_rate if operator or chain else None, chain)
             if chain:
                 curve = chain_slew(curve, frames, sample_rate, level=True)
+        elif kind == "utility" and key == "level" and isinstance(points, ModulationLane):
+            curve = np.interp(positions, frames, values)
         elif kind == "utility" and key in ("level", "balance"):
-            width = round(.002 * sample_rate)
             knobs = [parameters.utility_travel(v) for v in values] if key == "level" else values
             curve = np.interp(positions, frames, knobs)
-            # Match the centered four-millisecond sweep through the knob range.
+            # Live applies this four-millisecond sweep to Arrangement edits.
+            width = round(.002 * sample_rate)
             curve = smooth_lane(np.pad(curve, (2, width), mode="edge"), width)
             if key == "level":
                 curve = np.where(curve < .5, parameters.UTILITY_KNEE*(2*curve)**parameters.UTILITY_POWER,

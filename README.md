@@ -33,6 +33,7 @@ Portable export writes the arrangement and asset references without copying samp
 | Category | Devices |
 | --- | --- |
 | MIDI effects | Pitch, Velocity, Scale, Chord, Note Length, Random, Arpeggiator, Note Echo |
+| Modulators | LFO, Shaper, Envelope Follower, Expression Control, Envelope MIDI, Shaper MIDI |
 | Instruments | Analog, Collision, Electric, Operator, Drift, Simpler, Sampler, Drum Sampler, Impulse, [stereo sfizz VST3](#sfizz) |
 | Racks | Instrument Rack, Drum Rack, Audio Effect Rack |
 | Audio effects | Utility, EQ Eight, EQ Three, Channel EQ, Auto Filter, Auto Pan-Tremolo, Delay, Filter Delay, Chorus-Ensemble, Phaser-Flanger, Shifter, Reverb, Resonators, Corpus, Compressor, Glue Compressor, Gate, Limiter, Redux, Saturator, Overdrive, Pedal, Drum Buss, Dynamic Tube, Erosion |
@@ -54,6 +55,12 @@ Device support depends on the saved controls. Turn off **Legacy Mode** in Operat
 **Instrument Rack** supports parallel chains and key and velocity zones with fades. **Drum Rack** supports pad receive and play notes, All Notes, choke groups and internal returns. Chains can contain supported MIDI effects, an instrument or nested rack, and audio effects.
 
 You can automate chain level, pan and **Chain Activator**. In Instrument and Audio Effect Racks, the **Chain Selector** also supports automation and zone crossfades. A hard switch lets held notes and effect tails finish. Use the activator to mute a chain's output. Fast volume and pan sweeps can still differ slightly from Live.
+
+**Modulators** can target rack macros and supported automation controls across tracks. **Remote** sets the target within its mapped range. **Mod** adds to the saved value or automation. Place Expression Control, Envelope MIDI and Shaper MIDI before the instrument. Place LFO, Shaper and Envelope Follower in the audio chain.
+
+Envelope Follower can blend its insert signal with another track’s Pre FX, Post FX or Post Mixer output. It takes an extra render pass, with additional passes for chained detectors. Feedback is approximated with four passes and can differ from Live, especially when the loop is unstable.
+
+Free-running oscillators start at their saved phase. Random shapes repeat with the same conversion seed. Live can start at a different phase or draw different values. Synced oscillators may also differ briefly at startup, especially with Smooth enabled. The renderer holds the last modulation value during automatic tails. Use an explicit tail to keep modulation running.
 
 **Rack macros** retain names, values, automation, variations, and links across nested racks. In `arrangement.json`, edit the rack’s `macros` or a destination’s `macro_links`. The renderer rebuilds linked settings and envelopes on each run. Inverted ranges, switches and supported menus work, including Utility’s channel selector and Pedal’s type. A knob marked `unsupported` must stay at its saved value. Filter algorithm changes remain unsupported.
 

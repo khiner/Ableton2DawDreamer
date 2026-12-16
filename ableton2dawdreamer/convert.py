@@ -17,7 +17,7 @@ import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 
-from . import macros, racks, resonators
+from . import macros, modulators, racks, resonators
 from .runtime.racks import instruments as rack_instruments, post_fx, strips as rack_strips
 from .audio_clips import append_audio_clip
 from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, parse_effect
@@ -90,8 +90,10 @@ def clip_segments(bounds, loop):
         position = loop["loop_start"]
 
 
-def clip_controller_lanes(track, clip, *, sfizz=False, sampler=False):
+def clip_controller_lanes(track, clip, *, sfizz=False, sampler=False, expression=False):
     indexes = {index: label for label, (index, *_) in CLIP_CONTROLLERS.items()}
+    if expression:
+        indexes.update({13: "cc11", 66: "cc64", 76: "cc74"})
     if sampler:
         indexes[6] = "cc4"
     if sfizz:
@@ -141,7 +143,16 @@ def add_controller_lanes(item, track, clip, *, midi_key_source=False):
     if "sfizz" in kinds and any(value(clip, field, "-1") != "-1"
                                 for field in ("BankSelectCoarse", "BankSelectFine", "ProgramChange")):
         raise ValueError("sfizz clip MIDI bank and program changes are unsupported")
-    lanes = clip_controller_lanes(track, clip, sfizz=kinds == {"sfizz"}, sampler="sampler" in kinds)
+    expression = any(mod["name"] == "Expression Control" for strip in rack_strips(item)
+                     for mod in strip.get("modulators", ()))
+    lanes = clip_controller_lanes(track, clip, sfizz=kinds == {"sfizz"}, sampler="sampler" in kinds,
+                                  expression=expression)
+    if expression:
+        for key, points in lanes.items():
+            controller = "cc1" if key == "opHostModWheel" else key
+            _append_controller_lane(item.setdefault("expression_controls", {}), controller, points)
+        if kinds != {"sfizz"}:
+            lanes = {k: lane for k, lane in lanes.items() if k in CLIP_CONTROLLERS or k == "cc4"}
     if midi_key_source and PITCH_BEND in lanes:
         _append_controller_lane(item.setdefault("midi_controllers", {}), "bend", lanes[PITCH_BEND])
     if not lanes:
@@ -149,6 +160,8 @@ def add_controller_lanes(item, track, clip, *, midi_key_source=False):
     if not patches and not (midi_key_source and lanes.keys() <= {PITCH_BEND}):
         raise ValueError("clip MIDI controllers require a supported instrument")
     for patch in patches:
+        if expression and patch["kind"] not in ("sampler", "sfizz", "operator_fm", "drift", *STRIKE_CONTROLLERS):
+            continue
         bind_controller_lanes(patch, lanes)
 
 
@@ -364,13 +377,21 @@ def device_owners(track):
             yield from device.iterfind(".//MixerDevice")
 
 
-def automation(track):
+def automation(track, mappings=None):
     """Bind arrangement envelopes by their saved automation target IDs."""
     targets = {}
     fields = {}
     note_echo_targets = set()
     lanes = macros.Automation()
+    mappings = mappings or modulators.Mappings(())
     for owner in [*track.findall(MIXER), *track.findall(SEND_HOLDERS), *device_owners(track)]:
+        if owner in mappings.sources:
+            name = mappings.sources[owner]["name"]
+            for param in owner.findall("ParameterList/ParameterList/*"):
+                target = param.find("Timeable/AutomationTarget")
+                key = value(param, "Name")
+                if target is not None and key in modulators.AUTOMATABLE.get(name, ()):
+                    targets[target.get("Id")] = owner, key, "FloatEvent"
         if is_stock_note_echo(owner):
             device_targets = owner.findall("On/AutomationTarget")
             if value(owner, "On", "true") == "true":
@@ -412,6 +433,7 @@ def automation(track):
         if control in owner_lanes:
             raise ValueError(f"duplicate automation for {label}")
         owner_lanes[control] = points
+    mappings.bind(fields, lanes)
     for device in track.findall(DEVICES + "*"):
         if device.tag in racks.RACKS:
             macros.resolve(device, fields, lanes)
@@ -443,7 +465,9 @@ def read_sends(track, returns, lanes, pre, item, errors):
         points = lanes.get(holder, {}).get("level")
         if points is not None and any(not 0 <= point[1] <= 1 for point in points):
             raise ValueError("invalid automated send level")
-        if (max(point[1] for point in points) if points is not None else gain) <= .000316228:
+        if modulation := lanes.modulation.get(holder):
+            item.setdefault("send_modulation", {})[key] = modulation["level"]
+        elif (max(point[1] for point in points) if points is not None else gain) <= .000316228:
             continue
         if points is not None:
             item.setdefault("send_automation", {})[key] = points
@@ -479,6 +503,10 @@ def read_mixer(track, name, lanes):
         controls.pop("level", None)
     for key in (("pan",) if split else ("left", "right")):
         controls.pop(key, None)
+    if modulation := lanes.modulation.get(mixer):
+        if not modulation.keys() <= controls.keys():
+            raise ValueError("modulation of an inactive mixer control")
+        item["modulation"] = modulation
     if controls:
         item["automation"] = controls
     if track.find("TrackDelay/Value") is not None and (delay := number(track, "TrackDelay/Value")):
@@ -506,6 +534,15 @@ def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, gl
         before_instrument = is_midi and "instrument" not in item
         destination = "instrument" if before_instrument else "effects"
         try:
+            if modulator := modulators.stock_name(device):
+                if (modulator in modulators.MIDI) != before_instrument:
+                    raise ValueError(f"unsupported {modulator} device order")
+                if source := lanes.sources.get(device):
+                    source["index"] = len(item["midi" if before_instrument else "effects"])
+                    if device_lanes:
+                        source["automation"] = device_lanes
+                    item.setdefault("modulators", []).append(source)
+                continue
             if device.tag in racks.RACKS:
                 audio = device.tag == "AudioEffectGroupDevice"
                 if audio == before_instrument:
@@ -538,6 +575,8 @@ def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, gl
                 item[destination].append(parsed)
             if device.tag != "InstrumentImpulse" and lanes.links.get(device):
                 parsed["macro_links"] = lanes.links[device]
+            if modulation := lanes.modulation.get(device):
+                parsed["modulation"] = modulation
             parsed.update(name=label, enabled=enabled)
             if device_lanes:
                 parsed["automation"] = device_lanes
@@ -617,10 +656,18 @@ def parse(path, *, asset_root=None, seed=0):
     global_groove = float(value(main, MIXER + "/GlobalGrooveAmount", "0"))
     grooves = groove_pool(live, global_groove)
     tracks = list(saved_tracks)
+    try:
+        mappings = modulators.Mappings((dev for track in [*tracks, main] for dev in device_owners(track)), seed)
+    except ValueError as error:
+        raise ConversionError(str(error)) from error
     detector_ids, midi_key_sources = set(), set()
     track_names = {t.get("Id"): value(t, "Name/EffectiveName", t.tag) for t in tracks}
     audio_track_ids = {"MidiTrack" + t.get("Id", ""): t.tag + t.get("Id", "")
                        for t in tracks if t.tag in ("AudioTrack", "GroupTrack")}
+    for modulator in mappings.sources.values():
+        if tap := modulator.get("sidechain"):
+            detector_ids.add(tap["track"].removeprefix("MidiTrack"))
+            tap["track"] = audio_track_ids.get(tap["track"], tap["track"])
     destinations = set()
     collect_sidechains(main, detector_ids, midi_key_sources)
     for track in tracks:
@@ -663,7 +710,7 @@ def parse(path, *, asset_root=None, seed=0):
                     clips[clip] = (start, end)
             # Only a saved mute requires reading activator automation before pruning empty tracks.
             muted = value(track, MIXER + "/Speaker", "true") == "false"
-            lanes = automation(track) if muted else None
+            lanes = automation(track, mappings) if muted else None
             if muted and "speaker" in lanes.get(track.find(MIXER), {}):
                 muted = False
             detector_source = track.get("Id") in detector_ids
@@ -688,12 +735,13 @@ def parse(path, *, asset_root=None, seed=0):
                         raise ValueError("routed audio destination requires input monitoring")
                     bus = True
                     clips.clear()  # Live plays the monitored input instead of the Arrangement.
-            if kind and not (bus or clips or detector_source or midi_key_source):
+            if kind and not (bus or clips or detector_source or midi_key_source
+                             or any(device in mappings.sources for device in device_owners(track))):
                 continue
             if track.tag == "ReturnTrack" and track.get("Id") not in active_returns:
                 continue
             if lanes is None:
-                lanes = automation(track)
+                lanes = automation(track, mappings)
             if track is not main and not (audible or midi_key_source or bus):
                 continue
             if not kind and not bus and track.tag not in ("MainTrack", "MasterTrack", "ReturnTrack"):
@@ -780,6 +828,8 @@ def parse(path, *, asset_root=None, seed=0):
     if errors:
         raise ConversionError("\n".join(errors))
     try:
+        if mappings.sources:
+            mappings.check(song)
         routing_plan(song)
     except ValueError as error:
         raise ConversionError(str(error)) from error
@@ -883,7 +933,7 @@ def convert(source, output, *, asset_root=None, seed=0):
 def add_source_options(parser):
     parser.add_argument("set", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--seed", type=int, default=0, help="seed for MIDI clip randomness")
+    parser.add_argument("--seed", type=int, default=0, help="seed for MIDI clip and Modulator randomness")
 
 
 def main():
