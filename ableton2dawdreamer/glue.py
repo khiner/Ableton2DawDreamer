@@ -30,7 +30,8 @@ def parse_effect(dev, tempo, *, automation=None):
     controls = read_controls(dev, PARAMETERS)
     route = value(dev, "SideChain/RoutedInput/Routable/Target")
     switches = (automation or {}).get("detector_external", ())
-    may_use_key = controls["detector_external"] or any(point[1] for point in switches)
+    mapped = value(dev, "SideChain/OnOff/KeyMidi/Channel", "") == "16"
+    may_use_key = mapped or controls["detector_external"] or any(point[1] for point in switches)
     source = sidechain_source(dev) if may_use_key and route != "AudioIn/None" else None
     controls["listen"] = flag(dev, "SideChainListen")
     kind = "glue" + ("_sc" if source else "") + ("_os" if oversample else "")

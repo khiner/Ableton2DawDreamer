@@ -145,7 +145,7 @@ def oscillator_controls(osc, index, tempo, automation=()):
     return controls
 
 
-def parse_operator_fm(device, tempo=120, automation=()):
+def parse_operator_fm(device, tempo=120, automation=(), *, links=None):
     settings = global_controls(device, tempo)
     settings["opVolume"] = number(device, "Globals/Volume", 0, 64)
     for index in range(4):
@@ -167,6 +167,8 @@ def parse_operator_fm(device, tempo=120, automation=()):
             seconds += settings[f"opAttack{index}"] + settings[f"opDecay{index}"]
         velocity_time = settings[f"opVelocityTime{index}"]
         tails.append(seconds * 2 ** max(0, 8*.55*velocity_time, -8*.45*velocity_time))
+    # A later variation or controller take can reach either mapped filter endpoint.
+    links = links or {}
     polyphony = operator_polyphony(device)
     return dict(
         kind="operator_fm",
@@ -174,7 +176,8 @@ def parse_operator_fm(device, tempo=120, automation=()):
         controls=settings,
         release_seconds=max(tails, default=0) * time_scale,
         filter_tail_seconds=filter_tail_seconds(settings | {
-            control: select([settings[control], *(point[1] for point in automation[control])])
+            control: select([settings[control], *(point[1] for point in automation[control]),
+                             *links.get(control, {}).get("range", ())])
             for control, select in (("opCutoff", min), ("opResonance", max))
             if control in settings and control in automation
         }),

@@ -10,7 +10,7 @@ import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
-from . import (ROOT, audio_clips, dsp_file, eq8_source, impulse, instruments, midi_sidechain,
+from . import (ROOT, audio_clips, dsp_file, eq8_source, impulse, instruments, macros, midi_sidechain,
                operator_controllers, operator_oversample, physical, racks, sampler, sfizz, voice_schedule)
 from . import mix_stems as stem_export
 from .automation import (
@@ -81,6 +81,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
            frames=None, start_beat=0, end_beat=None, mix_stems=None, stem_groups=None, sfizz_plugin=None):
     """Run from beat zero to preserve state, then trim every output to the requested range."""
     settings = render_settings(rate, tail, frames, start_beat, end_beat)
+    song = macros.prepare(song)
     tempo = song["tempo"]
     seconds_per_beat = 60 / tempo
     per_beat = 60 * rate / tempo

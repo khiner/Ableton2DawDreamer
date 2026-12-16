@@ -306,9 +306,19 @@ AUTOMATION_FIELDS = {
     "MixerDevice": {"Volume": "level", "Panorama": "pan", "Speaker": ("activator", "BoolEvent")},
     "Mixer": {"Volume": "level", "Pan": "pan", "Speaker": ("speaker", "BoolEvent"),
               "SplitStereoPanL": "left", "SplitStereoPanR": "right"},
-    "StereoGain": {"Gain": "level", "Balance": "balance", "StereoWidth": "width"},
-    "Reverb": {"FreezeOn": ("freeze", "BoolEvent")},
-    "AutoFilter2": {"Filter_Frequency": "hz", "Filter_Resonance": "resonance"},
+    "StereoGain": {"Gain": "level", "Balance": "balance", "StereoWidth": "width",
+                   "ChannelMode": ("input_mode", "EnumEvent"), "Mono": ("mono", "BoolEvent"),
+                   "PhaseInvertL": ("invert_l", "BoolEvent"), "PhaseInvertR": ("invert_r", "BoolEvent"),
+                   "Mute": ("mute", "BoolEvent"), "BassMono": ("bass_mono", "BoolEvent"),
+                   "BassMonoFrequency": "bass_hz", "DcFilter": ("dc_filter", "BoolEvent")},
+    "Reverb": {"FreezeOn": ("freeze", "BoolEvent"), "MixDirect": "wet"},
+    "Chorus2": {"Mode": ("mode", "EnumEvent"), "Amount": "amount", "Width": "width", "Rate": "rate",
+                "Warmth": "warmth", "DryWet": "wet", "OutputGain": "output"},
+    "Saturator": {"PreDrive": "drive_db", "PostDrive": "output_db", "DryWet": "mix"},
+    "Overdrive": {"Drive": "drive", "Tone": "tone", "DryWet": "mix", "PreserveDynamics": "dynamics"},
+    "Limiter": {"Gain": "gain_db", "Ceiling": "ceiling_db", "LinkAmount": "link"},
+    "AutoFilter2": {"Filter_Frequency": "hz", "Filter_Resonance": "resonance", "Filter_Drive": "drive",
+                    "Filter_Morph": "morph", "Output": "output", "DryWet": "mix", "SoftClipOn": ("clip", "BoolEvent")},
     "ChannelEq": {"MidFrequency": "hz", "LowShelfGain": "low", "MidGain": "mid",
                   "HighShelfGain": "high", "Gain": "level", "HighpassOn": ("highpass", "BoolEvent")},
     "Operator": {"Globals/Volume": "opVolume", "Globals/Panorama": "opPan",
@@ -359,7 +369,7 @@ def automation(track):
     targets = {}
     fields = {}
     note_echo_targets = set()
-    lanes = {}
+    lanes = macros.Automation()
     for owner in [*track.findall(MIXER), *track.findall(SEND_HOLDERS), *device_owners(track)]:
         if is_stock_note_echo(owner):
             device_targets = owner.findall("On/AutomationTarget")
@@ -405,12 +415,9 @@ def automation(track):
     for device in track.findall(DEVICES + "*"):
         if device.tag in racks.RACKS:
             macros.resolve(device, fields, lanes)
-    # Direct and macro-driven Operator feedback both use percent in Live.
-    for operator in track.iter("Operator"):
-        for key, points in lanes.get(operator, {}).items():
-            if key.startswith("opFeedback"):
-                for point in points:
-                    point[1] /= 100
+    for device, controls in lanes.items():
+        for key, points in controls.items():
+            macros.normalize(device.tag, key, points)
     return lanes
 
 
@@ -513,20 +520,24 @@ def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, gl
             elif not before_instrument:
                 raise ValueError(f"unsupported {device.tag} or device order")
             elif device.tag == "InstrumentImpulse":
-                parsed = racks.impulse(device, item, path, device_lanes or {})
+                parsed = racks.impulse(device, item, path, device_lanes or {}, lanes.links.get(device, {}))
                 device_lanes = None  # Each pad owns its strike automation.
             elif (parsed := parse_midi(device, tempo, global_groove=global_groove)) is not None:
                 destination = "midi"
             else:
-                parsed = (parse_operator_fm(device, tempo, lanes.get(device, ()))
+                parsed = (parse_operator_fm(device, tempo, device_lanes or {}, links=lanes.links.get(device))
                           if device.tag == "Operator" and (clip_envelopes or device in lanes)
                           else parse_instrument(device, path, tempo, asset_root=asset_root))
                 if parsed is None:
                     raise ValueError(f"unsupported {device.tag} or device order")
+            if device.tag == "StereoGain" and device_lanes and "bass_mono" in device_lanes:
+                parsed["controls"]["bass_hz"] = number(device, "BassMonoFrequency", 50, 500)
             if destination == "instrument":
                 item["instrument"] = parsed
             else:
                 item[destination].append(parsed)
+            if device.tag != "InstrumentImpulse" and lanes.links.get(device):
+                parsed["macro_links"] = lanes.links[device]
             parsed.update(name=label, enabled=enabled)
             if device_lanes:
                 parsed["automation"] = device_lanes

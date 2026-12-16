@@ -2,9 +2,10 @@
 
 import math
 
+from .runtime.parameters import DELAY_SIXTEENTHS
+
 SYNC_BEATS = (32, 24, 16, 12, 8, 6, 4, 3, 2, 1.5, 4/3, 1.25, 1,
               .75, 2/3, .5, 1/3, .25, 1/6, .125, 1/12, .0625)
-DELAY_SIXTEENTHS = (1, 2, 3, 4, 5, 6, 8, 16)
 
 
 def value(node, path, default=None):

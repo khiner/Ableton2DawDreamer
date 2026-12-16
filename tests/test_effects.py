@@ -112,6 +112,15 @@ class EffectTests(unittest.TestCase):
                 self.assertGreater(np.abs(wet[1:]).max(), .001)
                 self.assertLess(np.abs(wet[-480:]).max(), .001)
 
+    def test_chorus_tail_covers_automated_mode_depth_and_warmth(self):
+        initial = dict(wet=0, mode=0, amount=0, warmth=0)
+        final = dict(wet=1, mode=2, amount=1, warmth=.5)
+        lanes = {key: [[0, start], [1, final[key]]] for key, start in initial.items()}
+        for rate in RATES:
+            moving = effect_tail(dict(kind="chorus_ensemble", controls=initial, automation=lanes), rate)
+            self.assertEqual(moving, effect_tail(dict(kind="chorus_ensemble", controls=final), rate))
+            self.assertGreater(moving, .3)
+
     def test_flanger_has_direct_and_delayed_components(self):
         rate = 48000
         dry = impulse(rate, .4, -.1)

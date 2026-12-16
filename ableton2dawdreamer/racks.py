@@ -23,6 +23,8 @@ def read_rack(device, parent, lanes, read_chain, enabled):
         return rack
     audio = kind == "audio_rack"
     owner = f'{parent["id"]}-effect-{len(parent["effects"])}' if audio else parent["id"]
+    if group := lanes.groups.get(device):
+        rack.update(rack_id=owner, **group)
     if kind != "drum_rack":
         rack["selector"] = number(device, "ChainSelector", 0, 127)
         if value(device, "ChainSelector/KeyMidi/Channel", "") == "16":
@@ -53,6 +55,8 @@ def read_rack(device, parent, lanes, read_chain, enabled):
                 raise ValueError(f"{name}: unsupported rack output routing")
             item = dict(id=f"{owner}-{role}-{i}", name=name, effects=[], level=number(mixer, "Volume", 0, 64),
                         pan=number(mixer, "Panorama", -1, 1))
+            if links := lanes.links.get(mixer):
+                item["macro_links"] = links
             if muted:
                 item["level"] = 0
             elif controls:
@@ -92,7 +96,7 @@ PAD_LANES = {"StartStart": "start", "StartTune": "pitch", "StartStretch": "stret
              "VolumeVolume": "volume", "VolumePan": "pan"}
 
 
-def impulse(device, parent, path, automation):
+def impulse(device, parent, path, automation, links):
     """Treat Impulse as eight fixed drum pads, including the linked hi-hat pair."""
     solo = {i for i in range(len(PAD_KEYS)) if flag(device, f"VolumeSolo.{i}")}
     linked = flag(device, "LinkVoices7and8")
@@ -131,6 +135,8 @@ def impulse(device, parent, path, automation):
         name = value(device, f"TabTitle.{i}", "") or f"Pad {i+1}"
         patch = dict(kind="impulse_slot", enabled=True, sample=sample, start=first, end=last, controls=controls)
         lanes = {key: automation[f"{key}.{i}"] for key in PAD_LANES.values() if f"{key}.{i}" in automation}
+        if mapped := {key: links[f"{key}.{i}"] for key in PAD_LANES.values() if f"{key}.{i}" in links}:
+            patch["macro_links"] = mapped
         if lanes:
             patch["automation"] = lanes
         chains.append(dict(id=f'{parent["id"]}-pad-{i}', name=name, instrument=patch, midi=[], effects=[],

@@ -1,4 +1,5 @@
 """Instrument, Drum and Audio Effect Rack routing and automation."""
+import json
 import math
 from pathlib import Path
 import shutil
@@ -12,6 +13,7 @@ from ableton2dawdreamer.convert import ConversionError, automation, convert, par
 from ableton2dawdreamer.portable import encode_assets, resolve_assets
 from ableton2dawdreamer.runtime.automation import activator_curve, selector_curves
 from ableton2dawdreamer.runtime.instruments import mono_control_buffer
+from ableton2dawdreamer.runtime.macros import mapped, prepare
 from ableton2dawdreamer.runtime.racks import branches, selector_gain
 from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
@@ -215,6 +217,54 @@ class RackAutomation(unittest.TestCase):
             gain = .125 * .25**.504 * math.sin(math.pi/2 * 65/128)
             expected = gain * math.sqrt(2) * np.array([math.cos(angle), math.sin(angle)])
             np.testing.assert_allclose(audio[round(rate*1.26)], expected, atol=.0001)
+
+    def test_variation_and_menu_in_moved_project(self):
+        utility = read(FIXTURES / "devices/Utility.als").find(".//StereoGain")
+        inner = rack((1, [utility]))
+        outer = rack((1, [inner]))
+        tree, _ = make_set(outer)
+        field(outer, "MacroDisplayNames.15", "Channels")
+        field(outer, "MacroControls.15/KeyMidi/Channel", 1)
+        field(outer, "MacroControls.15/KeyMidi/NoteOrController", 4)
+        field(outer, "MacroControls.1/Manual", 127)
+        field(inner, "MacroControls.0/Manual", 0)
+        bind(inner, "MacroControls.0", 15, 127, 0)
+        bind(utility, "ChannelMode", 0, 0, 2)
+        bind(outer.find("Branches/*/MixerDevice"), "Volume", 1, 0, 1)
+        snap = "MacroVariations/MacroSnapshots/MacroSnapshot/"
+        for key, val in {"SnapshotName": "Left", "MacroHasValue.15": True, "MacroValues.15": 127,
+                         "MacroHasValue.1": False, "MacroValues.1": 0}.items():
+            field(outer, snap+key, val)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder / "source").mkdir()
+        sf.write(folder / "source/Signal.wav", np.tile([.125, .25], (120000, 1)), 48000, subtype="FLOAT")
+        project, song = moved_project(folder, tree)
+        group = song["tracks"][0]["effects"][0]
+        knob = group["macros"]["16"]
+        self.assertEqual(knob["name"], "Channels")
+        self.assertEqual(knob["cc"], dict(channel=2, number=4, range=[0, 127]))
+        self.assertEqual(group["variations"][0]["values"], {"16": 127})
+        left, right, stereo = [.075, .075], [.15, .15], [.075, .15]
+        for variation, expected in [(None, [right, stereo, stereo, left]), ("Left", [left]*4)]:
+            group["variation"] = variation
+            (project / "arrangement.json").write_text(json.dumps(song))
+            for rate in (44100, 48000):
+                path = folder / "mix.wav"
+                render_cli(project, path, rate, "--tail", "0", cwd=folder)
+                frames = ((np.arange(4)+.5)*60*rate/song["tempo"]).astype(int)
+                np.testing.assert_allclose(sf.read(path)[0][frames], expected, atol=1e-6)
+        group["variation"] = "Missing"
+        with self.assertRaisesRegex(ValueError, "variation"):
+            prepare(song)
+        del group["variation"], knob["automation"]
+        knob["value"] = 128
+        with self.assertRaisesRegex(ValueError, "outside"):
+            prepare(song)
+
+    def test_inverted_menu_crossings_and_jumps(self):
+        link = dict(device="Pedal", enum=True, range=[2, 0])
+        self.assertEqual(mapped(link, "type", [[0, 0], [4, 127], [4, 0]]),
+                         [[0, 2], [1, 1], [3, 0], [4, 2]])
 
     def test_static_macro_and_conflicting_or_unknown_targets(self):
         group = rack((1, []))

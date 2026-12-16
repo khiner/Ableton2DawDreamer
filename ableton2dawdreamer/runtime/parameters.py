@@ -3,6 +3,14 @@
 from bisect import bisect_left, bisect_right
 import math
 
+DELAY_SIXTEENTHS = (1, 2, 3, 4, 5, 6, 8, 16)
+
+
+def division_ms(tempo, division):
+    if not 0 <= division < len(DELAY_SIXTEENTHS) or division != int(division):
+        raise ValueError(f"invalid Filter Delay division {division}")
+    return 15000 / tempo * DELAY_SIXTEENTHS[int(division)]
+
 
 # The importer addresses XML tags and the renderer addresses DSP names.
 LOG_CONTROLS = {

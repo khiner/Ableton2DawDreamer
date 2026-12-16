@@ -12,6 +12,7 @@ from .racks import selector_levels
 
 LATENCY_ALIGNED_AUTOMATION = {"corpus", "drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion"}
 FAUST_DISCRETE_EFFECTS = LATENCY_ALIGNED_AUTOMATION | {
+    "utility", "chorus_ensemble", "auto_filter", "auto_filter_sidechain",
     "glue", "glue_sc", "glue_os", "glue_sc_os", "pedal", "pedal_hq", "resonators",
 }
 MIXER_ENVELOPE_FLOOR_DB = -69.9999
@@ -419,6 +420,8 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
             # Input Trim shares Live's send-fader taper but bottoms out at −70 dB.
             curve = np.maximum(param["min"], mixer_level_curve(frames, values, positions, True))
         elif ((kind, key) in {("channel_eq", "highpass"), ("delay", "freeze"), ("reverb", "freeze")}
+              or (kind == "chorus_ensemble" and key == "mode")
+              or (kind == "utility" and key == "input_mode")
               or (filter_delay and key.startswith("sync_division"))
               or (kind in FAUST_DISCRETE_EFFECTS and param["isDiscrete"])):
             curve = values[np.maximum(0, np.searchsorted(frames, positions, side="right") - 1)]

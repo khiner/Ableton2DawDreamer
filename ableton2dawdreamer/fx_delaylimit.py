@@ -2,6 +2,7 @@
 
 from functools import partial
 
+from .runtime.parameters import division_ms
 from .live_xml import DELAY_SIXTEENTHS, checked_tempo, flag, integer, number, require
 
 
@@ -14,10 +15,6 @@ def limiter(dev, tempo):
         gain_db=number(dev, "Gain", -24, 24), ceiling_db=number(dev, "Ceiling", -24, 0),
         release_ms=number(dev, "Release", 0.01, 3000.001),
     ))
-
-
-def _sixteenth_milliseconds(tempo, division):
-    return 15000 / tempo * DELAY_SIXTEENTHS[division]
 
 
 def filter_delay(dev, tempo):
@@ -34,7 +31,7 @@ def filter_delay(dev, tempo):
             division = f"BeatDelayEnum{tap}"
             index = integer(dev, division, len(DELAY_SIXTEENTHS) - 1)
             offset = read(f"BeatDelayOffset{tap}", -0.5, 0.5)
-            milliseconds = _sixteenth_milliseconds(tempo, index) * (1 + offset)
+            milliseconds = division_ms(tempo, index) * (1 + offset)
             if not 1 <= milliseconds <= 5000:
                 raise ValueError(f"FilterDelay/{division} resolves to {milliseconds:g} ms (requires 1 to 5000)")
         else:
@@ -79,7 +76,7 @@ def filter_delay_automation(dev, effect, tempo):
         def duration(index):
             if not 0 <= index < len(DELAY_SIXTEENTHS) or index != int(index):
                 raise ValueError(f"invalid FilterDelay/BeatDelayEnum{tap} value {index:g}")
-            return min(10000, _sixteenth_milliseconds(tempo, int(index)))
+            return min(10000, division_ms(tempo, int(index)))
 
         controls[division] = duration(integer(dev, f"BeatDelayEnum{tap}", len(DELAY_SIXTEENTHS) - 1))
         controls[offset] = number(dev, f"BeatDelayOffset{tap}", -.5, .5)

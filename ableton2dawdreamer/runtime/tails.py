@@ -303,7 +303,7 @@ def effect_tail(effect, rate):
                       for mode in {1, 2, 3, 4, 5, 6} for gain in (-db, db))
         return frames / rate
     if kind == "overdrive":
-        if not c["mix"]:
+        if not any(values("mix", 1)):
             return 0.0
         center = c.get("center_hz", 1000)
         edge = 2 ** (c.get("octaves", 2) / 2)
@@ -314,7 +314,7 @@ def effect_tail(effect, rate):
         color = sum(_one_pole_frames(rate, hz) for hz in (14.4, .007255 * rate))
         return (2 + band + color) / rate
     if kind == "saturator":
-        if not c.get("mix", 1):
+        if not any(values("mix", 1)):
             return 0.0
         frames = 2 * _one_pole_frames(rate, 7.02) if c.get("curve") == 7 else 0
         if c.get("dc"):
@@ -405,12 +405,16 @@ def effect_tail(effect, rate):
         suffixes = ("",) if kind == "filter_delay" else ("_1", "_2", "_3")
         return max(tap_tail(suffix) for suffix in suffixes)
     if kind in {"eq8_os", "eq8", "eq_three", "auto_filter", "auto_filter_sidechain", "channel_eq", "redux", "utility"}:
+        if kind == "utility":
+            c = dict(c, bass_mono=any(values("bass_mono")), dc_filter=any(values("dc_filter")),
+                     bass_hz=min(values("bass_hz", 120)))
+        elif kind.startswith("auto_filter"):
+            c = dict(c, mix=max(values("mix", 1)), output=max(values("output", 1)))
         extrema = {}
         if kind in {"channel_eq", "auto_filter", "auto_filter_sidechain"}:
-            for key, points in lanes.items():
+            for key in lanes:
                 if key in {"hz", "resonance", "low", "mid", "high", "highpass"}:
-                    values = [c[key], *(point[1] for point in points)]
-                    extrema[key] = {min(values), max(values)}
+                    extrema[key] = {min(values(key)), max(values(key))}
         return max(_tonal_frames(kind, c | dict(zip(extrema, settings)), rate)
                    for settings in product(*extrema.values())) / rate
     if kind not in {"delay", "chorus_ensemble", "reverb"}:
@@ -451,18 +455,19 @@ def effect_tail(effect, rate):
             frames *= 2
         return (taps * frames + 1) / rate + transition
     if kind == "chorus_ensemble":
-        depth_squared = c["amount"] ** 2
-        seconds = (
+        depth_squared = max(values("amount")) ** 2
+        delays = (
             0.0035 * (1 + depth_squared),
             0.0136 + 0.00333 * depth_squared,
             max(1 / rate, 0.04362 * depth_squared),
-        )[int(c.get("mode", 0))]
+        )
+        seconds = max(delays[int(mode)] for mode in values("mode"))
         feedback = abs(c.get("feedback", 0))
         if not 0 <= feedback < 1:
             raise ValueError("Chorus-Ensemble feedback requires an explicit --tail")
         taps = _audible_taps(feedback)
         frames = taps * (math.ceil(seconds * rate) + 3)
-        if c.get("warmth"):
+        if any(values("warmth")):
             frames += math.ceil(math.log(1e4) * rate / (2 * math.pi * 5))
         return frames / rate
 

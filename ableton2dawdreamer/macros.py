@@ -1,11 +1,10 @@
 """Expand Live rack macros into ordinary settings and Arrangement envelopes."""
 
-from itertools import pairwise
-import math
+from collections import defaultdict
 
 from .live_xml import integer, number, value
 from .racks import RACKS
-from .runtime import parameters
+from .runtime.macros import mapped, normalize
 
 
 MACROS = tuple(f"MacroControls.{i}" for i in range(16))
@@ -18,92 +17,95 @@ def fields(tag):
     return controls
 
 
-def _interpolate(tag, key, low, high, fraction):
-    if fraction == 0 or low == high:
-        return low
-    if fraction == 1:
-        return high
+class Automation(dict):
+    """Device envelopes and their rack sources, keyed by XML element during import."""
 
-    def travel(scale):
-        return (1-fraction)*scale(low) + fraction*scale(high)
-
-    if tag == "MixerDevice" and key == "level":
-        return 10**(parameters.mixer_db(travel(parameters.mixer_travel))/20)
-    if tag == "StereoGain" and key == "level":
-        return parameters.utility_gain(travel(parameters.utility_travel))
-    if low > 0 and high > 0 and parameters.logarithmic(tag, key):
-        return low * (high/low)**fraction
-    return low + fraction*(high-low)
+    def __init__(self):
+        super().__init__()
+        self.links = defaultdict(dict)
+        self.groups = {}
 
 
-def _switch(points, bounds):
-    """Insert a switch event at each crossing, including on curved ramps."""
-    result = []
+def _knob(rack, index, points, link):
+    name = MACROS[index]
+    knob = dict(name=value(rack, f"MacroDisplayNames.{index}", "") or f"Macro {index+1}",
+                value=number(rack, name, 0, 127))
+    if link:
+        knob["link"] = link
+    elif points:
+        knob["automation"] = points
+    node = rack.find(name)
+    channel = int(value(node, "KeyMidi/Channel", "-1"))
+    if (0 <= channel < 16 and value(node, "KeyMidi/IsNote", "false") == "false"
+            and value(node, "KeyMidi/ControllerMapMode", "0") == "0"):
+        knob["cc"] = dict(channel=channel+1, number=integer(node, "KeyMidi/NoteOrController", 127),
+                          range=[float(value(node, "MidiControllerRange/Min", "0")),
+                                 float(value(node, "MidiControllerRange/Max", "127"))])
+    return knob
 
-    def emit(time, value):
-        state = int(parameters.in_range(value, bounds))
-        if not result or result[-1][1] != state:
-            result.append([time, state])
 
-    emit(*points[0][:2])
-    for (start, a, *shape), (end, b, *_) in pairwise(points):
-        if start < end and a != b:
-            for boundary in sorted(bounds, reverse=a > b):
-                fraction = (boundary-a)/(b-a)
-                if 0 <= fraction < 1:
-                    if shape:
-                        x1, y1, x2, y2 = shape[0]
-                        fraction = parameters.bezier_fraction(fraction, (y1, x1, y2, x2))
-                    emit(start + (end-start)*fraction, math.nextafter(boundary, b))
-        emit(end, b)
-    return result
+def _variations(rack, knobs):
+    for i, snap in enumerate(rack.findall("MacroVariations/MacroSnapshots/MacroSnapshot"), 1):
+        values = {slot: number(snap, f"MacroValues.{int(slot)-1}", 0, 127) for slot in knobs
+                  if value(snap, f"MacroHasValue.{int(slot)-1}", "false") == "true"}
+        yield dict(name=value(snap, "SnapshotName", "") or f"Variation {i}", values=values)
 
 
 def resolve(rack, fields, lanes):
-    """Resolve a rack's destinations before following its child racks."""
+    """Keep editable links alongside the initial expansion consumed by device parsers."""
     sources = lanes.pop(rack, {})
     if selector := sources.pop("selector", None):
         lanes[rack] = {"selector": selector}
+    knobs = {str(i+1): _knob(rack, i, sources.get(name), lanes.links[rack].pop(name, None))
+             for i, name in enumerate(MACROS) if rack.find(name) is not None}
+    if knobs:
+        group = lanes.groups[rack] = dict(macros=knobs)
+        if snapshots := list(_variations(rack, knobs)):
+            group["variations"] = snapshots
 
     def bind(node):
         # Channel 16 is the internal macro bus. Channels 0..15 are external MIDI.
         if value(node, "KeyMidi/Channel", "") != "16":
             return
-        name = MACROS[integer(node, "KeyMidi/NoteOrController", 15)]
-        automated = name in sources
+        index = integer(node, "KeyMidi/NoteOrController", 15)
+        name, slot = MACROS[index], str(index+1)
+        if slot not in knobs:
+            raise ValueError(f"missing {rack.tag}/{name}")
+        knob = knobs[slot]
         if node not in fields:
-            if automated:
+            if name in sources:
                 raise ValueError(f"{rack.tag}/{name}: unsupported automated mapping to {node.tag}")
+            knob.setdefault("unsupported", []).append(node.tag)
+            knob["saved_value"] = knob["value"]
             return
         owner, key, event = fields[node]
         if key in lanes.get(owner, {}):
             raise ValueError(f"duplicate automation for {owner.tag}/{key}")
-        points = sources[name] if automated else [[0, number(rack, name, 0, 127)]]
+        points = sources.get(name, [[0, knob["value"]]])
         if any(not 0 <= point[1] <= 127 for point in points):
             raise ValueError(f"invalid {rack.tag}/{name} value")
+        link = lanes.links[owner][key] = dict(macro=slot, device=owner.tag)
+        edges = ("Min", "Max")
         if event == "BoolEvent":
-            bounds = [integer(node, f"MidiCCOnOffThresholds/{edge}", 127) for edge in ("Min", "Max")]
-            if key == "activator" and automated:
-                # The chain samples the continuous macro before testing its thresholds.
-                lanes.setdefault(owner, {}).update(activator=points, activator_range=bounds)
-                return
-            mapped = _switch(points, bounds)
+            link["switch"] = True
+            link["range"] = [integer(node, f"MidiCCOnOffThresholds/{edge}", 127) for edge in edges]
+        elif event == "EnumEvent":
+            link["enum"] = True
+            link["range"] = [integer(node, f"MidiControllerRange/{edge}", 127) for edge in edges]
         else:
-            low, high = (number(node, f"MidiControllerRange/{edge}") for edge in ("Min", "Max"))
-            if event == "EnumEvent" and automated:
-                raise ValueError(f"{rack.tag}/{name}: unsupported enum mapping to {node.tag}")
-            mapped = [[time, _interpolate(owner.tag, key, low, high, v/127), *shape]
-                      for time, v, *shape in points]
-        if automated:
-            lanes.setdefault(owner, {})[key] = mapped
-        else:
-            setting = mapped[0][1]
+            link["range"] = [number(node, f"MidiControllerRange/{edge}") for edge in edges]
+        lane = mapped(link, key, points)
+        if name not in sources:
+            setting = lane[0][1]
             if event == "BoolEvent":
                 setting = str(bool(setting)).lower()
-            elif event == "EnumEvent":
-                setting = round(setting)
             manual = node.find("Manual")
             (manual if manual is not None else node).set("Value", str(setting))
+        if key == "activator":
+            # Keep muted chains available and sample the continuous knob before testing thresholds.
+            lanes.setdefault(owner, {}).update(activator=points, activator_range=link["range"])
+        elif name in sources or key in ("active", "bass_mono") or owner.tag in ("FilterDelay", "Operator"):
+            lanes.setdefault(owner, {})[key] = lane
 
     def visit(node):
         if node.tag in RACKS:
