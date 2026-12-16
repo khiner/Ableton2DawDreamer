@@ -1,0 +1,25 @@
+import("stdfaust.lib");
+
+// The read head traverses a fixed interval of a clock whose speed the LFO
+// changes. Split the accumulated correction to retain sub-frame precision.
+warpedDelay(maximum,boundedDelay,timeDepth,base,timeWave) = follow ~ _
+with {
+    warpCorrection = pow(2,timeDepth*timeWave)-1;
+    clockFraction = (+(warpCorrection) : ma.frac) ~ _;
+    carry = int(floor(clockFraction' + warpCorrection));
+    clockHalf = 524288;
+    clockMask = 2*clockHalf-1;
+    clockFrames = (+(carry) : &(clockMask)) ~ _;
+    clockDelta(frames) = (clockFrames - de.delay(maximum,frames,clockFrames) + clockHalf : &(clockMask))
+                        - clockHalf + clockFraction - de.delay(maximum,frames,clockFraction);
+    follow(previous) = refine(boundedDelay(previous + base - base'));
+    refine(d) = boundedDelay(d - (d + correction - base)/slope)
+    with {
+        frames = int(d);
+        mix = d - frames;
+        low = clockDelta(frames);
+        high = clockDelta(frames+1);
+        correction = low + (high-low)*mix;
+        slope = max(pow(2,0-timeDepth),1+high-low);
+    };
+};

@@ -1,0 +1,78 @@
+import("stdfaust.lib");
+poly = library("polyphase.lib");
+bypass = library("effect_bypass.lib");
+
+lowSplit = checkbox("low_split");
+highSplit = checkbox("high_split");
+lo = hslider("low_hz",120,29.99999,3000,.001);
+hi = hslider("high_hz",2500,300,15000,.001);
+peak = checkbox("peak");
+waiting = checkbox("clock_reset");
+soft = checkbox("soft_knee");
+level = ba.db2linear(hslider("output_db",0,-24,24,.001));
+amount = hslider("amount",1,0,1,.00001);
+timeScale = hslider("time_scale",1,.1,10,.00001);
+active = bypass.wetMix(nentry("active",1,0,1,1),0);
+
+keyMix = checkbox("detector_external")*hslider("detector_mix",1,0,1,.00001);
+keyGain = hslider("detector_gain",1,0,16,.00001);
+listen = checkbox("listen");
+key(x,y) = x*cos(.5*ma.PI*keyMix)+y*keyGain*sin(.5*ma.PI*keyMix);
+
+// Polyphase allpass interpolation. The two branches differ by half a
+// sample. Take the even output through the complementary branch.
+ap(a) = fi.allpass_comb(1,1,a);
+even = ap(.02003414) : ap(.37535584) : ap(.73720487) : ap(.91538835) : ap(.99517717);
+odd = ap(.16286623) : ap(.57979207) : ap(.84524551) : ap(.96337343);
+
+// Fourth-order Linkwitz-Riley crossovers at twice the output rate.
+// The unused split on the upper band still contributes its allpass phase.
+section(hz,high) = poly.filter(2,2,step) with {
+    g = tan(ma.PI*hz/(2*ma.SR));
+    norm = 1/(1+g*(g+sqrt(2)));
+    step(s,t,x) = 2*v-s,2*w-t,ba.if(high,x-sqrt(2)*v-w,w) with {
+        v = (s+g*(x-t))*norm;
+        w = t+g*v;
+    };
+};
+split(on,hz,a,b) = pass(0),pass(1) : select with {
+    pass(mode) = (a,b) : seq(i,2,section(hz,mode));
+    select(l,m,h,n) = ba.if(on,l,a),ba.if(on,m,b),ba.if(on,h,0),ba.if(on,n,0);
+};
+bank = _ <: even,odd : split(highSplit,hi) : split(lowSplit,lo),split(lowSplit,lo) : down with {
+    down(l,ll,m,mm,u,uu,v,vv) = odd(lowSplit*l),odd(ba.if(lowSplit,m,l)),odd(u+v);
+};
+
+solo(i) = checkbox("solo%i");
+soloed = solo(0)*lowSplit | solo(1) | solo(2)*highSplit;
+enabled(i) = nentry("enabled%i",1,0,1,1);
+attack(i) = timeScale*hslider("attack%i",10,.1,5000.001,.001);
+release(i) = timeScale*hslider("release%i",50,.1,5000.001,.001);
+inputDb(i) = hslider("input%i",0,-24,24,.001);
+outputDb(i) = hslider("gain%i",0,-24,24,.001);
+above(i) = hslider("above%i",0,-80,0,.001);
+below(i) = hslider("below%i",-40,-80,0,.001);
+upper(i) = hslider("upper_ratio%i",0,-1,1,.00001);
+lower(i) = hslider("lower_ratio%i",0,-3,1,.00001);
+knee(x) = ba.if(soft,max(0,x-10)+pow(min(20,max(0,x+10)),2)/40,max(0,x));
+
+band(i,l,r,a,b) = scale*l,scale*r with {
+    detector = ba.if(peak,.5*(abs(a)+abs(b)),.5*(a*a+b*b));
+    // The detector starts at .01 and covers 80 dB in the selected time.
+    envelope = follow ~ _;
+    follow(last) = detector+(prev-detector)*exp(0-9210.34/(ma.SR*ms)) with {
+        prev = ba.if((ba.time==0) | waiting',.01,last);
+        ms = ba.if(prev<detector,attack(i),release(i));
+    };
+    db = inputDb(i)+ba.if(peak,20,10)*log10(max(1e-12,envelope));
+    gain = upper(i)*knee(db-above(i))+lower(i)*knee(below(i)-db);
+    adjust = ba.if(listen,0,enabled(i)*amount*(inputDb(i)+outputDb(i)+gain));
+    scale = ba.if(soloed & (1-solo(i)),0,ba.db2linear(min(100,adjust)));
+};
+// During stem replay only the detector sees the entire bus.
+replay(l,r,pl,pr,kl,kr) = monitor(l,kl),monitor(r,kr),bank(key(pl,kl)),bank(key(pr,kr))
+    : ro.interleave(3,4) : par(i,3,band(i)) :> _,_ : blend(l),blend(r)
+with {
+    monitor(x,k) = bank(ba.if(listen,key(x,k),x));
+    blend(x,y) = attach(x+active*(level*y-x),keyGain);
+};

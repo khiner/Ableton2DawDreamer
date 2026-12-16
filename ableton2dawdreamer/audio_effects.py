@@ -1,10 +1,12 @@
 """Dispatch saved Live audio effects to their device parsers."""
 
 from .physical import corpus
-from . import drum_buss, dynamic_tube, erosion, fx_delaylimit, fx_eqshift, glue, pedal, resonators, temporal, tonal
+from . import (drum_buss, dynamic_tube, echo, erosion, fx_delaylimit, fx_eqshift, glue,
+               grain_delay, multiband, pedal, resonators, temporal, tonal)
 
 _AUTOMATED = {"GlueCompressor": glue, "Pedal": pedal, "Resonator": resonators,
-              "DrumBuss": drum_buss, "Tube": dynamic_tube, "Erosion2": erosion}
+              "DrumBuss": drum_buss, "Tube": dynamic_tube, "Erosion2": erosion,
+              "Echo": echo, "GrainDelay": grain_delay, "MultibandDynamics": multiband}
 AUTOMATION = {tag: module.AUTOMATION for tag, module in _AUTOMATED.items()}
 
 _PARSERS = {
@@ -32,6 +34,6 @@ _PARSERS = {
 
 def parse_effect(dev, tempo, *, automation=None):
     parser = _PARSERS.get(dev.tag)
-    if dev.tag == "GlueCompressor":
+    if dev.tag in ("GlueCompressor", "MultibandDynamics"):
         return parser(dev, tempo, automation=automation)
     return parser(dev, tempo) if parser is not None else None

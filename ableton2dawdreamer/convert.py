@@ -604,7 +604,7 @@ def collect_sidechains(strip, detector_ids, midi_key_sources):
         sc = device.find("SideChain")
         if sc is None:
             continue
-        target = sc.find("OnOff/AutomationTarget") if device.tag == "GlueCompressor" else None
+        target = sc.find("OnOff/AutomationTarget") if device.tag in ("GlueCompressor", "MultibandDynamics") else None
         if value(sc, "OnOff", "false") == "true" or (target is not None and target.get("Id") in switched):
             route = value(sc, "RoutedInput/Routable/Target", "").split("/")
             if len(route) == 3 and route[1].startswith("Track."):

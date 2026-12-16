@@ -12,7 +12,7 @@ import numpy as np
 import soundfile as sf
 
 from ableton2dawdreamer.runtime.automation import automate, effect_automation_block
-from ableton2dawdreamer.runtime.render import erosion_clocks, render
+from ableton2dawdreamer.runtime.render import activity_starts, render
 from ableton2dawdreamer.runtime.routing import routing_plan
 from tests.live_set_xml import envelope, insert, read, save, set_value
 from tests.test_mix_stems import strip
@@ -321,10 +321,10 @@ class DeviceRoutingTests(unittest.TestCase):
         tracks = [source, send, muted_track]
         for muted in (strip("muted", level=0), strip("muted") | {"automation": {"level": silent}}):
             plan = routing_plan(dict(tracks=tracks, returns=[muted, strip("return")], main=strip("main")))
-            clocks = dict(erosion_clocks({}, plan, 100))
+            clocks = dict(activity_starts({}, plan, 100))
             self.assertNotIn("return", clocks)
-            self.assertEqual(clocks["muted"], [[0, 0], [2, 1]])
-            self.assertEqual(clocks["main"], [[0, 0], [5, 1]])
+            self.assertEqual(clocks["muted"], [2])
+            self.assertEqual(clocks["main"], [5])
 
     def test_hq_dry_aligns_with_parallel_input(self):
         with tempfile.TemporaryDirectory() as temp:

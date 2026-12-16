@@ -60,32 +60,11 @@ band = fi.highpass(2,min(.49*ma.SR,max(50,movingCenter*pow(2,-width/2))))
 transition = nentry("transition",0,0,2,1);
 maximum = 262144;
 
-// The read head traverses a fixed interval of a clock whose speed the LFO
-// changes. Split the accumulated correction to retain sub-frame precision.
+tape = library("delay_clock.lib");
 timeDepth = timeAmount*timeAmount*timeAmount;
 delayLimit = min(maximum-3,ma.SR*5-1);
 boundedDelay(d) = max(0,min(delayLimit,d));
-warpedDelay(base, timeWave) = follow ~ _
-with {
-    warpCorrection = pow(2,timeDepth*timeWave)-1;
-    clockFraction = (+(warpCorrection) : ma.frac) ~ _;
-    carry = int(floor(clockFraction' + warpCorrection));
-    clockHalf = 524288;
-    clockMask = 2*clockHalf-1;
-    clockFrames = (+(carry) : &(clockMask)) ~ _;
-    clockDelta(frames) = (clockFrames - de.delay(maximum,frames,clockFrames) + clockHalf : &(clockMask))
-                        - clockHalf + clockFraction - de.delay(maximum,frames,clockFraction);
-    follow(previous) = refine(boundedDelay(previous + base - base'));
-    refine(d) = boundedDelay(d - (d + correction - base)/slope)
-    with {
-        frames = int(d);
-        mix = d - frames;
-        low = clockDelta(frames);
-        high = clockDelta(frames+1);
-        correction = low + (high-low)*mix;
-        slope = max(.5,1+high-low);
-    };
-};
+warpedDelay = tape.warpedDelay(maximum,boundedDelay,timeDepth);
 
 transitionDelay(origin, time, input) = ba.selectn(3, transition, repitch, fade, jump) with {
     frames = ma.SR*time-1;

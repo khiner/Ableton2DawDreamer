@@ -1,6 +1,6 @@
 """Import Live's Glue Compressor controls and detector routing."""
 
-from .live_xml import Parameter, automation_targets, read_controls, flag, integer, number, sidechain_source, value
+from .live_xml import Parameter, automation_targets, read_controls, flag, integer, number, detector_source
 
 
 PARAMETERS = dict(
@@ -28,11 +28,7 @@ AUTOMATION = automation_targets(PARAMETERS)
 def parse_effect(dev, tempo, *, automation=None):
     oversample = flag(dev, "Oversample")
     controls = read_controls(dev, PARAMETERS)
-    route = value(dev, "SideChain/RoutedInput/Routable/Target")
-    switches = (automation or {}).get("detector_external", ())
-    mapped = value(dev, "SideChain/OnOff/KeyMidi/Channel", "") == "16"
-    may_use_key = mapped or controls["detector_external"] or any(point[1] for point in switches)
-    source = sidechain_source(dev) if may_use_key and route != "AudioIn/None" else None
+    source = detector_source(dev, controls, automation)
     controls["listen"] = flag(dev, "SideChainListen")
     kind = "glue" + ("_sc" if source else "") + ("_os" if oversample else "")
     effect = {"kind": kind, "controls": controls}

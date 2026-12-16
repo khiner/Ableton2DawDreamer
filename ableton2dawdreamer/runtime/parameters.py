@@ -20,6 +20,11 @@ LOG_CONTROLS = {
         ("AutoFilter2", "auto_filter", {"hz"}),
         ("Resonator", "resonators", {"filter_hz"}),
         ("DrumBuss", "drum_buss", {"boom_hz", "damp_hz", "gain"}),
+        ("Echo", "echo", {"seconds0", "seconds1", "highpass_hz", "lowpass_hz", "rate_hz",
+                          "smoothing", "gate_release", "duck_release"}),
+        ("GrainDelay", "grain_delay", {"frequency_hz"}),
+        ("MultibandDynamics", "multiband", {"low_hz", "high_hz", "time_scale",
+                                           "attack0", "attack1", "attack2", "release0", "release1", "release2"}),
         ("Erosion2", "erosion", {"frequency_hz"}),
         ("Tube", "dynamic_tube", {"attack_ms", "release_ms"}),
         ("Operator", "operator_fm", {"opCutoff"}),
@@ -30,6 +35,8 @@ LOG_CONTROLS = {
 
 
 def logarithmic(kind, key):
+    if kind == "multiband_sc":
+        kind = "multiband"
     if kind in ("FilterDelay", "filter_delay"):
         key = key.partition("_")[0]
     return key in LOG_CONTROLS.get(kind, ())

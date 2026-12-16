@@ -49,7 +49,7 @@ def clip_and_note_ranges(track, parts):
     return [(note[2], note[2] + note[3]) for _, _, notes, _ in parts for note in notes]
 
 
-def erosion_clocks(schedules, plan, frames_per_beat):
+def activity_starts(schedules, plan, frames_per_beat):
     # A bus hears the union of routed clips and notes, even inside silent source PCM.
     ranges = {}
     for bus, inputs in plan:
@@ -64,17 +64,17 @@ def erosion_clocks(schedules, plan, frames_per_beat):
                     continue
                 if mixer_has_gain(gain, lane):
                     ranges[key].extend(ranges[source["id"]])
-        resets, stop = [[0, 0]], 0
+        starts, stop = [], -1
         for start, end in sorted(ranges[key]):
             begin, finish = (audio_clips.timeline_frame(beat, frames_per_beat) for beat in (start, end))
             if finish <= begin:
                 continue
             if begin > stop:
-                resets.append([begin / frames_per_beat, 1 - resets[-1][1]])
+                starts.append(begin / frames_per_beat)
             stop = max(stop, finish)
-        if len(resets) > 1:
+        if starts:
             for strip in racks.strips(bus, audio_only=True):
-                yield strip["id"], resets
+                yield strip["id"], starts
 
 
 def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
@@ -109,7 +109,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         roles = stem_export.roles_for(track_ids, stem_groups)
         mix_stems = stem_export.destination(mix_stems, output, stems)
     estimate_tail = tail is None and frames is None
-    # Erosion derives reset automation per render. Copy inserts before adding lanes.
+    # Copy inserts before adding clock lanes for this render.
     mixers = list(racks.strips(*tracks, *returns, main_strip))
     inserts = {strip["id"]: [(i, fx.copy()) for i, fx in enabled_inserts(strip)]
                for strip in mixers}
@@ -356,11 +356,29 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         if echo_end is None:
             music_end = max(music_end, max((part[3] for part in parts), default=0))
     plan = routing_plan(song)
-    if any(effect["kind"] == "erosion" for effect in effects):
-        for key, clock in erosion_clocks(schedules, plan, rate * seconds_per_beat):
+    # Start local clocks at the first scheduled input. Only Erosion restarts
+    # at each gap, since a delay can still be playing the preceding clip.
+    clocked = {"echo", "grain_delay", "multiband", "multiband_sc", "erosion"}
+    if any(effect["kind"] in clocked for effect in effects):
+        activity = dict(activity_starts(schedules, plan, rate * seconds_per_beat))
+        for key, starts in activity.items():
             for _, effect in inserts[key]:
+                if effect["kind"] not in clocked:
+                    continue
                 if effect["kind"] == "erosion":
-                    effect["automation"] = dict(effect.get("automation", {}), clock_reset=clock)
+                    events = [t for t in starts if t > 0]
+                    if not events:
+                        continue
+                    clock = [[0, 0]] + [[t, i % 2] for i, t in enumerate(events, 1)]
+                else:
+                    first = starts[0]
+                    if "sidechain" in effect:
+                        detector = effect["sidechain"]["track"]
+                        first = min(first, activity.get(detector, starts)[0])
+                    if first <= 0:
+                        continue
+                    clock = [[0, 1], [first, 0]]
+                effect["automation"] = dict(effect.get("automation", {}), clock_reset=clock)
     host_block = effect_automation_block(effects, tempo, rate, mixers)
     if any(effect["kind"] in LATENCY_ALIGNED_AUTOMATION and effect.get("automation") for effect in effects):
         # Keep delayed automation knots on a host boundary as well.

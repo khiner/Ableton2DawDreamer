@@ -197,6 +197,14 @@ def sidechain_source(device):
     return source
 
 
+def detector_source(dev, controls, automation):
+    route = value(dev, "SideChain/RoutedInput/Routable/Target")
+    switches = (automation or {}).get("detector_external", ())
+    mapped = value(dev, "SideChain/OnOff/KeyMidi/Channel", "") == "16"
+    may_use_key = mapped or controls["detector_external"] or any(point[1] for point in switches)
+    return sidechain_source(dev) if may_use_key and route != "AudioIn/None" else None
+
+
 def detector_input(dev):
     return dict(detector_gain=number(dev, "SideChain/RoutedInput/Volume", 0, 16),
                 detector_mix=number(dev, "SideChain/DryWet", 0, 1))

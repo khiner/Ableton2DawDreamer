@@ -10,7 +10,10 @@ from .midi import CLIP_CONTROLLERS
 from .racks import selector_levels
 
 
-LATENCY_ALIGNED_AUTOMATION = {"corpus", "drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion"}
+LATENCY_ALIGNED_AUTOMATION = {
+    "corpus", "drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion",
+    "echo", "grain_delay", "multiband", "multiband_sc",
+}
 FAUST_DISCRETE_EFFECTS = LATENCY_ALIGNED_AUTOMATION | {
     "utility", "chorus_ensemble", "auto_filter", "auto_filter_sidechain",
     "glue", "glue_sc", "glue_os", "glue_sc_os", "pedal", "pedal_hq", "resonators",

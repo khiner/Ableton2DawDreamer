@@ -9,6 +9,7 @@ import numpy as np
 
 from . import eq8_source, physical
 from .automation import control_values
+from .parameters import DELAY_SIXTEENTHS
 
 
 # Q curves measured from EQ Eight and Auto Filter. test_filter_curves checks
@@ -235,6 +236,40 @@ def _resonators_tail(values, rate, tuning):
     return prefilter + 2 / hz + 2*t60 + (_one_pole_frames(rate, 297) + poles) / rate
 
 
+def _echo_tail(values, beat):
+    if any(values("noise")) and any(values("noise_amount")):
+        raise ValueError("Echo noise requires an explicit --tail")
+    feedback = max(values("feedback"))
+    if feedback >= 1:
+        raise ValueError("Echo feedback at or above 100% requires an explicit --tail")
+
+    def longest(i):
+        sync = set(values(f"sync{i}"))
+        seconds = max(values(f"seconds{i}")) if 0 in sync else 0
+        if 1 in sync:
+            straight = 4 * 2**max(values(f"division{i}"))
+            grids = (straight, straight*2/3, straight*1.5, max(values(f"sixteenths{i}"))/4)
+            seconds = max(seconds, beat * max(grids[int(grid)] for grid in values(f"grid{i}")))
+        return seconds * (1 + max(values(f"offset{i}")))
+
+    left = longest(0)
+    right = max(left if linked else longest(1) for linked in values("linked"))
+    cycle = left + right if 1 in values("mode") else max(left, right)
+    depth = max(values("time_amount"))**3 * (4 if any(values("times_four")) else 1)
+    tail = cycle * 2**depth
+    if any(values("wobble")):
+        tail *= 1 + max(values("wobble_amount"))
+    if any(values("filter_on")):
+        tail += .25
+    tail *= _audible_taps(feedback)
+    if any(values("reverb")):
+        # One plate continues to ring after the last repeat. Its two tanks
+        # each apply the decay twice per traversal, including diffusion.
+        retain = .995 * max(values("decay"))
+        tail += 1.25 + (2.4 / -math.log(retain) if retain else 0)
+    return tail + .002
+
+
 def effect_latency(effect, rate):
     """Intrinsic processor latency in frames, for host delay compensation."""
     if not effect.get("enabled", True):
@@ -266,6 +301,22 @@ def effect_tail(effect, rate):
     c = effect.get("controls", {})
     lanes = effect.get("automation", {})
     values = partial(control_values, c, lanes)
+    if kind in ("grain_delay", "echo"):
+        if not any(values("active", 1)) or not any(values("wet", 1)):
+            return 0.
+        beat = c["beat_seconds"]
+        if kind == "echo":
+            return _echo_tail(values, beat)
+        delay = max(values("milliseconds")) / 1000
+        if any(values("sync")):
+            delay = max(DELAY_SIXTEENTHS[int(v)] for v in values("division")) * beat/4 * (1+max(values("offset")))
+            if 0 in values("sync"):
+                delay = max(delay, max(values("milliseconds")) / 1000)
+        shift = max(abs(1-2**(p/12)) for p in values("pitch")) + .001*max(values("random_pitch"))
+        span = delay + max(values("spray_ms"))/1000 + shift/(2*min(values("frequency_hz")))
+        return (span + 3/rate) * _audible_taps(max(values("feedback")))
+    if kind in ("multiband", "multiband_sc"):
+        return .25
     if kind == "corpus":
         return physical.ringout(max(values("decay")), c["shape"]) if any(values("wet")) else 0
     if kind == "erosion":

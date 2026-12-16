@@ -186,10 +186,11 @@ class Attribution:
             dsp_source = f'dyn = library("dynamics.lib"); {process}'
         elif fixed_gain:
             function = "replayOS" if stage.kind.endswith("_os") else "replay"
-            call = f"glue.{function}"
+            library = stage.kind.partition("_")[0]
+            call = f"dyn.{function}"
             process = (f"process = {call};" if sidechain
                        else f"process(l,r,pl,pr) = {call}(l,r,pl,pr,0,0);")
-            dsp_source = f'glue = library("glue.lib"); {process}'
+            dsp_source = f'dyn = library("{library}.lib"); {process}'
         fixed = stage.inputs if fixed_gain or stage.kind in _DYNAMICS else stage.inputs[1:]
         for i, source in enumerate(fixed):
             nodes.append((host.make_playback_processor(f"control-{i}", self._aligned(source, latency)), []))
@@ -241,12 +242,12 @@ class Attribution:
 
         clip_lane = (stage.automation or {}).get("soft_clip")
         clip_active = any(point[1] for point in clip_lane) if clip_lane else stage.controls.get("soft_clip")
-        glue_gain = stage.kind.startswith("glue") and not clip_active
-        separable = stage.kind in _DYNAMICS or glue_gain or _linear(stage)
+        fixed_gain = stage.kind.startswith("multiband") or (stage.kind.startswith("glue") and not clip_active)
+        separable = stage.kind in _DYNAMICS or fixed_gain or _linear(stage)
         result, order, baseline = {}, [], reference
         if parts:
             zero = np.zeros_like(reference)
-            replay = self._replay(stage, latency, zero, fixed_gain=glue_gain)
+            replay = self._replay(stage, latency, zero, fixed_gain=fixed_gain)
             baseline = None
             if separable:
                 if monitor:
