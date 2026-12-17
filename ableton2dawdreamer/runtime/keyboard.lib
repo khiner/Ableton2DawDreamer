@@ -1,0 +1,50 @@
+// Shared keyboard controls, unison and filters for Analog and Tension.
+import("physical.lib");
+// The native three-control voice starts without a previous pitch.
+voice(f,v,g) = synth(f,v,g,0);
+
+rise(t,delay,fade) = unit((t-delay)/max(1/ma.SR,fade));
+semitones(f) = 12*log(max(1,f)/440)/log(2);
+
+portamento(f,prior,trigger,age,proportional) = (start>0)*distance*exp(-10*age/max(.00001,duration)) with {
+    start = ba.sAndH(trigger,prior);
+    distance = 12*log(max(1,start)/max(1,f))/log(2);
+    duration = p.glide*select2(proportional,1,abs(distance)/12);
+};
+unisonDelay(i) = de.delay(16384,int(p.delay*i*ma.SR));
+
+section(0,hz,q,x) = fi.svf.lp(hz,q,x);
+section(1,hz,q,x) = fi.svf.bp(hz,q,x);
+section(2,hz,q,x) = fi.svf.notch(hz,q,x);
+section(3,hz,q,x) = fi.svf.hp(hz,q,x);
+// Vowel resonances move together with cutoff. Morph their frequencies
+// and relative strengths independently as the resonance knob moves.
+vowel(v,a,b,c,d,e,f,g) = a+(b-a)*unit(v)+(c-b)*unit(v-1)+(d-c)*unit(v-2)
+    +(e-d)*unit(v-3)+(f-e)*unit(v-4)+(g-f)*unit(v-5);
+formants(cutoff,res,steep,x) = band(f1,g1)+band(f2,g2)+band(f3,g3) with {
+    v = 6*unit(res);
+    f1 = vowel(v,270,450,650,610,440,390,500);
+    f2 = vowel(v,2300,1950,1730,960,1020,970,1340);
+    f3 = vowel(v,3020,2550,2430,2450,2280,2300,1650);
+    g1 = vowel(v,.72,1,1.42,1.5,1.15,.94,.86);
+    g2 = vowel(v,.21,.28,.74,1,.54,.65,.6);
+    g3 = vowel(v,.16,.18,.33,.10,.07,.06,.27);
+    q = 15+15*steep;
+    band(f,g) = g*sqrt(44100/(ma.PI*q*f))*fi.svf.bp(f*pow(4,unit(cutoff)-.5),q,x);
+};
+voiceFilter(mode) = response(int(mode/2),mode%2);
+response(4,steep,cutoff,res,x) = formants(cutoff,res,steep,x);
+response(mode,steep,cutoff,res,x) = x : seq(j,1+steep,section(mode,hz,quality)) with {
+    hz = min(.495*ma.SR,30*pow(22000/30,unit(cutoff)));
+    q = .1*pow(1200,unit(res));
+    // Only the low- and high-pass filters split Q between stages.
+    quality = select2(steep*((mode==0)|(mode==3)),q,sqrt(q));
+};
+
+// Key tracking, LFO and envelope depth are signed. Cutoff has a second
+// sensitivity curve for its wider envelope range.
+bipolar(x) = x*abs(x);
+modCutoff(base,tracking,keyDepth,lfo,lfoDepth,env,envDepth) = base+4*log(2)/log(22000/30)*(
+    tracking*bipolar(keyDepth)+lfo*bipolar(lfoDepth)+4*env*bipolar(bipolar(envDepth)));
+modResonance(base,tracking,keyDepth,lfo,lfoDepth,env,envDepth) = base+4*log(2)/log(1200)*(
+    tracking*bipolar(keyDepth)+lfo*bipolar(lfoDepth)+env*bipolar(envDepth));

@@ -6,6 +6,20 @@ import math
 DELAY_SIXTEENTHS = (1, 2, 3, 4, 5, 6, 8, 16)
 
 
+TENSION_KNOBS = {name: name[0].lower() + name[1:] for name in """
+    VibratoSpeed VibratoFadeIn VibratoAmount VibratoError VibratoDelay
+    GeoExcitatorPosition GeoDamperPosition ExcitatorParameterX ExcitatorStiffness
+    ExcitatorVelocity ExcitatorDamping PickupPosition DamperMass DamperStiffness
+    DamperVelocity DamperDamping StringDamping StringDecay StringDecayRatio
+    StringInharmonicity TerminationFingerStiffness TerminationFingerForce
+    TerminationFretStiffness FilterCutoffFrequency FilterQFactor
+    FilterEnvelopeAttack FilterEnvelopeDecay FilterEnvelopeSustain FilterEnvelopeRelease
+    BodyDecay BodyLowCut BodyHighCut BodyLevel BodyMix
+""".split()}
+TENSION_KNOBS.update(LFODelay="lfoDelay", LFOFadeIn="lfoFade", FilterEnvelopeAttackMod="envAttackMod",
+                     FilterEnvelopeAmpMod="envAmpMod", VibratoModWheel="ModWheelTarget")
+
+
 def division_ms(tempo, division):
     if not 0 <= division < len(DELAY_SIXTEENTHS) or division != int(division):
         raise ValueError(f"invalid Filter Delay division {division}")

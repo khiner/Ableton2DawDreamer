@@ -27,7 +27,7 @@ from .live_xml import (automation_point, clip_bounds, clip_envelopes, enabled_no
                        midi_sidechain, number, sidechain_track, value)
 from .runtime.instruments import validate_instrument_notes
 from .runtime.midi import CLIP_CONTROLLERS, PITCH_BEND, UnboundedNoteEcho, retrigger
-from .runtime.parameters import envelope_value
+from .runtime.parameters import TENSION_KNOBS, envelope_value
 from .runtime.physical import STRIKE_CONTROLLERS
 from .runtime.routing import routing_plan
 from .instruments import ELECTRIC_KNOBS, parse_instrument
@@ -305,6 +305,7 @@ AUTOMATION_FIELDS = {
     **DEVICE_AUTOMATION,
     **{tag: macros.fields(tag) for tag in racks.RACKS},
     "LoungeLizard": ELECTRIC_KNOBS,
+    "StringStudio": TENSION_KNOBS,
     "MultiSampler": {"Player/SampleSelector": "selector", "VolumeAndPan/Volume": "volume",
                      "VolumeAndPan/Panorama": "pan", "Filter/Slot/Value/SimplerFilter/Freq": "cutoff",
                      "Filter/Slot/Value/SimplerFilter/Res": "resonance"},

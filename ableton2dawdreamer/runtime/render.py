@@ -2,6 +2,7 @@
 
 import argparse
 import math
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 from zlib import crc32
@@ -10,7 +11,7 @@ import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
-from . import (ROOT, audio_clips, dsp_file, eq8_source, impulse, instruments, macros, midi_sidechain, modulators,
+from . import (ROOT, audio_clips, cabinet, dsp_file, eq8_source, impulse, instruments, macros, midi_sidechain, modulators,
                operator_controllers, operator_oversample, physical, racks, sampler, sfizz, voice_schedule)
 from . import mix_stems as stem_export
 from .automation import (
@@ -77,12 +78,51 @@ def activity_starts(schedules, plan, frames_per_beat):
                 yield strip["id"], starts
 
 
+def make_effect(host, name, kind, input_count, controls, automation, *, rate, tempo, dsp_source=None, frame_offset=0):
+    processor = host.make_faust_processor(name)
+    processor.compile_flags = [*processor.compile_flags, "-I", str(ROOT)]
+    if dsp_source is not None:
+        processor.set_dsp_string(dsp_source)
+    elif kind == "corpus":
+        processor.set_dsp_string(physical.corpus_source(controls, automation, midi=input_count == 2))
+        controls = {}
+    elif kind == "cabinet":
+        controls = cabinet.configure(processor, controls, automation, rate)
+    elif kind in ("eq8", "eq8_os"):
+        controls = eq8_source.configure(processor, kind, controls)
+    else:
+        dsp_kind = "mixer" if kind in ("send", "chain_mixer") else kind
+        processor.set_dsp(str(dsp_file(dsp_kind)))
+    params = {p["label"]: p for p in processor.get_parameters_description()}
+    if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (2 * input_count, 2):
+        raise ValueError(f"{name}: expected a stereo Faust effect")
+    for key, value in controls.items():
+        param = params.get(key)
+        if param is None:
+            raise ValueError(f"{name}: unknown {kind} control {key}")
+        low, high = param["min"], param["max"]
+        if (
+            not math.isfinite(value)
+            or (value < low and not math.isclose(value, low, rel_tol=1e-6))
+            or (value > high and not math.isclose(value, high, rel_tol=1e-6))
+        ):
+            raise ValueError(f"{name}: {key}={value} outside [{low}, {high}]")
+        if not processor.set_parameter(param["index"], value):
+            raise ValueError(f"{name}: could not set {key}={value}")
+    # Erosion has controls at both the write head and the compensated read head.
+    output_offset = effect_latency({"kind": kind}, rate) if kind == "erosion" else 0
+    automate(processor, name, kind, params, automation, tempo=tempo, rate=rate, sample_rate=rate,
+             frame_offset=frame_offset, output_offset=output_offset)
+    return processor
+
+
 def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
            frames=None, start_beat=0, end_beat=None, mix_stems=None, stem_groups=None, sfizz_plugin=None,
            _capture=None):
     """Run from beat zero to preserve state, then trim every output to the requested range."""
     settings = render_settings(rate, tail, frames, start_beat, end_beat)
     tempo = song["tempo"]
+    effect_factory = partial(make_effect, rate=rate, tempo=tempo)
     seconds_per_beat = 60 / tempo
     per_beat = 60 * rate / tempo
     offset = audio_clips.timeline_frame(start_beat, per_beat)
@@ -144,46 +184,11 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         processor = engine.make_add_processor(name, [gain for _, gain in edges])
         return connect(processor, [s for s, _ in edges], max((s.end for s, _ in active), default=0), align=bool(active))
 
-    def make_effect(host, name, kind, input_count, controls, automation, *, dsp_source=None, frame_offset=0):
-        processor = host.make_faust_processor(name)
-        processor.compile_flags = [*processor.compile_flags, "-I", str(ROOT)]
-        if dsp_source is not None:
-            processor.set_dsp_string(dsp_source)
-        elif kind == "corpus":
-            processor.set_dsp_string(physical.source(kind, controls, automation, midi=input_count == 2))
-            controls = {}
-        elif kind in ("eq8", "eq8_os"):
-            controls = eq8_source.configure(processor, kind, controls)
-        else:
-            dsp_kind = "mixer" if kind in ("send", "chain_mixer") else kind
-            processor.set_dsp(str(dsp_file(dsp_kind)))
-        params = {p["label"]: p for p in processor.get_parameters_description()}
-        if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (2 * input_count, 2):
-            raise ValueError(f"{name}: expected a stereo Faust effect")
-        for key, value in controls.items():
-            param = params.get(key)
-            if param is None:
-                raise ValueError(f"{name}: unknown {kind} control {key}")
-            low, high = param["min"], param["max"]
-            if (
-                not math.isfinite(value)
-                or (value < low and not math.isclose(value, low, rel_tol=1e-6))
-                or (value > high and not math.isclose(value, high, rel_tol=1e-6))
-            ):
-                raise ValueError(f"{name}: {key}={value} outside [{low}, {high}]")
-            if not processor.set_parameter(param["index"], value):
-                raise ValueError(f"{name}: could not set {key}={value}")
-        # Erosion has controls at both the write head and the compensated read head.
-        output_offset = effect_latency({"kind": kind}, rate) if kind == "erosion" else 0
-        automate(processor, name, kind, params, automation, tempo=tempo, rate=rate, sample_rate=rate,
-                 frame_offset=frame_offset, output_offset=output_offset)
-        return processor
-
     def dsp(name, kind, sources, controls, automation=None, added_latency=0, *,
             shared=None, detector=None, dsp_source=None):
         frame_offset = max(signal.latency for signal in sources) if kind in LATENCY_ALIGNED_AUTOMATION else 0
-        processor = make_effect(engine, name, kind, len(sources), controls, automation, dsp_source=dsp_source,
-                                frame_offset=frame_offset)
+        processor = effect_factory(engine, name, kind, len(sources), controls, automation,
+                                   dsp_source=dsp_source, frame_offset=frame_offset)
         output = connect(processor, sources, sources[0].end, added_latency)
         if shared is not None:
             stem_export.watch(*sources, output)
@@ -399,7 +404,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         kind = instrument["kind"]
         if kind in physical.STRIKE_CONTROLLERS:
             notes = physical.strike_notes(notes, sample_rate, tempo, instrument)
-        if (kind == "analog" or kind in physical.STRIKE_CONTROLLERS) and not instrument.get("mono_schedule"):
+        if kind in physical.SYNTHS and not instrument.get("mono_schedule"):
             # Never allocate more independent synth voices than note attacks.
             instrument = dict(instrument, voices=min(instrument["voices"], max(1, len(notes))))
         controls = instrument["controls"]
@@ -694,7 +699,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         for track_id, mixer in recorded.items():
             write(stem_dir / (track_id + ".wav"), mixer.processor.get_audio(), mixer.latency)
     if bus_paths:
-        exporter = stem_export.Attribution(track_ids, rate, host_block, tempo, frames + master.latency, make_effect)
+        exporter = stem_export.Attribution(track_ids, rate, host_block, tempo, frames + master.latency, effect_factory)
         parts = exporter.split(bus_paths)
         stem_export.write(mix_stems, output, rate, frames - offset, master.latency + offset, roles, parts)
 

@@ -11,7 +11,7 @@ from .racks import selector_levels
 
 
 LATENCY_ALIGNED_AUTOMATION = {
-    "corpus", "drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion",
+    "amp", "cabinet", "corpus", "drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion",
     "echo", "grain_delay", "multiband", "multiband_sc",
 }
 FAUST_DISCRETE_EFFECTS = LATENCY_ALIGNED_AUTOMATION | {
@@ -275,6 +275,7 @@ PRUNABLE_CONTROLS = {
     "operator_fm": CLIP_CONTROLLERS.keys() | {"opCutoff", "opResonance"} | {
         f"op{field}{i}" for field in ("Level", "Feedback", "Coarse", "Fine") for i in range(4)
     },
+    "tension": CLIP_CONTROLLERS.keys() | set(parameters.TENSION_KNOBS.values()),
     "collision": CLIP_CONTROLLERS.keys() | {"malletVolume", "malletStiffness", "noiseVolume", "volume1", "volume2", "level"},
     "corpus": {"frequency"},
 }

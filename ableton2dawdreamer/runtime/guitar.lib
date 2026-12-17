@@ -1,0 +1,14 @@
+import("stdfaust.lib");
+bypass = library("effect_bypass.lib");
+
+active = nentry("active",1,0,1,1);
+dual = checkbox("dual");
+angle = hslider("wet",1,0,1,.0001) * ma.PI/2;
+engaged = bypass.wetMix(active,0);
+
+stereo(model,l,r) = blend(l,left),blend(r,ba.if(dual,right,left)) with {
+    mono = .5*(l+r);
+    left = model(ba.if(dual,l,mono));
+    right = model(ba.if(dual,r,mono));
+    blend(x,y) = x + engaged*(cos(angle)*x + sin(angle)*y - x);
+};

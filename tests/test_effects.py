@@ -1,19 +1,15 @@
 """Analytic effect checks on short stereo signals and two saved Live arrangements."""
 
 import unittest
-from pathlib import Path
 
 import dawdreamer as daw
 import numpy as np
 
-from ableton2dawdreamer.runtime.automation import automate
-from ableton2dawdreamer.runtime.eq8_source import configure
+from ableton2dawdreamer.runtime.render import make_effect
 from ableton2dawdreamer.runtime.tails import effect_latency, effect_tail
 from tests import FIXTURES
 from tests.audio_compare import render as compare_live
 
-ROOT = Path(__file__).resolve().parent.parent
-RUNTIME = ROOT / "ableton2dawdreamer" / "runtime"
 RATES = (44100, 48000)
 
 
@@ -24,17 +20,7 @@ def process(kind, audio, sample_rate, *, sidechain=None, lanes=None, **controls)
         inputs["key"] = sidechain
     graph = [(engine.make_playback_processor(name, np.ascontiguousarray(data.T, dtype=np.float32)), [])
              for name, data in inputs.items()]
-    effect = engine.make_faust_processor("effect")
-    effect.compile_flags = [*effect.compile_flags, "-I", str(RUNTIME)]
-    if kind in ("eq8", "eq8_os"):
-        controls = configure(effect, kind, controls)
-    else:
-        effect.set_dsp(str(RUNTIME / (kind + ".dsp")))
-    parameters = {p["label"]: p for p in effect.get_parameters_description()}
-    for key, value in controls.items():
-        if not effect.set_parameter(parameters[key]["index"], value):
-            raise AssertionError(f"{kind}: invalid {key}={value}")
-    automate(effect, kind, kind, parameters, lanes, tempo=120, rate=sample_rate, sample_rate=sample_rate)
+    effect = make_effect(engine, "effect", kind, len(inputs), controls, lanes, rate=sample_rate, tempo=120)
     graph.append((effect, list(inputs)))
     if not engine.load_graph(graph) or not engine.render((len(audio) + 1) / sample_rate):
         raise AssertionError(f"{kind} render failed")

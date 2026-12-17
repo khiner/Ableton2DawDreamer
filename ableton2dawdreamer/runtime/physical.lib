@@ -1,16 +1,20 @@
 import("stdfaust.lib");
 
 unit(x) = max(0,min(1,x));
-knob(x) = min(128*x,1+126*x)/127;
+steps(x) = min(128*x,1+126*x);
+knob(x) = steps(x)/127;
+elapsed(reset) = ((+(1)*(1-reset)) ~ _) / ma.SR;
 ratio(st) = pow(2,st/12);
-// Within each octave the measured tuning curve is cubic. Match the
-// first two derivatives of 2^x at zero and meet the octave at x=1.
-frequency(st) = 261.62*pow(2,octave)*(1+x*(a+x*(b+x*(1-a-b)))) with {
-    octave = floor(st/12);
-    x = st/12-octave;
+middleC = 261.62;
+frequency(st) = middleC*octaveRatio(st/12);
+// The measured pitch curve repeats each octave. Interpolate from C to C
+// with a cubic matching the slope and curvature at the lower endpoint.
+octaveRatio(octaves) = pow(2,floor(octaves))*(1+x*(a+x*(b+x*(1-a-b)))) with {
+    x = ma.frac(octaves);
     a = log(2);
     b = a*a/2;
 };
+
 loss(decay) = 162 * pow(700,0-knob(unit(decay)));
 
 // Normal modes are damped rotations. Varying the angle retunes a ringing

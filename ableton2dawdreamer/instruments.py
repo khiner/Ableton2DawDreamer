@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 
 from .analog import analog
+from .tension import tension
 from .physical import collision
 from .live_xml import SYNC_BEATS, flag, integer, number, require, value
 from .operator_envelopes import LEVEL_STAGES, OPERATOR_SYNC_BEATS, SILENT_LEVEL, stage_controls, synced_seconds
@@ -654,6 +655,8 @@ def electric(dev):
 
 
 def parse_instrument(dev, set_path, tempo, *, asset_root=None):
+    if dev.tag == "StringStudio":
+        return tension(dev, tempo)
     if dev.tag == "LoungeLizard":
         return electric(dev)
     if dev.tag == "Collision":

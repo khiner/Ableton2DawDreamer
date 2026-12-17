@@ -3,10 +3,10 @@ import math
 from operator import itemgetter
 from typing import NamedTuple
 
-from .physical import STRIKE_CONTROLLERS
+from .physical import STRIKE_CONTROLLERS, SYNTHS
 
 ALLOCATED = {"operator", "operator_fm", *STRIKE_CONTROLLERS}
-FIXED_VOICES = {"analog", "operator_fm", *STRIKE_CONTROLLERS}
+FIXED_VOICES = {"operator_fm", *SYNTHS}
 
 
 def mono_events(notes, frame, priority):

@@ -6,7 +6,7 @@ from itertools import pairwise
 from pathlib import Path
 from ctypes import c_float
 
-from . import ROOT, dsp_file, operator_source, patch_source, physical, racks, voice_schedule
+from . import ROOT, dsp_file, operator_source, physical, racks, voice_schedule
 from .midi import CLIP_CONTROLLERS, UnboundedNoteEcho
 
 
@@ -123,6 +123,8 @@ def sample_retrigger_tail(controls, velocity, held_seconds):
 
 def instrument_tail(device, root, lowest_pitch=0, *, notes=None, sample_rate=None):
     controls = device["controls"]
+    if device["kind"] == "tension":
+        return physical.tension_tail(controls, device.get("automation", {}))
     if device["kind"] == "electric":
         return physical.electric_tail(controls, device.get("automation", {}), lowest_pitch)
     if device["kind"] == "collision":
@@ -300,6 +302,7 @@ def mono_control_buffer(notes, tempo, rate, settings, tail):
 
     origin = target_pitch = position = hz(60) if linear_hz else 60
     slide_start = 0
+    duration = glide
     for start, end in pairwise([*events, stop]):
         target, overlapping = events[start]
         retrigger = False
@@ -309,12 +312,14 @@ def mono_control_buffer(notes, tempo, rate, settings, tail):
             glide_from_previous = overlapping or (settings.get("always") and played)
             target_pitch = hz(pitch) if linear_hz else pitch
             origin = position if glide and glide_from_previous else target_pitch
+            if settings.get("proportional"):
+                duration = round(glide * abs(target_pitch-origin) / 12)
             played = True
             slide_start = start
             retrigger = current is not None and (not overlapping or not settings["legato"])
         current = target
         # Include the boundary so an interrupted slide resumes at its exact pitch.
-        phase = np.minimum((np.arange(start, end + 1) - slide_start) / max(1, glide), 1) ** curve
+        phase = np.minimum((np.arange(start, end + 1) - slide_start) / max(1, duration), 1) ** curve
         if settings.get("exponential"):
             phase = 1 - np.exp(-10*phase)
         pitches = origin + phase * (target_pitch - origin)
@@ -387,17 +392,6 @@ def sample_glide_buffers(notes, tempo, rate, settings, tail, *, retrigger_contro
             lanes[1, begin:stop] = velocity/127
             lanes[2, begin:end] = 1
         yield lanes
-
-
-def analog_source(device):
-    glide = float(device.get("poly_glide", 0))
-    if device.get("mono_schedule"):
-        entry = "process(f,v,g) = synth(f,v,g,0);"
-    elif glide:
-        entry = "process(prior) = synth(freq,gain,gate,prior);"
-    else:
-        entry = "process = synth(freq,gain,gate,0);"
-    return patch_source("analog", device["controls"] | {"glide": glide}) + entry
 
 
 def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=False):
@@ -552,11 +546,8 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
                                "process(previous) = voiceGlide(freq,gain,gate,previous);")
             source = source.replace(entry, scheduled_voice, 1)
         source = operator_source.specialize(source, params, device.get("automation", {}))
-    elif kind == "analog":
-        source = analog_source(device)
-        params.clear()
-    elif kind in physical.STRIKE_CONTROLLERS:
-        source = physical.source(kind, params, device.get("automation"), explicit=explicit)
+    elif kind in physical.SYNTHS:
+        source = physical.instrument_source(device, rate)
         params.clear()
     if source is not None:
         proc.set_dsp_string(source)

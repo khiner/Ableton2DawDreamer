@@ -3,7 +3,7 @@ model = library("physical.lib");
 
 voice(freq,gain,gate) = excite <: channel(1),channel(-1) : par(i,2,*(level(p.level+modulate(13)))) with {
     trigger = gate>gate';
-    age = ((+(1)*(1-trigger))~_)/ma.SR;
+    age = model.elapsed(trigger);
     started = max(gate)~_;
     key = 12*log(max(1,freq)/261.625565)/log(2);
     velocity = (127*ba.sAndH(gate,gain)-68)/635;

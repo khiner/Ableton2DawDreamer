@@ -1,0 +1,80 @@
+import("stdfaust.lib");
+guitar = library("guitar.lib");
+
+model = nentry("model",0,0,6,1);
+pick(a,b,c,d,e,f,g) = ba.selectn(7,int(model),(a,b,c,d,e,f,g));
+gain = hslider("gain",5,0,10,.001);
+volume = hslider("volume",5,0,10,.001);
+tone(x,cut,boost) = max(0,t)*boost + min(0,t)*cut with { t = (x-5)/5; };
+
+// Input coupling, low-frequency resonance, mid scoop and bright cap.
+// Each column corresponds to a model in Live's selector order.
+front = fi.svf.hp(pick(103,74,45,37,46,38,41),pick(1.18,.8,1.99,1.46,1.76,1.62,1.69))
+      : fi.svf.bell(pick(120,117,110,110,112,98,111),pick(2.47,1.16,.384,.25,1.21,.565,.318),
+                    pick(3.79,11.93,21.87,16.15,23.42,14.34,21.52))
+      : fi.svf.bell(pick(511,580,634,828,477,656,1010),pick(.51,.75,1.05,1.3,.87,.57,.73),
+                    pick(-7.66,-4.23,-7.92,-1.05,-3.49,-7.55,-5.79))
+      : fi.svf.hs(pick(2647,2499,1732,1683,1338,11000,2027),pick(.65,.65,.6,.61,.94,.64,.68),
+                  pick(27.79,20.83,38.54,34.23,5.76,2.02,34.01))
+      : fi.svf.lp(pick(20000,17730,19310,18860,7400,4000,18830),.707);
+
+// Pot response in dB relative to noon. Continue the first slope below 1.
+taper(x,low,mid,upper,high) = low + (mid-low)*min(1,(x-1)/1.5)
+    - mid*ramp(2.5) + upper*ramp(5) + (high-upper)*ramp(7.5)
+    with { ramp(start) = min(1,max(0,(x-start)/2.5)); };
+
+// A brighter response at low gain, and a variable low end on the
+// high-gain channels. The end stop on the gain pot disconnects the input.
+drive = fi.svf.hs(3700,.65,brightness)
+      : fi.svf.ls(220,.52,0-boost)
+      : *(ba.db2linear(inputDB+driveDB+boost)*(gain>0)) with {
+    inputDB = pick(-15.79,-7.58,-13.79,-4.52,10.83,30.72,-24.36);
+    driveDB = taper(gain,pick(-23,-25,-19,-26,-44,-44,-11),pick(-9,-10,-10,-9.5,-26,-26,-4.6),
+                    pick(10,12,5.4,7.4,5.6,5.6,7.2),pick(12,13,10,14,20,20,15));
+    brightness = tone(10-gain,pick(8,11,8,9,17,17,0),pick(4,7,13,14,1,1,0));
+    boost = pick(0,0,0,0,1,1,0)*15*min(1,abs(gain-5)/2);
+};
+
+stack = fi.svf.ls(235,.66,tone(hslider("bass",5,0,10,.001),pick(13,13,15,6,7,3,9),pick(6,6,4,3,5,5,3)))
+      : fi.svf.bell(740,.74,tone(hslider("middle",5,0,10,.001),pick(5,5,1,6,2,8,5),pick(3,3,7,4,2,5,3)))
+      : fi.svf.hs(1100,.71,tone(hslider("treble",5,0,10,.001),pick(9,9,18,8,7,6,11),pick(12,12,8,4,7,7,6)));
+air = fi.svf.hs(4300,.57,tone(hslider("presence",5,0,10,.001),pick(15,15,13,5,6,8,2),pick(5,5,13,20,1,15,10)));
+
+// Split the frequency-dependent saturation threshold around the nonlinear
+// stage so its two shelves cancel in the small-signal limit.
+limitDB = pick(-9,-20.3,-.55,-24.81,-36.6,-24.5,1);
+headroom(sign) = fi.svf.bell(110,pick(1,1.55,1,1,2.55,1.3,1),sign*pick(0,6,0,0,15,5,0))
+               : fi.svf.ls(290,pick(.57,.45,.84,.49,.45,.45,.45),
+                           sign*pick(14,-12+2*(gain-5),-3.74,4.53,6,11.5,14))
+               : fi.svf.hs(2050,.68,sign*pick(-5,4.2,-4.93,4.94,13.7,9,-3.68));
+// Blues and Heavy drive the power stage as the master opens up.
+blues = model==2;
+master = select2(blues,standard,bluesLevel) with {
+    t = max(0,volume-5);
+    standard = (min(1,volume/5)+t*(.6+.08*t))
+             * ba.db2linear((model==5)*taper(max(1,volume),1.1,-1.4,-4.8,2));
+    bluesLevel = min(1.07,.018*min(1,volume)^3+.2455*max(0,volume-1))
+          + 4.43*max(0,volume-9)^4;
+};
+masterDrive = pick(1,1,max(1,master),1,1,pow(max(.001,master),.38),1);
+// Model the Blues bass boost and phase lag with a bypass capacitor.
+// Its pole moves up as the volume pot opens.
+bypassCap(x) = x+boost*fi.lowpass(1,pole,x) with {
+    pole = 6+ma.SR*.031*max(0,volume-6.6);
+    boost = blues*min(1,10-volume)*ma.SR*.0086*(max(0,volume-5.55)+max(0,volume-6.6))/pole;
+};
+masterTone = bypassCap : fi.svf.hs(3400,.5,rolloff) with {
+    rolloff = (model==6)*tone(volume,-7,-13) - blues*13*max(0,volume-9)^2;
+};
+clip(x) = ma.tanh(x+bias)-ma.tanh(bias) with { bias=pick(.12,.23,.09,.15,.05,.07,.04); };
+// Preserve the phase rotation of the wet path for parallel blends.
+phase(x) = delayed : fi.tf2(a,b,1,b,a) with {
+    a = pick(.43,.55,.39,.41,.24,.27,.39);
+    b = pick(.38,.49,.34,.43,-.15,-.18,.31);
+    invert = fi.tf1(-.634,1,-.634);
+    delayed = select2(model==1,x,x : invert : invert : *(-1))@3;
+};
+powerStage = headroom(-1) : *(masterDrive*ba.db2linear(0-limitDB)) : clip : headroom(1);
+channel = front : drive : stack : masterTone : powerStage : air : fi.highpass(1,18) : phase
+        : *(master/masterDrive*ba.db2linear(limitDB));
+process = guitar.stereo(channel);

@@ -339,7 +339,7 @@ def effect_tail(effect, rate):
             q = 1 / (1 / 67 + 2.18 * (1 - boom)**4.09)
             return max(.25, .2 + 17 * q / (math.pi * hz))
         return .25
-    if kind in ("pedal", "pedal_hq"):
+    if kind in ("pedal", "pedal_hq", "amp", "cabinet"):
         return .55 if any(values("wet", 1)) else 0.0
     if kind == "resonators":
         return _resonators_tail(values, rate, effect.get("tuning"))

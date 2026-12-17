@@ -1,10 +1,11 @@
-"""Specialize the normal modes once per saved acoustic body."""
+"""Build Faust voices and estimate decay times for Live's physical instruments."""
 import math
 
 from . import patch_source
 from .midi import CLIP_CONTROLLERS, PITCH_BEND
 
-STRIKE_CONTROLLERS = {"collision": CLIP_CONTROLLERS, "electric": (PITCH_BEND,)}
+STRIKE_CONTROLLERS = {"collision": CLIP_CONTROLLERS, "electric": (PITCH_BEND,), "tension": CLIP_CONTROLLERS}
+SYNTHS = {"analog", *STRIKE_CONTROLLERS}
 
 
 def knob(x):
@@ -37,30 +38,50 @@ def modes(shape, quality, aspect_ratio):
             yield ratio, n, 0
 
 
-def source(kind, controls, automation=None, *, midi=False, explicit=False):
-    """Compile away unused models, routes and quality levels before synthesis."""
-    controls = controls | dict.fromkeys(STRIKE_CONTROLLERS.get(kind, ()), 0)
-    definitions = []
-    for suffix in {"corpus": ("",), "collision": ("1", "2"), "electric": ()}[kind]:
+def _geometry(controls, *suffixes):
+    for suffix in suffixes:
         index = f"({suffix})" if suffix else ""
         prefix = suffix + "," if suffix else ""
         shape = controls["shape"+suffix]
         if shape >= 5:
             continue
         partials = list(modes(shape, controls["quality"+suffix], controls["ratio"+suffix]))
-        definitions.append(f"count{index} = {len(partials)};")
+        yield f"count{index} = {len(partials)};"
         for i, (mult, x, y) in enumerate(partials):
-            definitions.append(f"geometry({prefix}{i}) = {mult},{x},{y};")
-    program = patch_source(kind, controls, automation or (), definitions)
-    if kind == "corpus":
-        program += "process = corpus;" if midi else "process(l,r) = corpus(l,r,0,1);"
-    elif explicit:
-        program += "process(f,v,g,a) = voice(f,v,g) : *(a),*(a);"
-    else:
-        program += """process = voice(hslider("freq",440,1,24000,.01),
-                                   hslider("gain",1,0,1,.001),button("gate"));
-                      effect = _,_;"""
-    return program
+            yield f"geometry({prefix}{i}) = {mult},{x},{y};"
+
+
+def corpus_source(controls, lanes, midi):
+    program = patch_source("corpus", controls, lanes or (), _geometry(controls, ""))
+    return program + ("process = corpus;" if midi else "process(l,r) = corpus(l,r,0,1);")
+
+
+def instrument_source(device, rate):
+    """Specialize the patch and connect either native MIDI or scheduled voice inputs."""
+    kind = device["kind"]
+    controls = device["controls"] | dict.fromkeys(STRIKE_CONTROLLERS.get(kind, ()), 0)
+    lanes = device.get("automation") or ()
+    glide = float(device.get("poly_glide", 0))
+    extra = ()
+    if kind == "collision":
+        extra = _geometry(controls, "1", "2")
+    elif kind == "tension":
+        extra = tension_source(controls, rate, lanes)
+    if kind in ("analog", "tension"):
+        controls["glide"] = glide
+    program = patch_source(kind, controls, lanes, extra)
+    if device.get("explicit_voice"):
+        entry = "process(f,v,g,a,prior) = synth(f,v,g,prior)" if glide else "process(f,v,g,a) = voice(f,v,g)"
+        return program + entry + " : *(a),*(a);"
+    if device.get("mono_schedule"):
+        return program + "process = voice;"
+    program += """
+freq = hslider("freq",440,1,24000,.01);
+gain = hslider("gain",1,0,1,.001);
+gate = button("gate");
+effect = _,_;
+"""
+    return program + ("process(prior) = synth(freq,gain,gate,prior);" if glide else "process = voice(freq,gain,gate);")
 
 
 def decay_scale(decay, shape):
@@ -101,6 +122,65 @@ def collision_tail(c, note=None):
     return noise + (max(durations, default=0) if c["parallel"] else sum(durations))
 
 
+TENSION_RELEASE_LIMIT = 36
+TENSION_LOSS = 180.6  # inverse seconds at middle C with minimum decay
+
+
+def tension_release(c, lanes):
+    decay = 1 if "stringDecay" in lanes else min(1, c["stringDecay"] + abs(c["stringDecayKbdMod"]))
+    ratio = 0 if "stringDecayRatio" in lanes else c["stringDecayRatio"]
+    # Bound the slowest pitch-scaled loss. Rounding the release ratio
+    # down a step also covers float32 values just below a knob detent.
+    middle_c = 440 * 2**(-9/12)
+    scale = (.47*48000/middle_c)**.1
+    rate = TENSION_LOSS / scale * 1000**(knob(ratio) - 1/127 - knob(decay))
+    return min(TENSION_RELEASE_LIMIT, 18/rate) if ratio else TENSION_RELEASE_LIMIT
+
+
+def tension_source(controls, rate, lanes):
+    """Tune four independent paths to prime sample lengths to avoid shared resonances."""
+    scale = (.3, .7, 1, 1.3, 2)[controls["size"]]
+    paths = ((5.422, 6.53, 7.6, 9.34), (2.375, 2.86, 5.39, 10),
+             (1.25, 1.83, 2.427, 3.44), (6.51, 7.825, 8.75, 11.5))[controls["body"]]
+
+    def frames(ms):
+        n = int(ms * scale * rate / 1000)
+        while any(n % k == 0 for k in range(2, math.isqrt(n)+1)):
+            n -= 1
+        return n
+
+    yield f"stringLoss = {TENSION_LOSS};"
+    # A heavy pad can move after the string dies. Let it settle within
+    # the render allowance, leaving a quarter second for the output filter.
+    limit = min(TENSION_RELEASE_LIMIT, .5 + tension_release(controls, lanes))
+    yield f"maxRelease = {limit};"
+    yield f"scatter = {.29126 * math.sqrt(scale)};"
+    for i, (length, diffuser) in enumerate(zip(paths, (1, 1.09, 1.39, 1.615))):
+        yield f"path({i}) = {frames(length)}; diffuser({i}) = {frames(diffuser)};"
+
+
+def tension_tail(c, lanes):
+    """Allow the string, filter and body to decay in series."""
+    release = tension_release(c, lanes)
+    if c["useFilter"]:
+        mode = c["filterMode"]
+        if mode >= 8:
+            release += 18 * 30 / (math.pi * 135)
+        else:
+            # Modulation can reach the bottom of the cutoff range. Include
+            # the slow real pole of an overdamped section as well.
+            moving = "filterQFactor" in lanes or any(c["filterQFactor"+m+"Mod"] for m in ("Kbd", "LFO", "Env"))
+            q = 120 if moving or "opHostChannelPressure" in lanes else .1 * 1200**knob(c["filterQFactor"])
+            if mode in (1, 7):
+                q = math.sqrt(q)
+            release += (24 if mode % 2 else 18) * max(5, q) / (math.pi * 30)
+    if c["useBody"]:
+        decay = 1 if "bodyDecay" in lanes else c["bodyDecay"]
+        # The longest path can traverse its diffuser several times per round trip.
+        release += 4 * .04 * 15**knob(decay)
+    return .75 + release
+
+
 def electric_tail(controls, lanes, lowest_pitch):
     """Allow the slowest fork at full downward bend 20 e-folds after key-up."""
     release = 1 if "forkReleaseTime" in lanes else controls["forkReleaseTime"]
@@ -111,28 +191,41 @@ def electric_tail(controls, lanes, lowest_pitch):
 
 
 def strike_notes(notes, rate, tempo, device):
-    """Snap strikes to the instrument clock, which pauses across idle blocks."""
+    """Snap strikes and Tension damper returns to the instrument clock."""
     controls = device["controls"]
-    electric = device["kind"] == "electric"
+    kind = device["kind"]
     frames_per_beat = 60 * rate / tempo
     tick = round(rate / 1000)
-    block, origin, active_until = 512, 16, 0
+    # Tension's clock keeps running across gaps. Its ticks are aligned
+    # 32 frames ahead of the corresponding millisecond boundary.
+    tension = kind == "tension"
+    block, origin, active_until = 512, -32 if tension else 16, 0
+
+    def frame_at(beat):
+        return math.ceil(round(beat * frames_per_beat, 8))
+
+    def align(frame):
+        snapped = frame - (frame - origin) % tick
+        return snapped + tick if snapped < frame // block * block else snapped
+
     result = []
     for pitch, velocity, beat, duration in sorted(notes, key=lambda n: n[2]):
-        frame = math.ceil(round(beat * frames_per_beat, 8))
-        start = frame // block * block
-        origin += max(0, start - active_until)
-        snapped = frame - (frame - origin) % tick
-        # Respect the host block boundary, then allow one tick for hammer contact.
-        if snapped < start:
-            snapped += tick
-        if electric:
-            snapped += tick
+        frame = frame_at(beat)
+        if tension:
+            start = align(frame)
+            end = align(frame_at(beat + duration))
+            result.append((pitch, velocity, start / frames_per_beat, max(1, end-start) / frames_per_beat))
+            continue
+
+        origin += max(0, frame // block * block - active_until)
+        snapped = align(frame)
+        if kind == "electric":
+            snapped += tick  # Allow one tick for hammer contact.
         result.append((pitch, velocity, snapped / frames_per_beat, duration))
-        # Electric ticks for three seconds after key-up. Both instruments
-        # idle for another 90 ms and one export block before sleeping.
+        # Allow the release clock to idle another 90 ms and one export block.
+        # Electric uses a three-second estimate after key-up.
         held = duration*60/tempo
-        seconds = held + 3 if electric else collision_tail(controls, (pitch, velocity, held))
+        seconds = collision_tail(controls, (pitch, velocity, held)) if kind == "collision" else held + 3
         end = snapped + rate*(seconds + .09)
         active_until = max(active_until, (math.ceil(end / block) + 1)*block)
     return result
