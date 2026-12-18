@@ -522,6 +522,8 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
             source = source.replace("effect = _,! <: _,_;", "effect = /(1024),/(1024);")
         elif drift_mode == "mono":
             entry = "process = monoStack <: _,_;"
+        elif explicit:
+            entry = "process(f,v,g,a) = driftVoice(f,v,g,polyPhaseReset) : _,! : *(a) <: _,_;"
         elif device.get("mono_schedule"):
             entry = "process(f,v,g) = driftVoice(f,v,g,0) : _,! <: _,_;"
         if entry:

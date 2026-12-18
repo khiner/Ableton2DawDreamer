@@ -282,6 +282,8 @@ def effect_latency(effect, rate):
     if not effect.get("enabled", True):
         return 0
     kind = effect["kind"]
+    if kind == "redux" and not effect["controls"].get("eco"):
+        return 60  # Two 30-frame sinc kernels, for capture and reconstruction.
     if kind == "eq8_os" or (kind == "saturator" and effect["controls"].get("hq")):
         return 16
     if kind.startswith("glue") and kind.endswith("_os"):

@@ -101,10 +101,10 @@ def drift_clock(device, prefix, tempo):
     return tempo / (60*SYNC_BEATS[division]), 0
 
 
-def drift_envelope(device, index, prefix=""):
-    return {prefix + stage if prefix else stage.lower():
-            number(device, f"Envelope{index}_{stage}", 0, 1 if stage == "Sustain" else 60)
-            for stage in LEVEL_STAGES}
+DRIFT_ENVELOPES = {
+    i: {f"Envelope{i}_{stage}": stage.lower() if i == 1 else "mod"+stage for stage in LEVEL_STAGES}
+    for i in (1, 2)
+}
 
 
 def drift_fields(d):
@@ -120,8 +120,7 @@ def drift_fields(d):
     for i in (1, 2):
         fields[f"Filter_ModAmount{i}"] = f"cutoffMod{i}"
         fields[f"PitchModulation_Amount{i}"] = f"pitchMod{i}"
-        for stage in LEVEL_STAGES:
-            fields[f"Envelope{i}_{stage}"] = stage.lower() if i == 1 else "mod"+stage
+        fields.update(DRIFT_ENVELOPES[i])
         if value(d, f"Mixer_OscillatorOn{i}") == "true":
             fields[f"Mixer_OscillatorGain{i}"] = "level" if i == 1 else "level2"
     if value(d, "Mixer_NoiseOn") == "true":
@@ -133,10 +132,14 @@ def drift_fields(d):
 
 
 def drift(d, tempo=120, automation=()):
+    def envelope(index):
+        return {key: number(d, path, 0, 1 if path.endswith("_Sustain") else 60)
+                for path, key in DRIFT_ENVELOPES[index].items()}
+
     poly_depth = number(d, "Global_PolyVoiceDepth", 0, 1)
     highpass = number(d, "Filter_HiPassFrequency", 9.99, 20480)
     wave = integer(d, "Oscillator1_Type", 6)
-    controls = drift_envelope(d, 1)
+    controls = envelope(1)
     transpose = number(d, "Global_Transpose", -48, 48)
     volume = number(d, "Global_Volume", 0)
     if {"level", "level2", "noiseLevel", "master"} & set(automation):
@@ -152,15 +155,12 @@ def drift(d, tempo=120, automation=()):
         level=volume * number(d, "Mixer_OscillatorGain1", 0),
     )
     shape = number(d, "Oscillator1_Shape", 0, 1)
-    wave_controls = dict(wave1=wave, shape=shape)
-    if shape or wave not in (1, 4) or "shape" in automation:
-        controls.update(wave_controls)
+    shaped = bool(shape) or wave not in (1, 4) or "shape" in automation
     if integer(d, "Filter_Type", 1):
         controls["filterTypeII"] = 1
     if highpass > 10.01:
         controls["highpass"] = highpass
-    depth = number(d, "Global_DriftDepth", 0, 1)
-    if depth:
+    if depth := number(d, "Global_DriftDepth", 0, 1):
         controls["driftDepth"] = depth
     modulation_sources = set()
     for prefix, path in (("cutoff", "Filter_Mod"), ("pitch", "PitchModulation_")):
@@ -174,30 +174,27 @@ def drift(d, tempo=120, automation=()):
         amount = number(d, f"ModulationMatrix_Amount{slot}", -1, 1)
         if not amount and f"matrixAmount{slot}" not in automation:
             continue
-        target = integer(d, f"ModulationMatrix_Target{slot}", 11)
-        if target == 0:
+        target = integer(d, f"ModulationMatrix_Target{slot}", 11) - 1  # None precedes the destinations.
+        if target < 0:
             continue
         source = integer(d, f"ModulationMatrix_Source{slot}", 6)
-        # The saved destination menu starts with None.
-        target -= 1
         if (target == 8 and source == 2) or (target == 9 and source in (1, 2)):
             raise ValueError(f"Drift/ModulationMatrix_Target{slot} requires a non-feedback clock modulation route")
-        controls.update({
-            f"matrixAmount{slot}": amount,
-            f"matrixSource{slot}": source,
-            f"matrixTarget{slot}": target,
-        })
+        controls[f"matrixAmount{slot}"] = amount
+        controls[f"matrixSource{slot}"] = source
+        controls[f"matrixTarget{slot}"] = target
         modulation_sources.add(source)
-        if target == 1:
-            controls.update(wave_controls)
+        shaped |= target == 1
         if target in (8, 9):
             modulation_sources.add(2 if target == 8 else 1)
-    routed_modulation = bool(modulation_sources)
     shape_mod = number(d, "Oscillator1_ShapeMod", -1, 1)
     if shape_mod or "shapeMod" in automation:
         shape_source = integer(d, "Oscillator1_ShapeModSource", 6)
-        controls.update(wave_controls, shapeMod=shape_mod, shapeSource=shape_source)
+        controls.update(shapeMod=shape_mod, shapeSource=shape_source)
         modulation_sources.add(shape_source)
+        shaped = True
+    if shaped:
+        controls.update(wave1=wave, shape=shape)
     if 2 in modulation_sources:
         lfo_rate, ratio = drift_clock(d, "Lfo", tempo)
         lfo_shape = integer(d, "Lfo_Shape", 8)
@@ -210,16 +207,14 @@ def drift(d, tempo=120, automation=()):
                         lfoAmount=number(d, "Lfo_Amount", 0, 1),
                         lfoReset=flag(d, "Lfo_Retrigger"))
     if 1 in modulation_sources:
-        envelope_mode = integer(d, "Global_Envelope2Mode", 1)
-        if envelope_mode == 0:
-            controls.update(drift_envelope(d, 2, "mod"))
+        if integer(d, "Global_Envelope2Mode", 1) == 0:
+            controls.update(envelope(2))
         else:
             rate, ratio = drift_clock(d, "CyclingEnvelope", tempo)
             controls.update(cycleEnabled=1, cycleRate=rate, cycleRatio=ratio,
                             cycleTilt=number(d, "CyclingEnvelope_MidPoint", 0, 1),
                             cycleHold=number(d, "CyclingEnvelope_Hold", 0, 1))
-    tracking = number(d, "Filter_Tracking", 0, 1)
-    if tracking:
+    if tracking := number(d, "Filter_Tracking", 0, 1):
         controls["tracking"] = tracking
     if not flag(d, "Mixer_OscillatorOn1"):
         controls["level"] = 0
@@ -237,12 +232,7 @@ def drift(d, tempo=120, automation=()):
         controls["noiseLevel"] = volume * number(d, "Mixer_NoiseLevel", 0)
         controls["bypassNoise"] = 1 - flag(d, "Filter_NoiseThrough")
     voices = (4, 8, 16, 24, 32)[int(number(d, "Global_VoiceCount", 0, 4))]
-    expanded_controls = ("highpass", "filterTypeII", "tracking", "wave1", "level2", "noiseLevel",
-                         "driftDepth")
-    # The original saw and triangle profiles use the reset model qualified on
-    # their summed chord releases. Expanded patches track the saved switch.
-    baseline = not routed_modulation and not any(controls.get(key) for key in expanded_controls)
-    reset = 1 if baseline else flag(d, "Global_ResetOscillatorPhase")
+    reset = flag(d, "Global_ResetOscillatorPhase")
     controls["polyPhaseReset"] = reset
     device = dict(kind="drift", voices=voices, controls=controls)
     if poly_depth:
@@ -253,18 +243,12 @@ def drift(d, tempo=120, automation=()):
         name, count = (("mono", 1), ("stereo", voices // 2), ("unison", voices // 4))[mode - 1]
         device.update(drift_voice_mode=name, voices=count)
         controls["voiceDepth"] = number(d, f"Global_{name.title()}VoiceDepth", 0, 1)
-        if baseline:
-            reset = flag(d, "Global_ResetOscillatorPhase")
         controls["monoPhaseReset" if name == "mono" else "stackPhaseReset"] = reset
         if name == "mono":
             legato = bool(flag(d, "Global_Legato"))
-            device["mono_schedule"] = dict(
-                legato=legato,
-                glide=0.445 * number(d, "Global_Glide", 0, 2) if legato else 0,
-                glide_curve=.5,
-                linear_hz=True,
-                phase_reset=bool(reset),
-            )
+            glide = 0.445 * number(d, "Global_Glide", 0, 2) if legato else 0
+            device["mono_schedule"] = dict(legato=legato, glide=glide, glide_curve=.5,
+                                           linear_hz=True, phase_reset=bool(reset))
     return device
 
 

@@ -344,13 +344,10 @@ def _generate(source, notes, controllers, beats, clock, rate, audio):
 def _travel(tag, key, low):
     if tag == "TrackSendHolder" or (tag == "Operator" and key.startswith("opLevel")) or (tag, key) == ("DrumBuss", "trim"):
         return lambda gain: parameters._inverse(send_db, 20*np.log10(max(gain, .00031623))), lambda x: 10**(send_db(x)/20)
-    if ((tag in ("Mixer", "MixerDevice") and key == "level") or (tag == "Operator" and key == "opVolume")
-            or (tag in ("Compressor2", "Gate") and key == "threshold")):
-        return parameters.mixer_travel, lambda x: 10**(parameters.mixer_db(x)/20)
-    if tag == "StereoGain" and key == "width":
-        return np.sqrt, np.square
-    if tag == "StereoGain" and key == "level":
-        return parameters.utility_travel, parameters.utility_gain
+    if (tag, key) in (("Mixer", "level"), ("Operator", "opVolume")):
+        return parameters.FADER
+    if scale := parameters.MAPPED_KNOBS.get((tag, key)):
+        return scale
     if low > 0 and parameters.logarithmic(tag, key):
         return np.log, np.exp
     return None, None

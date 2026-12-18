@@ -14,7 +14,7 @@ import soundfile as sf
 from . import (ROOT, audio_clips, cabinet, dsp_file, eq8_source, impulse, instruments, macros, midi_sidechain, modulators,
                noise_stream, operator_controllers, operator_oversample, physical, racks, sampler, sfizz, voice_schedule)
 from . import mix_stems as stem_export
-from .parameters import EXTERNAL_BYPASS
+from .parameters import EXTERNAL_BYPASS, SAMPLED_KNOBS
 from .automation import (
     LATENCY_ALIGNED_AUTOMATION, activator_curve, automate, control_values, controller_curve, effect_automation_block,
     mixer_controls, mixer_has_gain, operator_updates, selector_curves,
@@ -443,16 +443,22 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             # Never allocate more independent synth voices than note attacks.
             instrument = dict(instrument, voices=min(instrument["voices"], max(1, len(notes))))
         controls = instrument["controls"]
+        lanes = instrument.get("automation", {})
+        clock = None
+        if kind == "drift" and notes and (controls.get("driftDepth") or controls.get("lfoShape") in (5, 6)):
+            clock = np.arange(math.ceil((note_end + release)*sample_rate) + 1, dtype=np.float32)/sample_rate
 
         def voice(name, **options):
             patch = dict(instrument, **options) if options else instrument
             processor = instruments.make_instrument(host, name, patch, root, sample_rate, neutral_unrouted_hosts=True)
-            if patch.get("automation"):
+            if lanes or clock is not None:
                 params = {p["label"]: p for p in processor.get_parameters_description()}
-                automate(processor, track_name, kind, params, patch["automation"],
+                automate(processor, track_name, kind, params, lanes,
                          tempo=tempo, rate=rate, sample_rate=sample_rate, bend=bend,
                          drift_controllers=drift_controllers, first_note=first_note,
                          specialized=controls if kind in physical.SYNTHS or kind == "operator_fm" else ())
+                if clock is not None and not processor.set_automation(params["driftClock"]["name"], clock):
+                    raise ValueError(f"{track_name}: could not schedule Drift note variation")
             return processor
 
         def connect_voice(processor, buffer=None, suffix="_controls"):
@@ -504,12 +510,6 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
 
             return voice_bank(slot_buffers(), "voice", explicit_voice=True)
         processor = voice(key)
-        if kind == "drift" and (controls.get("driftDepth") or controls.get("lfoShape") in (5, 6)) and notes:
-            frames = max(1, math.ceil((note_end + release)*sample_rate) + 1)
-            clock = np.arange(frames, dtype=np.float32)/sample_rate
-            clock_name = next(p["name"] for p in processor.get_parameters_description() if p["label"] == "driftClock")
-            if not processor.set_automation(clock_name, clock):
-                raise ValueError(f"{track_name}: could not schedule Drift note variation")
         inputs = 3 if scheduled else int(bool(poly_glide))
         if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (inputs, 2):
             raise ValueError(f"{track_name}: expected a stereo Faust instrument")
@@ -579,7 +579,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             drift_controllers = {}
             for lane_name, points in automation.items():
                 updates = operator_updates(lane_name, points, rate, tempo)
-                if updates is not None:
+                if (instrument["kind"], lane_name) in SAMPLED_KNOBS:
+                    block = 1  # Latch the current value on the exact note frame.
+                elif updates is not None:
                     block = math.gcd(block, *updates)
                 elif instrument["kind"] == "drift" and lane_name in ("driftHostWheel", "driftHostPressure"):
                     events = operator_controllers.midi_controller_events(points, rate, tempo)

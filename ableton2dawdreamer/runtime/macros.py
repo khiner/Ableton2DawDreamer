@@ -14,15 +14,9 @@ def _interpolate(tag, key, low, high, fraction):
     if fraction == 1:
         return high
 
-    def travel(scale):
-        return (1-fraction)*scale(low) + fraction*scale(high)
-
-    if (tag == "MixerDevice" and key == "level") or (tag in ("Compressor2", "Gate") and key == "threshold"):
-        return 10**(parameters.mixer_db(travel(parameters.mixer_travel))/20)
-    if tag == "StereoGain" and key == "width":
-        return travel(math.sqrt)**2
-    if tag == "StereoGain" and key == "level":
-        return parameters.utility_gain(travel(parameters.utility_travel))
+    if scale := parameters.MAPPED_KNOBS.get((tag, key)):
+        forward, inverse = scale
+        return inverse((1-fraction)*forward(low) + fraction*forward(high))
     if low > 0 and high > 0 and parameters.logarithmic(tag, key):
         return low * (high/low)**fraction
     return low + fraction*(high-low)

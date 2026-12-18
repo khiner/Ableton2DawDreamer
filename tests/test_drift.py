@@ -14,6 +14,23 @@ from tests.test_render import render_cli
 
 
 class DriftMeasurements(unittest.TestCase):
+    def test_attack_sweep_retriggers_from_the_releasing_voice(self):
+        song = parse(FIXTURES / "devices/Drift.als")
+        track = song["tracks"][0]
+        track.update(effects=[], sends={}, notes=[(69, 100, .25+i, .49) for i in range(8)])
+        song["end"] = 8
+        self.assertFalse(track["instrument"]["controls"]["polyPhaseReset"])
+        track["instrument"]["automation"] = {"attack": [
+            [0, .002], [1, .002], [3, .32], [4.75, .32], [7, .002]]}
+        output = Path(self.enterContext(TemporaryDirectory())) / "attack.wav"
+        # Live 12.4.17, 20 ms windows on the rising ramp, plateau and falling ramp.
+        for rate in (44100, 48000):
+            render(song, output, rate, tail=0)
+            audio, _ = sf.read(output)
+            levels = [10*np.log10(np.mean(audio[round(t*rate):round((t+.02)*rate)]**2))
+                      for t in (1.14, 1.18, 1.64, 1.79, 2.68, 2.78)]
+            np.testing.assert_allclose(levels, [-31.13, -23.40, -40.54, -26.77, -28.46, -21.98], atol=.15)
+
     def test_basic_profile_against_live(self):
         source = FIXTURES / "devices/Drift.als"
         song = parse(source)

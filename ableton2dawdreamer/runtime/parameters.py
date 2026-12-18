@@ -168,7 +168,6 @@ LOG_CONTROLS = {
         ("MidiArpeggiator", "arpeggiator", {"milliseconds", "velocity_decay_ms"}),
         ("Overdrive", "overdrive", {"center_hz"}),
         ("Limiter", "limiter", {"release_ms"}),
-        ("Redux2", "redux", {"hz"}),
         ("Chorus2", "chorus_ensemble", {"rate"}),
         ("AutoPan2", "auto_pan", {"rate"}),
         ("PhaserNew", "flanger", {"rate", "rate2", "cutoff", "safe_bass", "env_attack", "env_release"}),
@@ -185,7 +184,7 @@ LOG_CONTROLS = {
         ("Tube", "dynamic_tube", {"attack_ms", "release_ms"}),
         ("Operator", "operator_fm", {"opCutoff"} | {
             key for key, divisor in DIVISORS["Operator"].items() if divisor == 1000}),
-        ("Drift", "drift", {"cutoff", "highpass", "lfoRate", "attack", "decay", "release",
+        ("Drift", "drift", {"cutoff", "highpass", "lfoRate", "decay",
                             "modAttack", "modDecay", "modRelease"}),
         ("OriginalSimpler", "simpler", {"filterHz", "lfoRate", *DIVISORS["OriginalSimpler"]}),
         ("DrumCell", "drum_sampler", {"filterHz", "attack", "hold", "decay"}),
@@ -278,3 +277,28 @@ def utility_travel(gain):
 
 def utility_gain(x):
     return UTILITY_KNEE*(2*x)**UTILITY_POWER if x < .5 else 10**(35*(x-1)/20)
+
+
+def _power(low, high, exponent):
+    span = high - low
+    return (lambda value: (max(0., value-low)/span)**exponent,
+            lambda position: low + span*position**(1/exponent))
+
+
+# These controls update in increments of normalized knob travel.
+SAMPLED_KNOBS = {
+    ("redux", "hz"): _power(20, 40000, .3),
+    ("drift", "attack"): _power(0, 60, .2),
+    ("drift", "release"): _power(.01, 60, .2),
+}
+
+_XML_TAG = {"redux": "Redux2", "drift": "Drift"}
+FADER = mixer_travel, lambda x: 10**(mixer_db(x)/20)
+MAPPED_KNOBS = {
+    ("MixerDevice", "level"): FADER,
+    ("Compressor2", "threshold"): FADER,
+    ("Gate", "threshold"): FADER,
+    ("StereoGain", "level"): (utility_travel, utility_gain),
+    ("StereoGain", "width"): (math.sqrt, lambda x: x**2),
+    **{(_XML_TAG[kind], key): scale for (kind, key), scale in SAMPLED_KNOBS.items()},
+}

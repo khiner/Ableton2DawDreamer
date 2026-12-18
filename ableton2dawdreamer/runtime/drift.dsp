@@ -10,8 +10,32 @@ triangleAt(phase) = 1-4*abs(ma.frac(phase+0.25)-0.5);
 bandlimitedSaw(ramp,step) = 2*ramp-1-os.polyblep(step,ramp);
 saturatedSine(sine) = ma.tanh(2*sine)/ma.tanh(2);
 
-driftVoice(freq,gain,gateSignal,resetPhase) = voice*active,active with {
-    gate = gateSignal>0;
+releaseLimit(resetPhase) = select2(resetPhase,0.0009925,0.001);
+// A resetting oscillator fades an unfinished release before restarting.
+// A free-running one attacks from the current envelope level.
+ampEnvelope(gateSignal,resetPhase) = advance ~ (_,_) with {
+    attack = nentry("attack",0.001,0,60,0.00001);
+    decay = nentry("decay",0.6,0,60,0.00001);
+    sustain = nentry("sustain",0.7,0,1,0.00001);
+    release = nentry("release",0.6,0,60,0.00001);
+    advance(held,last) = down,level with {
+        ringing = last>releaseLimit(resetPhase);
+        fading = resetPhase & (gateSignal>0) & (held==0) & ringing;
+        down = (gateSignal>0) & (fading==0);
+        rising = down>held;
+        start = ba.sAndH(rising,last*ringing);
+        frames = max(1,ba.sAndH(rising,attack)*ma.SR);
+        elapsed = down : +~(*(down));
+        ramp = start + (1-start)*min(1,elapsed/frames);
+        tau = select2(down,select2(fading,release,0.001)/6.913,decay/log(1000));
+        target = down*sustain;
+        level = select2(down & (elapsed-1<frames),target+ba.tau2pole(tau)*(last-target),ramp);
+    };
+};
+
+driftVoice(freq,gain,gateSignal,resetPhase) =
+    ampEnvelope(gateSignal,resetPhase) : tone(freq,gain,gateSignal,resetPhase);
+tone(freq,gain,gateSignal,resetPhase,gate,env) = voice*active,active with {
     noteTrigger = (gate>gate')|(gateSignal>1);
     master = hslider("master",1,0,64,.00001);
     transpose = hslider("transpose",0,-48,48,.001);
@@ -21,9 +45,8 @@ driftVoice(freq,gain,gateSignal,resetPhase) = voice*active,active with {
     f = min(0.45*ma.SR,freq*pow(2,(tune+pitchOffset)/12));
     // Integrate phase in radians and reset at note-on.
     step = 2*ma.PI*f/ma.SR;
-    releaseFloor = select2(resetPhase,0.0009925,0.001);
     runPhase = resetPhase | active;
-    phaseStep = step*runPhase;
+    phaseStep = step*runPhase';
     advance(prev) = select2(resetPhase*noteTrigger,prev+phaseStep-2*ma.PI*(prev+phaseStep>=2*ma.PI),0);
     phase = ma.frac((advance ~ _)/(2*ma.PI)+2.2*f/ma.SR);
     saw = bandlimitedSaw(ma.frac(phase+0.5),f/ma.SR);
@@ -74,24 +97,17 @@ driftVoice(freq,gain,gateSignal,resetPhase) = voice*active,active with {
     res = min(0.7,max(0,nentry("resonance",0,0,0.7,0.0001)+centeredMatrix(6)));
     q = 1/(2.385-2.4*res);
     filterHz = ma.SR/ma.PI * atan(ma.PI*cutoff*(1.013-0.07*res*res)/ma.SR);
-    attack = nentry("attack",0.001,0,60,0.00001);
-    decay = nentry("decay",0.6,0,60,0.00001);
-    sustain = nentry("sustain",0.7,0,1,0.00001);
-    release = nentry("release",0.6,0,60,0.00001);
     age = gate : +~(*(gate));
-    attackFrames = max(1,attack*ma.SR);
-    pole = ba.tau2pole(select2(gate,release/6.913,decay/log(1000)));
-    envelope(sustain,pole,frames,attacking) = advance ~ _ with {
-        target = gate*sustain;
-        advance(previous) = select2(attacking,target+pole*(previous-target),min(1,age/frames));
-    };
-    env = envelope(sustain,pole,attackFrames,(age-1<attackFrames)&(gate>0));
     modAttack = nentry("modAttack",0,0,60,0.00001);
     modDecay = nentry("modDecay",0,0,60,0.00001);
     modSustain = nentry("modSustain",0,0,1,0.00001);
     modRelease = nentry("modRelease",0,0,60,0.00001);
     modPole = ba.tau2pole(max(1/ma.SR,select2(gate,modRelease,modDecay))/log(1000));
-    modEnv = envelope(modSustain,modPole,max(1,modAttack*ma.SR),gate & (age<=modAttack*ma.SR));
+    modEnv = advanceMod ~ _ with {
+        target = gate*modSustain;
+        frames = modAttack*ma.SR;
+        advanceMod(previous) = select2(gate & (age<=frames),target+modPole*(previous-target),age/max(1,frames));
+    };
     matrixAmount(i) = nentry("matrixAmount%i",0,-1,1,0.0001);
     matrixSource(i) = nentry("matrixSource%i",0,0,6,1);
     matrixTarget(i) = nentry("matrixTarget%i",0,0,10,1);
@@ -108,14 +124,14 @@ driftVoice(freq,gain,gateSignal,resetPhase) = voice*active,active with {
     routeGain(d,i) = 1-(matrixTarget(i)==d)*attenuation(matrixSource(i),matrixAmount(i));
     matrixGain(d) = routeGain(d,1) * routeGain(d,2) * routeGain(d,3);
     // The clock sources are independent of both oscillator phases.
-    clockSource(i) = ba.selectn(7,int(i))(env,modEnv,0,keyMod,gain,wheel,pressure);
+    modulationSource(second,osc,i) = ba.selectn(7,int(i))(env,second,osc,keyMod,gain,wheel,pressure);
     clockStep(rate,ratio,mod) = min(0.45,rate*pow(2,4*mod)*select2(ratio,1,freq)/ma.SR);
     cycleEnabled = checkbox("cycleEnabled");
     cycleRate = nentry("cycleRate",5,0.001,1700,0.001);
     cycleRatio = checkbox("cycleRatio");
     cycleTilt = nentry("cycleTilt",0.5,0,1,0.001);
     cycleHold = nentry("cycleHold",0,0,1,0.001);
-    cyclePhase = phasor(noteTrigger,clockStep(cycleRate,cycleRatio,matrixFrom(9,clockSource)));
+    cyclePhase = phasor(noteTrigger,clockStep(cycleRate,cycleRatio,matrixFrom(9,modulationSource(modEnv,0))));
     riseEnd = max(0.0001,cycleTilt*(1-cycleHold));
     fallStart = min(0.9999,riseEnd+cycleHold);
     cycling = min(1,min(cyclePhase/riseEnd,(1-cyclePhase)/(1-fallStart)));
@@ -134,8 +150,7 @@ driftVoice(freq,gain,gateSignal,resetPhase) = voice*active,active with {
     directedDepth = select2(lfoAmountMod<0,depthSource,1-depthSource);
     lfoDepth = lfoAmount*(1-abs(lfoAmountMod)*(1-directedDepth));
     lfoRatio = checkbox("lfoRatio");
-    lfoClockSource(i) = ba.selectn(7,int(i))(env,env2,0,keyMod,gain,wheel,pressure);
-    lfoStep = clockStep(lfoRate,lfoRatio,matrixFrom(8,lfoClockSource));
+    lfoStep = clockStep(lfoRate,lfoRatio,matrixFrom(8,modulationSource(env2,0)));
     lfoPhase = phasor(lfoReset*noteTrigger,lfoStep);
     wrappedLfo = (lfoPhase<lfoPhase') & (1-lfoReset*noteTrigger);
     cycleNumber = (+(wrappedLfo)*(1-lfoReset*noteTrigger)) ~ _;
@@ -148,14 +163,13 @@ driftVoice(freq,gain,gateSignal,resetPhase) = voice*active,active with {
     lfo = lfoDepth*ba.selectn(9,int(lfoShape))(cos(2*ma.PI*lfoPhase),
         1-4*abs(lfoPhase-0.5),2*lfoPhase-1,1-2*lfoPhase,2*(lfoPhase<0.5)-1,
         randomNow,wandering,1-oneShotPhase,exp(-6.91*oneShotPhase)*(oneShotPhase<1));
-    modSource(i) = ba.selectn(7,int(i))(env,env2,lfo,keyMod,gain,wheel,pressure);
+    modSource = modulationSource(env2,lfo);
     pitchSource(i) = (1+(i>=5))*modSource(i);
-    pitchMod = nentry("pitchMod1",0,-1,1,0.0001)*pitchSource(nentry("pitchSource1",0,0,6,1))
-             + nentry("pitchMod2",0,-1,1,0.0001)*pitchSource(nentry("pitchSource2",0,0,6,1));
-    cutoffAmount1 = nentry("cutoffMod1",0,-1,1,0.0001);
-    cutoffAmount2 = nentry("cutoffMod2",0,-1,1,0.0001);
-    cutoffMod = cutoffAmount1*modSource(nentry("cutoffSource1",0,0,6,1))
-              + cutoffAmount2*modSource(nentry("cutoffSource2",0,0,6,1));
+    pitchMod = pitchRoute(1)+pitchRoute(2);
+    pitchRoute(i) = nentry("pitchMod%i",0,-1,1,0.0001)*pitchSource(nentry("pitchSource%i",0,0,6,1));
+    cutoffAmount(i) = nentry("cutoffMod%i",0,-1,1,0.0001);
+    cutoffRoute(i) = cutoffAmount(i)*modSource(nentry("cutoffSource%i",0,0,6,1));
+    cutoffMod = cutoffRoute(1)+cutoffRoute(2);
     driftDepth = nentry("driftDepth",0,0,1,0.0001);
     driftClock = nentry("driftClock",0,0,1000000,0.0001);
     noteClock = ba.sAndH(noteTrigger,driftClock);
@@ -181,7 +195,7 @@ driftVoice(freq,gain,gateSignal,resetPhase) = voice*active,active with {
     // state-variable integrator when the cutoff has a modulation source.
     filterAmount(i) = abs(matrixAmount(i))*(matrixTarget(i)>=5)*(matrixTarget(i)<=7);
     filterMatrix = filterAmount(1) + filterAmount(2) + filterAmount(3);
-    modulated = (abs(cutoffAmount1) + abs(cutoffAmount2) + driftDepth + filterMatrix) > 0;
+    modulated = (abs(cutoffAmount(1)) + abs(cutoffAmount(2)) + driftDepth + filterMatrix) > 0;
     lowA(fc,quality,x) = select2(modulated,fi.resonlp(fc,quality,1,x),fi.svf.lp(fc,quality,x));
     lowPass(x) = select2(typeII,lowA(filterHz,q,x),
          x : lowA(typeIICutoff1,qTypeIICascade1) : lowA(typeIICutoff2,qTypeIICascade2) : *(gainTypeII) : softClip);
@@ -201,7 +215,7 @@ driftVoice(freq,gain,gateSignal,resetPhase) = voice*active,active with {
     velocity = 1-sensitivity+sensitivity*gain;
     voice = (osc1Filtered*(0.58*level*velocity*env)
             + (additionalFiltered+additionalBypass)*(0.58*(velocity*env)))*matrixGain(10);
-    active = gate | (env > releaseFloor);
+    active = gate | (env > releaseLimit(resetPhase));
 };
 polyPhaseReset = checkbox("polyPhaseReset");
 process = driftVoice(freq,gain,gate,polyPhaseReset);

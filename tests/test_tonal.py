@@ -56,6 +56,22 @@ class TonalTests(unittest.TestCase):
         self.assertGreater(len(changes), 30)
         np.testing.assert_array_equal(np.diff(changes[1:]), 12)
 
+    def test_redux_fractional_capture_and_rate_sweep(self):
+        for rate in RATES:
+            t = np.arange(rate) / rate
+            tone = .14*np.column_stack((np.sin(2*np.pi*400*t), np.cos(2*np.pi*1600*t)))
+            wet = process("redux", tone, rate, hz=16000, bits=3)
+            # At three bits a small capture-time error changes which peaks round to zero.
+            rms = np.sqrt(np.mean(wet[rate//4:3*rate//4]**2, axis=0))
+            np.testing.assert_allclose(rms, [.13606 if rate == 44100 else .12410, .1073], atol=.0003)
+            noise = np.random.default_rng(3).uniform(-.4, .4, (2*rate, 2))
+            wet = process("redux", noise, rate, bits=13, lanes={"hz": [[0, 120], [.5, 120], [6.5, 7500]]})
+            # Measure the acquisition clock in the step energy, as in the Live sweep.
+            mid = round(1.75*rate) + effect_latency(dict(kind="redux", controls={}), rate)
+            energy = (np.diff(wet[mid-800:mid+801], axis=0)**2).sum(axis=1)
+            spectrum = abs(np.fft.rfft(energy*np.hanning(len(energy)), rate))
+            self.assertAlmostEqual(120+np.argmax(spectrum[120:]), 1677, delta=12)
+
     def test_saturator_hard_clip_and_oversampled_dry_latency(self):
         for rate in RATES:
             dry = impulse(rate, 1.5, -2)

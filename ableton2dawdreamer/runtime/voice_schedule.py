@@ -101,13 +101,16 @@ def release_occupancy(device, key, velocity, duration, bound, off, tempo):
 
 
 def allocate(device, notes, tempo, rate, release):
-    if device["kind"] not in ALLOCATED or device.get("mono_schedule"):
+    kind = device["kind"]
+    if device.get("mono_schedule") or device.get("drift_voice_mode"):
+        return []
+    if kind != "drift" and kind not in ALLOCATED:
         return []
     scale = 60 * rate / tempo
     slots = []
     # A native FM voice kept alive across quiet envelope stages can lose the
     # next attack after the allocator reuses it. Drive recycled voices directly.
-    explicit = device["kind"] != "operator" and len(notes) > device["voices"]
+    explicit = kind not in ("operator", "drift") and len(notes) > device["voices"]
     retrigger = device.get("retrigger", True)
     for key, velocity, start, duration in sorted(notes, key=lambda n: n[2]):
         begin = round(start * scale)
@@ -122,7 +125,13 @@ def allocate(device, notes, tempo, rate, release):
                 slots.append(slot)
             else:
                 slot = min(slots, key=lambda s: (s[-1].end > begin, s[-1].start))
-        delayed = bool(slot and slot[-1].free > begin)
+        # Drift retriggers the same key inside its envelope, keeping phase
+        # continuous or fading the old note before an oscillator reset.
+        repeat_key = kind == "drift" and slot is same
+        delayed = bool(slot and slot[-1].free > begin and not repeat_key)
+        if repeat_key and slot[-1].start + 1 < begin <= slot[-1].end:
+            # Leave a low gate before a repeated attack, even if notes overlap.
+            slot[-1] = slot[-1]._replace(end=begin-1)
         tail = release_occupancy(device, key, velocity, (end - begin) / rate, release, end / scale, tempo)
         slot.append(Trigger(key, velocity, begin, end, delayed, end + round(rate*tail)))
     return slots if explicit else []
