@@ -184,7 +184,7 @@ class Mappings:
             if not routes:
                 continue
             if (owner.tag == "InstrumentImpulse" or key in ("speaker", "activator", "active")
-                    or (owner.tag == "FilterDelay" and key.startswith("sync_division"))):
+                    or (owner.tag in ("Delay", "FilterDelay") and key.startswith("sync_division"))):
                 raise ValueError(f"unsupported modulation of {owner.tag}/{key}")
             if any("range" in r for r in routes) and len(routes) > 1:
                 raise ValueError(f"conflicting Remote mappings to {owner.tag}/{key}")

@@ -1,12 +1,13 @@
 import("stdfaust.lib");
 rate = hslider("rate",1,0.1,15,0.000001);
 depth = hslider("amount",0.5,0,1,0.000001);
-wet = hslider("wet",0.5,0,1,0.000001);
+mix = hslider("wet",0.5,0,1,0.000001);
+wet = .5*(1-cos(mix*ma.PI));
 level = hslider("output",1,0,2,0.000001);
 restart = checkbox("restart_on_signal");
 mode = hslider("mode",0,0,2,1);
 width = hslider("width",1,0,1,.000001);
-feedback = hslider("feedback",0,-.99,.99,.000001);
+feedback = (1-2*checkbox("invert_feedback"))*hslider("feedback",0,-.99,.99,.000001);
 warmth = hslider("warmth",0,0,1,.000001);
 
 process(l,r) = channel(l,mid+width*side),channel(r,mid-width*side) with {

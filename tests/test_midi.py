@@ -92,7 +92,8 @@ class MidiTests(unittest.TestCase):
         self.assertEqual([n[0] for n in strummed], [67, 63, 60])
         self.assertEqual([n[2] for n in strummed], [0, 0.25, 0.5])
         transformed = apply_midi(notes, [chord, arp, length], 120)
-        self.assertEqual(transformed[0], (67, 77, 0.125, 0.25))
+        # Arpeggiator generates note-offs at velocity 64, used here by Note Length.
+        self.assertEqual(transformed[0], (67, 64, 0.125, 0.25))
         self.assertEqual({n[0] for n in transformed if n[2] == 0.625}, {60, 63, 67})
 
     def test_fractional_velocity_survives_until_scheduling(self):

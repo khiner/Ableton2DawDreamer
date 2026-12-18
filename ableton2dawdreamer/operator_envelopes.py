@@ -1,7 +1,8 @@
 """Translate saved Operator envelope stages and repeat divisions."""
 
+from .runtime.parameters import LEVEL_STAGES
+
 OPERATOR_SYNC_BEATS = (1/12, 1/8, 1/6, 1/4, 1/3, 1/2, 2/3, 1, 4/3, 2, 4, 6, 8, 12, 16)
-LEVEL_STAGES = ("Attack", "Decay", "Sustain", "Release")
 SILENT_LEVEL = 0.000317
 
 

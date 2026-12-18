@@ -38,9 +38,9 @@ def specialize(source, params, automation=()):
     if not WAVEFORMS.search(source):
         raise ValueError("Operator DSP is missing its waveform definitions")
     automation = set(automation)
-    definitions = [f"spreadEnabled = {int(bool(params.get('opSpread')))};"]
+    definitions = []
     for index in range(4):
-        for label in ("Level", "Feedback"):
+        for label in ("Level", "Feedback", "Release"):
             definitions.append(f"automated{label}({index}) = {int(f'op{label}{index}' in automation)};")
         for label, function, maximum in (("On", "oscillatorEnabled", 1), ("Carrier", "carrier", 1),
                                          ("LoopMode", "envelopeMode", 4), ("Wave", "waveformKind", 7)):
@@ -136,21 +136,19 @@ def specialize_globals(source, params, automation=(), *, neutral_unrouted_hosts=
 
     def constant(match):
         label = match["label"]
-        if label in automated:
-            return match[0]
         if label.startswith("opHost"):
-            if not neutral_unrouted_hosts:
+            if not neutral_unrouted_hosts or label in automated:
                 return match[0]
             params.pop(label, None)
             return "0.0"
         if not match[3]:
-            return control_literal(match, params, label)
+            return control_literal(match, params, label, automated)
         if label.startswith("opMatrix") and label.endswith("Panel"):
             keys = (label[:-5] + suffix for suffix in PANEL_SUFFIXES)
             return indexed_control(match, params, definitions, keys, automated)
         size = 24 if label.startswith("opMatrix") else 3 if label.startswith("opEnv") else 4
         keys = (f"{label}{index}" for index in range(size))
-        return indexed_control(match, params, definitions, keys)
+        return indexed_control(match, params, definitions, keys, automated)
 
     body = CONTROL.sub(constant, body)
     return body + "\n" + "\n".join(line for cases in definitions.values() for line in cases)

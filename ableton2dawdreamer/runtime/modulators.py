@@ -286,18 +286,18 @@ def _follower(source, audio, times, rate, clock):
     return _slew(gain*np.sqrt(energy/window), times, c["Rise"]*.005, c["Fall"]*.005)
 
 
-def _source_notes(track, notes, tempo, end):
+def _source_notes(track, notes, tempo, end, rate):
     """Route notes through only the MIDI effects preceding each device."""
     for source in track.get("modulators", ()):
         if source["name"] in ("Expression Control", "Shaper MIDI", "Envelope MIDI"):
             yield source["id"], apply_midi(notes, track["midi"][:source["index"]], tempo, end_beat=end,
-                                          echo_end_beat=end, quantize_velocity=False)
+                                          echo_end_beat=end, rate=rate, quantize_velocity=False)
     patch = track.get("instrument", {})
     if "chains" in patch:
-        selected = racks.post_fx(track, notes, tempo, end, end)
+        selected = racks.post_fx(track, notes, tempo, end, end, rate=rate)
         for chain in patch["chains"]:
             routed = racks.route(patch, chain, selected) if racks.selector_gain(patch, chain) else []
-            yield from _source_notes(chain, routed, tempo, end)
+            yield from _source_notes(chain, routed, tempo, end, rate)
 
 
 def _generate(source, notes, controllers, beats, clock, rate, audio):
@@ -344,8 +344,11 @@ def _generate(source, notes, controllers, beats, clock, rate, audio):
 def _travel(tag, key, low):
     if tag == "TrackSendHolder" or (tag == "Operator" and key.startswith("opLevel")) or (tag, key) == ("DrumBuss", "trim"):
         return lambda gain: parameters._inverse(send_db, 20*np.log10(max(gain, .00031623))), lambda x: 10**(send_db(x)/20)
-    if (tag in ("Mixer", "MixerDevice") and key == "level") or (tag == "Operator" and key == "opVolume"):
+    if ((tag in ("Mixer", "MixerDevice") and key == "level") or (tag == "Operator" and key == "opVolume")
+            or (tag in ("Compressor2", "Gate") and key == "threshold")):
         return parameters.mixer_travel, lambda x: 10**(parameters.mixer_db(x)/20)
+    if tag == "StereoGain" and key == "width":
+        return np.sqrt, np.square
     if tag == "StereoGain" and key == "level":
         return parameters.utility_travel, parameters.utility_gain
     if low > 0 and parameters.logarithmic(tag, key):
@@ -398,7 +401,7 @@ def _map(key, link, lane, signals, beats):
 def _targets(strip):
     for key, link in strip.get("send_modulation", {}).items():
         yield "level", link, strip["send_automation"], key
-    for device in [strip, strip.get("instrument", {}), *strip["effects"]]:
+    for device in [strip, *strip.get("midi", ()), strip.get("instrument", {}), *strip["effects"]]:
         for key, link in device.get("modulation", {}).items():
             if key.startswith("MacroControls."):
                 lanes, label = device["macros"][str(1+int(key.split(".")[1]))], "automation"
@@ -412,7 +415,7 @@ def _targets(strip):
 def _analysis_passes(tracks, followers):
     """Each dependent detector needs to hear the preceding modulation."""
     def inputs(strip, end):
-        devices = [strip.get("instrument", {}), *strip["effects"][:end]]
+        devices = [*strip.get("midi", ()), strip.get("instrument", {}), *strip["effects"][:end]]
         if end is None:
             devices.append(strip)
         return {r["source"] for dev in devices for link in dev.get("modulation", {}).values()
@@ -456,7 +459,7 @@ def prepare(song, rate, frames, capture):
     beats = np.arange(0, frames+int(rate*.001), int(rate*.001))/(rate*clock)
     signals, followers = {}, {}
     for track in tracks:
-        notes = dict(_source_notes(track, track.get("notes", []), tempo, end))
+        notes = dict(_source_notes(track, track.get("notes", []), tempo, end, rate))
         for strip in racks.strips(track):
             for source in strip.get("modulators", []):
                 key = source["id"]

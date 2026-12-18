@@ -77,7 +77,7 @@ def _butterworth_frames(rate, hz, order, damping=1):
     return sum(_svf_frames(rate, hz, q, 1) for q in qs)
 
 
-def _tonal_frames(kind, c, rate):
+def _tonal_frames(kind, c, rate, lanes=None):
     if kind == "utility":
         frames = 2 * _one_pole_frames(rate, 5) if c.get("dc_filter") else 0
         if c.get("bass_mono"):
@@ -135,26 +135,33 @@ def _tonal_frames(kind, c, rate):
         return frames + _svf_frames(rate, hz, 0.67, 6)
     banks = ("", "b") if c.get("channels") else ("",)
     ticks = 2 if kind == "eq8_os" else 1
-    frames = max(_eq_bank_frames(c, ticks * rate, bank) for bank in banks)
+    frames = max(_eq_bank_frames(c, ticks * rate, bank, lanes) for bank in banks)
     # The oversampled path also carries 32 native frames of interpolation history.
     return 32 + math.ceil(frames / ticks) if ticks == 2 else frames
 
 
-def _eq_bank_frames(c, rate, bank):
-    frames = 0
-    for band, mode in eq8_source.bank_modes(c, bank):
-        if mode == 0:
-            continue
-        hz = c.get(f"{bank}hz{band}", 1000)
-        q = c.get(f"{bank}q{band}", 0.7071)
+def _eq_bank_frames(c, rate, bank, lanes):
+    # Bound each stage independently. Combining settings across the whole
+    # bank would grow exponentially with the number of automated bands.
+    def limits(key, default):
+        values = tuple(control_values(c, lanes, key, default))
+        return {min(values), max(values)}
+
+    def length(mode, hz, q, db, scale):
         if mode in (7, 8):
-            damping = _eq_damping(q, _STEEP_Q)
-            frames += _butterworth_frames(rate, hz, 8, damping)
-            continue
+            return _butterworth_frames(rate, hz, 8, _eq_damping(q, _STEEP_Q))
         if mode in (2, 5):
             q = _eq_damping(q, _SHELF_Q)
-        gain = c.get(f"{bank}db{band}", 0) * c.get("scale", 1)
-        frames += _svf_frames(rate, hz, q, mode, gain)
+        return _svf_frames(rate, hz, q, mode, db * scale)
+
+    frames = 0
+    for band, mode in eq8_source.bank_modes(c, bank):
+        if not mode:
+            continue
+        modes = {int(v) or 8 for v in control_values(c, lanes, f"{bank}mode{band}")}
+        settings = product(modes, limits(f"{bank}hz{band}", 1000), limits(f"{bank}q{band}", .7071),
+                           limits(f"{bank}db{band}", 0), limits("scale", 1))
+        frames += max(length(*args) for args in settings)
     return frames
 
 
@@ -301,6 +308,17 @@ def effect_tail(effect, rate):
     c = effect.get("controls", {})
     lanes = effect.get("automation", {})
     values = partial(control_values, c, lanes)
+    if lanes and kind in ("shifter", "shifter_midi", "flanger", "saturator", "overdrive", "redux"):
+        # Evaluate ring-out at the most persistent setting of each control.
+        c = c.copy()
+        for key in lanes:
+            if key in ("center_hz", "color_hz", "width", "hz", "safe_bass", "cutoff", "feedback_tone", "post_offset", "spread"):
+                c[key] = min(values(key))
+            elif key == "curve":
+                if 7 in values(key):
+                    c[key] = 7
+            else:
+                c[key] = max(values(key), key=abs)
     if kind in ("grain_delay", "echo"):
         if not any(values("active", 1)) or not any(values("wet", 1)):
             return 0.
@@ -384,7 +402,7 @@ def effect_tail(effect, rate):
         if not c["wet"] or not c["level"]:
             return 0.0
         mode = c.get("mode", 1)
-        feedback = abs(c.get("feedback", 0))
+        feedback = max(map(abs, values("feedback")))
         if not 0 <= feedback < 1:
             raise ValueError("Phaser-Flanger feedback requires an explicit --tail")
         taps = _audible_taps(feedback)
@@ -416,7 +434,7 @@ def effect_tail(effect, rate):
         mode = c.get("mode", 1)
         frames = math.ceil(c.get("delay_seconds", 0) * rate)
         frames += int(frames > 0)
-        feedback = abs(c.get("feedback", 0))
+        feedback = max(map(abs, values("feedback")))
         if mode == 0:
             frames += math.ceil(c.get("window", 0.08) * rate) + 2
             if kind == "shifter_midi" or c.get("pitch", 0) or c.get("lfo_amount", 0) or c.get("env_amount", 0):
@@ -460,13 +478,14 @@ def effect_tail(effect, rate):
             c = dict(c, bass_mono=any(values("bass_mono")), dc_filter=any(values("dc_filter")),
                      bass_hz=min(values("bass_hz", 120)))
         elif kind.startswith("auto_filter"):
-            c = dict(c, mix=max(values("mix", 1)), output=max(values("output", 1)))
+            c = dict(c, mix=max(values("mix", 1)), output=max(values("output", 1)),
+                     slope=max(values("slope")), lfo=max(values("lfo")), env=max(map(abs, values("env"))))
         extrema = {}
-        if kind in {"channel_eq", "auto_filter", "auto_filter_sidechain"}:
+        if kind in {"channel_eq", "auto_filter", "auto_filter_sidechain", "eq_three"}:
             for key in lanes:
-                if key in {"hz", "resonance", "low", "mid", "high", "highpass"}:
+                if key in {"hz", "resonance", "low", "mid", "high", "highpass", "steep", "low_hz", "high_hz"}:
                     extrema[key] = {min(values(key)), max(values(key))}
-        return max(_tonal_frames(kind, c | dict(zip(extrema, settings)), rate)
+        return max(_tonal_frames(kind, c | dict(zip(extrema, settings)), rate, lanes)
                    for settings in product(*extrema.values())) / rate
     if kind not in {"delay", "chorus_ensemble", "reverb"}:
         return 0.0
@@ -476,33 +495,31 @@ def effect_tail(effect, rate):
         freeze_lane = lanes.get("freeze", ())
         if c.get("freeze") or any(point[1] for point in freeze_lane):
             raise ValueError("Delay Freeze requires an explicit --tail to cover the held audio")
-        feedback = c["feedback"]
-        feedback = max(feedback, *(point[1] for point in lanes.get("feedback", ())), 0)
-        seconds = max(
-            c["seconds"], c.get("seconds_right", 0),
-            *(point[1] for key in ("seconds", "seconds_right") for point in lanes.get(key, ())),
-        )
+        feedback = max(values("feedback"))
+        seconds = max(*values("seconds"), *values("seconds_right"))
+        for suffix in ("", "_right"):
+            clock = "sync_division" + ("" if c.get("sync_linked") else suffix)
+            duration = max(values(clock)) * (1 + max(values("sync_offset"+suffix)))
+            seconds = max(seconds, min(5, duration/1000))
         if not 0 <= feedback <= 0.95 or not 0.001 <= seconds <= 5:
             raise ValueError(f"delay feedback={feedback}, seconds={seconds} outside DSP range")
         # Count the initial tap plus all repeats at or above -80 dB relative to it.
         taps = _audible_taps(feedback)
-        time_amount = max(c.get("time_amount", 0),
-                          *(point[1] for point in lanes.get("time_amount", ())), 0)
+        time_amount = max(values("time_amount"))
         frames = math.ceil(min(5, seconds * 2 ** (time_amount ** 3)) * rate)
-        if c.get("filter_on"):
-            hz, width = c["filter_hz"], c["filter_width"]
-            depth = max(c.get("filter_amount", 0),
-                        *(point[1] for point in lanes.get("filter_amount", ())), 0)
-            low_center = hz * 2 ** (-2 * depth)
-            high_center = hz * 2 ** (2 * depth)
+        if any(values("filter_on")):
+            width = max(values("filter_width", 9))
+            depth = max(values("filter_amount"))
+            low_center = min(values("filter_hz", 1000)) * 2 ** (-2 * depth)
+            high_center = max(values("filter_hz", 1000)) * 2 ** (2 * depth)
             for mode, shift, low, high in ((1, -width/2, 50, .49 * rate),
                                            (6, width/2, 0, min(.49 * rate, 18000))):
                 frames += max(_svf_frames(rate, min(high, max(low, center * 2 ** shift)), 2**-0.5, mode)
                               for center in (low_center, high_center))
         transition = 0
-        if lanes.get("seconds") or lanes.get("seconds_right"):
-            transition = (1.4, .05, 0)[int(c.get("transition", 0))]
-        if c.get("ping_pong"):
+        if any(key.startswith(("seconds", "sync_")) for key in lanes):
+            transition = max((1.4, .05, 0)[int(mode)] for mode in values("transition"))
+        if any(values("ping_pong")):
             frames *= 2
         return (taps * frames + 1) / rate + transition
     if kind == "chorus_ensemble":
@@ -513,7 +530,7 @@ def effect_tail(effect, rate):
             max(1 / rate, 0.04362 * depth_squared),
         )
         seconds = max(delays[int(mode)] for mode in values("mode"))
-        feedback = abs(c.get("feedback", 0))
+        feedback = max(map(abs, values("feedback")))
         if not 0 <= feedback < 1:
             raise ValueError("Chorus-Ensemble feedback requires an explicit --tail")
         taps = _audible_taps(feedback)
@@ -528,7 +545,7 @@ def effect_tail(effect, rate):
         raise ValueError("Reverb Freeze requires an explicit --tail")
     if "freeze" in lanes:
         raise ValueError("automated Reverb Freeze requires an explicit --tail")
-    scale = (c.get("room_size", 3) / 3) ** (1 / 3)
-    spacing = c.get("spacing", 0.375)
+    scale = (max(values("room_size", 3)) / 3) ** (1 / 3)
+    spacing = max(values("spacing", 0.375))
     geometry = max(0.1, 0.1 * scale, 0.04109 * scale * (1 + 0.35 * (spacing - 0.375)))
-    return c["predelay"] + geometry + c["decay"] * 80 / 60
+    return max(values("predelay")) + geometry + max(values("decay")) * 80 / 60

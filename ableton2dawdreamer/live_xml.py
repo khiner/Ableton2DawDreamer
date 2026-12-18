@@ -2,7 +2,7 @@
 
 import math
 
-from .runtime.parameters import DELAY_SIXTEENTHS
+from .runtime.parameters import DELAY_SIXTEENTHS, DIVISORS
 
 SYNC_BEATS = (32, 24, 16, 12, 8, 6, 4, 3, 2, 1.5, 4/3, 1.25, 1,
               .75, 2/3, .5, 1/3, .25, 1/6, .125, 1/12, .0625)
@@ -226,13 +226,14 @@ def checked_tempo(tempo):
 class Parameter:
     """A saved knob or switch and its matching Arrangement event type."""
 
-    def __init__(self, path, reader, *bounds):
+    def __init__(self, path, reader, *bounds, **options):
+        self.options = options
         self.path = path
         self.reader = reader
         self.bounds = bounds
 
     def read(self, device):
-        return self.reader(device, self.path, *self.bounds)
+        return self.reader(device, self.path, *self.bounds, **self.options)
 
 
 def automation_targets(parameters):
@@ -242,4 +243,8 @@ def automation_targets(parameters):
 
 
 def read_controls(device, parameters):
-    return {name: p.read(device) for name, p in parameters.items()}
+    controls = {name: p.read(device) for name, p in parameters.items()}
+    for key, divisor in DIVISORS.get(device.tag, {}).items():
+        if key in controls:
+            controls[key] /= divisor
+    return controls

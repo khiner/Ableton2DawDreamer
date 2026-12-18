@@ -38,9 +38,9 @@ Portable export writes the arrangement and asset references without copying samp
 | Racks | Instrument Rack, Drum Rack, Audio Effect Rack |
 | Audio effects | Utility, EQ Eight, EQ Three, Channel EQ, Auto Filter, Auto Pan-Tremolo, Delay, Filter Delay, Echo, Grain Delay, Chorus-Ensemble, Phaser-Flanger, Shifter, Reverb, Resonators, Corpus, Compressor, Glue Compressor, Multiband Dynamics, Gate, Limiter, Redux, Saturator, Overdrive, Pedal, Amp, Cabinet, Drum Buss, Dynamic Tube, Erosion |
 
-Device support depends on the saved controls. Turn off **Legacy Mode** in Operator and enable **Flat Response** in EQ Three. The converter supports the stock Max for Live Note Echo patch verified in Live 12.4.16, with **Sync** on or off. Turn off its MPE switch and leave the device unautomated. Operator, Collision and Tension support clip pitch bend, channel pressure, and CC1 on supported routes. Drift supports clip channel pressure and CC1 on supported routes.
+Device support depends on the saved controls. Turn off **Legacy Mode** in Operator and enable **Flat Response** in EQ Three. The converter supports the stock Max for Live Note Echo patch verified in Live 12.4.16, with **Sync** on or off. Turn off its MPE switch. Operator, Collision and Tension support clip pitch bend, channel pressure, and CC1 on supported routes. Drift supports clip channel pressure and CC1 on supported routes.
 
-**Analog** models both oscillator, filter and amplifier paths, hard sync, sub-oscillators, noise, envelopes, LFOs, unison, mono note priority and glide. Use static patches without clip controllers. Check levels on patches with strong resonance or fast pitch sweeps. Oscillator phase, formants and random modulation can differ from Live.
+**Analog** models both oscillator, filter and amplifier paths, hard sync, sub-oscillators, noise, envelopes, LFOs, unison, mono note priority and glide. You can automate oscillator levels, filter controls, envelopes and free-running LFOs. Clip controllers are unsupported. Check levels on patches with strong resonance or fast pitch sweeps. Oscillator phase, formants and random modulation can differ from Live.
 
 **Collision and Corpus** share seven resonator models (Beam, Marimba, String, Membrane, Plate, Pipe and Tube). Collision combines mallet and noise excitation with two resonators in series or parallel. Corpus processes incoming audio and can follow MIDI pitch and gate. Attack and decay can differ from Live. Leave headroom when stacking resonators or playing dense chords.
 
@@ -48,9 +48,9 @@ Device support depends on the saved controls. Turn off **Legacy Mode** in Operat
 
 **Tension** models bowed, hammered and plucked strings, pickup, termination, four resonant bodies, filters and modulation. A slow bow can hold the string until note-off. The bouncing hammer strikes repeatedly, and the damper can excite the string on lift and return. Unison, glide and mono note priority are supported. Check bow tone, rebound timing and velocity-sensitive levels by ear. String releases taper out within 36 seconds, which can shorten notes at zero decay ratio. Per-note MPE is unsupported.
 
-**Sampler** supports key, velocity and sample-selector zones with crossfades, four round-robin modes, forward and ping-pong sustain and release loops, envelopes, LFOs, FM/AM, voice stealing and glide. Clip controllers include pitch bend, channel pressure, CC1 and CC4. Sampler also reads per-note pitch bend, pressure and slide. You can automate the sample selector, volume, pan, filter cutoff and resonance. Use unwarped samples and turn off Legacy Mode. Driven filters, rapid modulation and loop transitions can differ from Live. Random modulation is repeatable but uses a different sequence from Live.
+**Sampler** supports key, velocity and sample-selector zones with crossfades, four round-robin modes, forward and ping-pong sustain and release loops, envelopes, LFOs, FM/AM, voice stealing and glide. Clip controllers include pitch bend, channel pressure, CC1 and CC4. Sampler also reads per-note pitch bend, pressure and slide. You can automate sample selection, pitch, gain, pan and filter controls. Each note takes its envelope settings at the strike. Use unwarped samples and turn off Legacy Mode. Driven filters, rapid modulation and loop transitions can differ from Live. Random modulation is repeatable but uses a different sequence from Live.
 
-**Impulse** maps eight samples to the white keys from C3 through C4. It supports linking pads 7 and 8, Trigger and Gate, saturation, filters, and velocity or random modulation. Each hit reads the current Start, Transpose, Stretch, Volume and Pan automation. Broadband noise, extreme Stretch, steep filters and resampling can sound different from Live.
+**Impulse** maps eight samples to the white keys from C3 through C4. It supports linking pads 7 and 8, Trigger and Gate, saturation, filters, and velocity or random modulation. Each hit reads Start, Transpose, Stretch, pad Volume and Pan at the strike. Global Volume also affects sounds already playing. Broadband noise, extreme Stretch, steep filters and resampling can sound different from Live.
 
 **Audio Effect Rack** runs parallel chains on tracks, returns and Main. You can nest racks. Empty chains pass dry audio.
 
@@ -64,13 +64,28 @@ Envelope Follower can blend its insert signal with another track’s Pre FX, Pos
 
 Free-running oscillators start at their saved phase. Random shapes repeat with the same conversion seed. Live can start at a different phase or draw different values. Synced oscillators may also differ briefly at startup, especially with Smooth enabled. The renderer holds the last modulation value during automatic tails. Use an explicit tail to keep modulation running.
 
-**Rack macros** retain names, values, automation, variations, and links across nested racks. In `arrangement.json`, edit the rack’s `macros` or a destination’s `macro_links`. The renderer rebuilds linked settings and envelopes on each run. Inverted ranges, switches and supported menus work, including Utility’s channel selector and Pedal’s type. A knob marked `unsupported` must stay at its saved value. Filter algorithm changes remain unsupported.
+**Rack macros** retain names, values, automation, variations, and links across nested racks. In `arrangement.json`, edit the rack’s `macros` or a destination’s `macro_links`. The renderer rebuilds linked settings and envelopes on each run. Inverted ranges, switches and supported menus work, including Utility’s channel selector and Pedal’s type. A knob marked `unsupported` must stay at its saved value. Auto Filter’s filter type and circuit stay fixed.
 
 To recall a saved variation, set the rack’s `variation` in `arrangement.json` to its name or one-based index. Excluded knobs keep their settings. Saved MIDI CC assignments are retained as metadata.
 
 Clip controllers pass through nested racks when every instrument in the rack supports the controller. For example, Operator and Drift can share a mod wheel envelope, but Drift does not accept pitch bend. Clear solos before converting because chain solos apply only within their rack.
 
-Arrangement automation supports Track Activator, mixer level, Stereo Pan, both Split Stereo Pan controls, pre- and post-fader send levels, and selected controls on Electric, Tension, Amp, Cabinet, Impulse, Operator, Sampler, Collision, Corpus, Utility, Channel EQ, Auto Filter, Delay, Filter Delay, Reverb, Chorus-Ensemble, Saturator, Overdrive, Limiter, Glue Compressor, Resonators, Pedal, Drum Buss, Dynamic Tube, Erosion, Echo, Grain Delay, and Multiband Dynamics. Compressor, Glue Compressor, Multiband Dynamics, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Corpus and Shifter accept MIDI from **Pre FX** or **Post FX** on a MIDI track.
+### Arrangement automation
+
+The converter follows Track Activator switches and straight or curved envelopes for mixer level, stereo and split pan, and pre- and post-fader sends. All listed audio effects support device On/Off and parameter automation. Switches and menus change in steps.
+
+- **EQ Eight** supports band On/Off, type, frequency, gain and Q in the active channel banks, plus Scale and output gain. Turn off Adaptive Q when automating band gain.
+- **Auto Filter** supports cutoff, resonance, drive, envelope and LFO controls. **Reverb** supports decay, pre-delay, room size and modulation. **Delay** supports free time, synced divisions and offsets.
+- All ten built-in instruments support parameter automation. For example, **Operator** can automate oscillator levels, tuning, feedback, envelope stages, filter controls, free LFO rate and Spread.
+- All eight MIDI effects support Arrangement automation. **Velocity** reads release controls at note-off. **Note Length** and **Arpeggiator** update gates while notes sound.
+  Synced arpeggios follow the transport grid when the rate changes. Free-running arpeggios start on the incoming note.
+  **Note Echo** reads pitch when the repeat sounds. Timing and rounding near control changes can vary with sample rate.
+
+Coverage varies by patch. Keep routing, oversampling, lookahead, synth algorithms and sample regions fixed. Fast changes and edits to envelopes on held notes can sound different from Live. The converter reports unsupported automation targets.
+
+### Sidechains and effects
+
+Compressor, Glue Compressor, Multiband Dynamics, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Corpus and Shifter accept MIDI from **Pre FX** or **Post FX** on a MIDI track.
 
 - **Glue Compressor** supports threshold, ratio, attack, release including Auto, range, makeup, Dry/Wet, Soft Clip, and sidechain EQ. Listen and Oversampling use their saved settings.
 - **Multiband Dynamics** supports both crossovers, above and below thresholds and ratios, per-band gain and timing, Peak/RMS detection, Soft Knee, Amount, Time, and external sidechains. Split switches, Solo and Listen use their saved settings.
@@ -82,8 +97,6 @@ Arrangement automation supports Track Activator, mixer level, Stereo Pan, both S
 - **Drum Buss** supports compression, all three drive types, Crunch, Damp, Transients, Boom and Boom Audition, input trim, output gain, and Dry/Wet. Hard drive, compression, transient shaping, and Boom response can differ from Live.
 - **Dynamic Tube** supports Types A, B, and C, Drive, Bias, Envelope with Attack and Release, Tone, output gain, and Dry/Wet. Hi-Quality uses its saved setting.
 - **Erosion** supports the current Live device (`Erosion2`) with Amount, Frequency, Filter Width, sine/noise blend, and stereo width. The renderer uses repeatable noise, and moving Frequency can differ from Live.
-
-Drum Buss, Dynamic Tube, and Erosion support 30 Arrangement automation lanes, including device On/Off.
 
 ## Prepare a Live Set
 

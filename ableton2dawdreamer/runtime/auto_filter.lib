@@ -32,22 +32,25 @@ release = hslider("release",0.25,0,10,0.00001);
 hold = checkbox("hold");
 envelopeHoldRate = hslider("env_hold_hz",0,0,1000,0.00001);
 detGain = hslider("detector_gain",1,0,16,0.00001);
-osc(side) = ba.selectn(8,int(wave),sin(2*ma.PI*t),1-4*abs(ma.frac(t+0.25)-0.5),
+clock = library("modulation_clock.lib");
+fixedClock(hz,spin,side) = ba.time*hz*(1+side*spin)/ma.SR;
+movingClock(hz,spin,side) = clock.cycle(ba.time,hz*(1+side*spin));
+osc(clockPhase,side) = ba.selectn(8,int(wave),sin(2*ma.PI*t),1-4*abs(ma.frac(t+0.25)-0.5),
                     2*t-1,1-2*t,2*(t<0.5)-1,noise,noise,t*noise) with {
-    t = ma.frac(ba.time*hz*(1+side*spin)/ma.SR+sync*offset+side*phase);
+    t = ma.frac(clockPhase(hz,spin,side)+sync*offset+side*phase);
     noise = no.noise : ba.sAndH(t<t');
 };
 saturate(x) = select2(clip,x,x/pow(1+pow(abs(x)/1.089,4),0.25));
 detMix = hslider("detector_mix",1,0,1,0.0001);
 listen = checkbox("listen");
-channel(x,key,side) = select2(listen,(1-wet)*x + wet*output*saturate(filtered),detected) with {
+channel(clockPhase,x,key,side) = select2(listen,(1-wet)*x + wet*output*saturate(filtered),detected) with {
     detected = detectorEQ.filter((1-detMix)*x+detMix*detGain*key);
     peak = detected : an.amp_follower(release);
     envelope = select2(hold,abs(detected) : an.amp_follower_ar(attack,release),
                    peak : si.smooth(ba.tau2pole(attack)));
     envPhase = ma.frac(ba.time*envelopeHoldRate/ma.SR);
     held = select2(envelopeHoldRate>0,envelope,ba.sAndH(envPhase<envPhase',envelope));
-    f = min(0.475*ma.SR,max(19.99,baseHz*pow(2,8*(amount*osc(side)+envAmt*held))));
+    f = min(0.475*ma.SR,max(19.99,baseHz*pow(2,8*(amount*osc(clockPhase,side)+envAmt*held))));
     typ = max(shape,hp);
     // Sustained input changes the MS2 pole damping and saturation headroom.
     // Cascaded rectifier smoothing preserves the small-signal impulse response.
@@ -114,6 +117,6 @@ channel(x,key,side) = select2(listen,(1-wet)*x + wet*output*saturate(filtered),d
     filtered = select2((circuit==3)*(typ<=3),ordinary,prdModel.prdResponse(x,f,r,drive,typ,slope));
     ordinary = ba.selectn(6,int(typ)-4,classic,djOut,comb,sample,notchOut,formant);
 };
-filter(l,r,kl,kr) = channel(l,key,0),channel(r,key,1) with {
+filter(clockPhase,l,r,kl,kr) = channel(clockPhase,l,key,0),channel(clockPhase,r,key,1) with {
     key = (kl+kr)/2;
 };

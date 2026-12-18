@@ -114,7 +114,7 @@ layer(f,v,g,prior,u) = par(i,2,stereo(i+1)) :> _,_ with {
            random*p.pitchError + ba.selectn(4,u,(0,1,-1,2))*p.spread;
     mod(i) = lfoSwitch(p.lfo(i),i,age,trigger);
     env(i) = envelope(i,g,v);
-    source(i) = oscillator(int(p.oscillator(i)>0),i);
+    source(i) = oscillator(p.oscillatorEnabled(i),i);
     oscillator(0,i) = 0;
     oscillator(1,i) = osc(i,note,age,trigger,mod(i));
     noise = 1.43*p.noiseLevel*fi.lowpass(1,p.noiseColor,no.noise);
@@ -134,7 +134,7 @@ layer(f,v,g,prior,u) = par(i,2,stereo(i+1)) :> _,_ with {
     feed(send) = input(2)+first*(2*send*send);
     path(1) = first;
     path(2) = second;
-    amp(i) = ampSwitch(int(p.amplifier(i)>0),i);
+    amp(i) = ampSwitch(p.amplifierEnabled(i),i);
     ampSwitch(0,i) = 0;
     ampSwitch(1,i) = path(i)*p.amplifier(i)*env(i+2)*
              exp(tracking*p.AmplifierKbdAmpMod(i))*(1+mod(i)*p.AmplifierLFOAmpMod(i));

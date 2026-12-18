@@ -593,7 +593,7 @@ with {
 lfoSignal(freq,gate,gain) = lfoSignalAtTime(freq,gate,gain,timeFactor(freq,gate,gain));
 lfoSignalAtTime(freq,gate,gain,time) = lfoWave(kind,phase,reset,rate)
 with {
-    base = nentry("opLfoHz",1,0,20000,0.00001);
+    base = nentry("opLfoHz",1,0,20000,0.00001)*pow(2,nentry("opLfoRate",0,0,127,.00001)/12);
     tracking = nentry("opLfoKey",0,0,1,0.00001);
     pitchFromEnv(0) = 0;
     pitchFromEnv(on) = on*pitchForLfo(freq,gate,gain,time);

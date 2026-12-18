@@ -1,6 +1,6 @@
 """Live Analog's two oscillator/filter/amp paths and their modulation sources."""
 from .live_xml import flag, integer, number
-from .runtime.physical import knob as knob_position
+from .runtime.parameters import ANALOG_SCALES, knob as knob_position
 
 
 def unit(node, name):
@@ -11,19 +11,14 @@ def knob(node, name):
     return knob_position(unit(node, name))
 
 
-def level(node, field, maximum):
-    # The three source faders cover -40 dB to 3x. The VCAs top out at 2x.
-    return .01 * (maximum*100)**knob(node, field)
-
-
-def seconds(node, field):
-    return .005 * 3000**knob(node, field)
+def scaled(node, field, key):
+    return ANALOG_SCALES[key][0](unit(node, field))
 
 
 def envelope(env):
     sustain = knob(env, "SustainTime")
-    return dict(attack=seconds(env, "AttackTime"), decay=seconds(env, "DecayTime"),
-                sustain=knob(env, "SustainLevel"), release=seconds(env, "ReleaseTime"),
+    return dict(attack=scaled(env, "AttackTime", "attack"), decay=scaled(env, "DecayTime", "decay"),
+                sustain=knob(env, "SustainLevel"), release=scaled(env, "ReleaseTime", "release"),
                 sustainTime=0 if sustain == 1 else .1*3600**sustain,
                 exponential=flag(env, "ExponentialSlope"), loop=integer(env, "Loop", 3),
                 freeRun=flag(env, "FreeRun"), legato=flag(env, "Legato"),
@@ -55,7 +50,7 @@ def keyboard(device, kind):
     sliding = flag(device, "PortamentoToggle")
     legato = flag(device, "PortamentoLegato") if count == 1 or (sliding and not analog) else 0
     # Analog glides in the host. Tension moves each string's bridge in the voice.
-    glide = seconds(device, "PortamentoTime") if analog and sliding else 0
+    glide = scaled(device, "PortamentoTime", "glide") if analog and sliding else 0
     if not analog:
         # Time is the exponential time constant, from 0.17 ms to 4.11 s.
         controls["slideTime"] = 4.11 * 24000**(unit(device, "PortamentoTime")-1) if sliding else 0
@@ -70,16 +65,51 @@ def keyboard(device, kind):
     return patch
 
 
+MODULATIONS = ("OscillatorEnvAmount", "OscillatorLFOModPitch", "OscillatorLFOModPW",
+               "FilterKbdCutoffMod", "FilterKbdQMod", "FilterLFOCutoffMod", "FilterEnvCutoffMod",
+               "FilterLFOQMod", "FilterEnvQMod", "AmplifierKbdAmpMod", "AmplifierKbdPanMod",
+               "AmplifierLFOAmpMod", "AmplifierLFOPanMod", "AmplifierEnvPanMod")
+
+
+def automation_fields(device):
+    fields = dict(Volume="level", NoiseBalance="noiseBalance", NoiseColor="noiseColor",
+                  VibratoSpeed="vibratoHz", VibratoError="vibratoError", VibratoDelay="vibratoDelay",
+                  VibratoFadeIn="vibratoFade", KeyboardError="pitchError")
+    fields["SignalChain1/FilterToFilter2"] = "serial"
+    if flag(device, "NoiseToggle"):
+        fields["NoiseLevel"] = "noiseLevel"
+    if flag(device, "VibratoToggle"):
+        fields["VibratoAmount"] = "vibrato"
+    for i in (1, 2):
+        path = f"SignalChain{i}/"
+        knobs = dict(OscillatorBalance="balance", OscillatorPulseWidth="width", OscillatorEnvTime="pitchTime",
+                     FilterCutoffFrequency="cutoff", FilterQFactor="resonance", AmplifierPan="pan",
+                     LFOPulseWidth="lfoWidth", LFOPhase="phase", LFODelay="lfoDelay", LFOFadeIn="lfoFade")
+        if flag(device, path+"OscillatorToggle"):
+            knobs["OscillatorLevel"] = "oscillator"
+        if flag(device, path+"AmplifierToggle"):
+            knobs["AmplifierLevel"] = "amplifier"
+        if not integer(device, path+"LFOSyncToggle", 1):
+            knobs["LFOSpeed"] = "lfoHz"
+        fields.update({path+key: f"{key}{i}" for key in MODULATIONS})
+        fields.update({path+key: f"{label}{i}" for key, label in knobs.items()})
+        for j in (0, 1):
+            for field, label in dict(AttackTime="attack", DecayTime="decay", ReleaseTime="release",
+                                     SustainLevel="sustain", AttackMod="attackVelocity", AmpMod="velocity").items():
+                fields[f"{path}Envelope.{j}/{field}"] = f"{label}{i+2*j}"
+    return fields
+
+
 def analog(device, tempo):
     patch = keyboard(device, "analog")
     controls = patch["controls"]
     controls.update(
-        level=knob(device, "Volume")**2,
-        noiseLevel=flag(device, "NoiseToggle") * level(device, "NoiseLevel", 3),
-        noiseColor=20*1000**unit(device, "NoiseColor"), noiseBalance=unit(device, "NoiseBalance"),
-        vibrato=flag(device, "VibratoToggle") * 2*unit(device, "VibratoAmount")**5,
-        vibratoHz=.1 + 10*unit(device, "VibratoSpeed"), vibratoError=unit(device, "VibratoError"),
-        vibratoFade=5*unit(device, "VibratoFadeIn")**2, vibratoDelay=5*unit(device, "VibratoDelay")**2,
+        level=scaled(device, "Volume", "level"),
+        noiseLevel=flag(device, "NoiseToggle") * scaled(device, "NoiseLevel", "noiseLevel"),
+        noiseColor=scaled(device, "NoiseColor", "noiseColor"), noiseBalance=unit(device, "NoiseBalance"),
+        vibrato=flag(device, "VibratoToggle") * scaled(device, "VibratoAmount", "vibrato"),
+        vibratoHz=scaled(device, "VibratoSpeed", "vibratoHz"), vibratoError=unit(device, "VibratoError"),
+        vibratoFade=scaled(device, "VibratoFadeIn", "vibratoFade"), vibratoDelay=scaled(device, "VibratoDelay", "vibratoDelay"),
     )
     for i in (1, 2):
         path = device.find(f"SignalChain{i}")
@@ -98,21 +128,18 @@ def analog(device, tempo):
             keyTrack=4*unit(path, "OscillatorModulation1")**2, width=unit(path, "OscillatorPulseWidth"),
             sub=10**(2*(amount-1)) if amount and not sync and wave != 3 else 0,
             balance=unit(path, "OscillatorBalance"),
-            oscillator=flag(path, "OscillatorToggle") * level(path, "OscillatorLevel", 3),
-            pitchTime=.01*1024**knob(path, "OscillatorEnvTime"),
+            oscillator=flag(path, "OscillatorToggle") * scaled(path, "OscillatorLevel", "oscillator"),
+            pitchTime=scaled(path, "OscillatorEnvTime", "pitchTime"),
             filterOn=flag(path, "FilterToggle"), mode=integer(path, "FilterType", 9),
             drive=integer(path, "FilterDrive", 6), cutoff=knob(path, "FilterCutoffFrequency"),
             resonance=knob(path, "FilterQFactor"),
-            amplifier=flag(path, "AmplifierToggle") * level(path, "AmplifierLevel", 2),
+            amplifier=flag(path, "AmplifierToggle") * scaled(path, "AmplifierLevel", "amplifier"),
             pan=unit(path, "AmplifierPan"), lfo=flag(path, "LFOToggle"), lfoHz=frequency,
             lfoReset=flag(path, "LFOGateReset"), lfoShape=integer(path, "LFOWaveShape", 4),
             lfoWidth=unit(path, "LFOPulseWidth"), phase=unit(path, "LFOPhase"),
-            lfoFade=5*unit(path, "LFOFadeIn")**2, lfoDelay=5*unit(path, "LFODelay")**2,
+            lfoFade=scaled(path, "LFOFadeIn", "lfoFade"), lfoDelay=scaled(path, "LFODelay", "lfoDelay"),
         )
-        for field in ("OscillatorEnvAmount", "OscillatorLFOModPitch", "OscillatorLFOModPW",
-                      "FilterKbdCutoffMod", "FilterKbdQMod", "FilterLFOCutoffMod", "FilterEnvCutoffMod",
-                      "FilterLFOQMod", "FilterEnvQMod", "AmplifierKbdAmpMod", "AmplifierKbdPanMod",
-                      "AmplifierLFOAmpMod", "AmplifierLFOPanMod", "AmplifierEnvPanMod"):
+        for field in MODULATIONS:
             settings[field] = number(path, field, -1, 1)
         controls.update({f"{k}{i}": v for k, v in settings.items()})
         for index in (0, 1):

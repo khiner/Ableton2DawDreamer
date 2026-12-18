@@ -13,9 +13,11 @@ saturatedSine(sine) = ma.tanh(2*sine)/ma.tanh(2);
 driftVoice(freq,gain,gateSignal,resetPhase) = voice*active,active with {
     gate = gateSignal>0;
     noteTrigger = (gate>gate')|(gateSignal>1);
-    level = nentry("level",1,0,64,0.00001);
+    master = hslider("master",1,0,64,.00001);
+    transpose = hslider("transpose",0,-48,48,.001);
+    level = master*nentry("level",1,0,64,0.00001);
     sensitivity = nentry("sensitivity",0,0,1,0.001);
-    tune = nentry("tune",0,-72,84,1);
+    tune = transpose+nentry("tune",0,-72,84,1);
     f = min(0.45*ma.SR,freq*pow(2,(tune+pitchOffset)/12));
     // Integrate phase in radians and reset at note-on.
     step = 2*ma.PI*f/ma.SR;
@@ -54,9 +56,9 @@ driftVoice(freq,gain,gateSignal,resetPhase) = voice*active,active with {
                    ba.selectn(7,int(max(0,wave1)))(sine,shapedTri,shark,saturatedSine(shapedSine),
                        bandlimitedSaw(shapedRamp,shapedStep),pulse,rectangle));
     wave2 = nentry("wave2",0,0,4,1);
-    tune2 = nentry("tune2",0,-84,96,0.001);
-    level2 = nentry("level2",0,0,64,0.00001);
-    noiseLevel = nentry("noiseLevel",0,0,64,0.00001);
+    tune2 = transpose+nentry("tune2",0,-84,96,0.001);
+    level2 = master*nentry("level2",0,0,64,0.00001);
+    noiseLevel = master*nentry("noiseLevel",0,0,64,0.00001);
     f2 = min(0.45*ma.SR,freq*pow(2,(tune2+pitchOffset+12*matrix(3))/12));
     step2 = f2/ma.SR;
     phase2 = phasor(resetPhase*noteTrigger,step2*runPhase);

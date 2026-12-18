@@ -17,8 +17,10 @@ def _interpolate(tag, key, low, high, fraction):
     def travel(scale):
         return (1-fraction)*scale(low) + fraction*scale(high)
 
-    if tag == "MixerDevice" and key == "level":
+    if (tag == "MixerDevice" and key == "level") or (tag in ("Compressor2", "Gate") and key == "threshold"):
         return 10**(parameters.mixer_db(travel(parameters.mixer_travel))/20)
+    if tag == "StereoGain" and key == "width":
+        return travel(math.sqrt)**2
     if tag == "StereoGain" and key == "level":
         return parameters.utility_gain(travel(parameters.utility_travel))
     if low > 0 and high > 0 and parameters.logarithmic(tag, key):
@@ -62,11 +64,18 @@ def mapped(link, key, points):
 
 
 def normalize(tag, key, points):
-    """Live stores some knobs as percentages, Faust takes a fraction."""
-    if ((tag == "Operator" and key.startswith("opFeedback"))
-            or (tag == "Overdrive" and key in ("drive", "tone", "mix"))):
+    if tag == "UltraAnalog":
+        scale = parameters.ANALOG_SCALES.get(key.rstrip("1234"))
+        if scale:
+            for point in points:
+                point[1] = scale[0](point[1])
+    if tag == "StereoGain" and key == "ms_balance":
         for point in points:
-            point[1] /= 100
+            point[1] = max(0, point[1])
+    divisor = parameters.DIVISORS.get(tag, {}).get(key)
+    if divisor:
+        for point in points:
+            point[1] /= divisor
 
 
 def _variation(rack, choice):
@@ -95,16 +104,16 @@ def _assign(target, signals, tempo):
             else:
                 target["selector_lane"] = lane
             continue
-        if link["device"] == "FilterDelay":
+        if link["device"] in ("Delay", "FilterDelay"):
             for point in lane:
                 if key.startswith("sync_division"):
                     point[1] = min(10000, parameters.division_ms(tempo, point[1]))
-                elif key.startswith("sync_offset"):
+                elif link["device"] == "FilterDelay" and key.startswith("sync_offset"):
                     point[1] = max(-1/3, point[1])
         normalize(link["device"], key, lane)
         controls = target.get("controls", target)
         # Operator builds oscillator ratios from the tuning lanes at compile time.
-        if len(lane) == 1 and key in controls and link["device"] != "Operator":
+        if len(lane) == 1 and key in controls and key not in target.get("automation", {}):
             controls[key] = lane[0][1]
             target.get("automation", {}).pop(key, None)
         else:
@@ -133,7 +142,7 @@ def prepare(song):
 
     def visit(strip, signals):
         _assign(strip, signals, song["tempo"])
-        for device in [strip.get("instrument", {}), *strip["effects"]]:
+        for device in [*strip.get("midi", ()), strip.get("instrument", {}), *strip["effects"]]:
             local = knobs(device, signals) if "macros" in device else signals
             _assign(device, local, song["tempo"])
             for chain in device.get("chains", []) + device.get("returns", []):

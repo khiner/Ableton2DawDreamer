@@ -40,7 +40,8 @@ process(l,r) = channel(0,l), channel(1,r) with {
     audible = level>1e-12;
     active = ba.countdown(4,audible)>0;
     clock = select2(pause,1,active) : (+) ~ _ : mem;
-    phaseOf(frames,hz) = ma.frac(((frames-frames%int(ma.SR))/ma.SR)*hz+frames%int(ma.SR)*hz/ma.SR);
+    cycles = library("modulation_clock.lib");
+    phaseOf = cycles.cycle;
     resume = ba.time : ba.sAndH(active>active');
     phaseAt(hz) = select2((syncBase>0)&pause,phaseOf(clock,hz),
         phaseOf(resume,syncBase)+phaseOf(ba.time-resume,hz));

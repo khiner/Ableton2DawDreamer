@@ -107,13 +107,42 @@ def drift_envelope(device, index, prefix=""):
             for stage in LEVEL_STAGES}
 
 
-def drift(d, tempo=120):
+def drift_fields(d):
+    fields = dict(Filter_Frequency="cutoff", Filter_Resonance="resonance", Filter_Tracking="tracking",
+                  Filter_HiPassFrequency="highpass", Global_DriftDepth="driftDepth", Global_VolVelMod="sensitivity",
+                  Oscillator1_Shape="shape", Oscillator1_ShapeMod="shapeMod", Global_Volume="master",
+                  Global_Transpose="transpose", Lfo_Amount="lfoAmount", Lfo_ModAmount="lfoAmountMod",
+                  CyclingEnvelope_MidPoint="cycleTilt", CyclingEnvelope_Hold="cycleHold")
+    for path, label in (("Lfo", "lfoRate"), ("CyclingEnvelope", "cycleRate")):
+        mode = value(d, path+"_Mode", "")
+        if mode in ("0", "2"):
+            fields[path+("_Rate" if mode == "0" else "_Ratio")] = label
+    for i in (1, 2):
+        fields[f"Filter_ModAmount{i}"] = f"cutoffMod{i}"
+        fields[f"PitchModulation_Amount{i}"] = f"pitchMod{i}"
+        for stage in LEVEL_STAGES:
+            fields[f"Envelope{i}_{stage}"] = stage.lower() if i == 1 else "mod"+stage
+        if value(d, f"Mixer_OscillatorOn{i}") == "true":
+            fields[f"Mixer_OscillatorGain{i}"] = "level" if i == 1 else "level2"
+    if value(d, "Mixer_NoiseOn") == "true":
+        fields["Mixer_NoiseLevel"] = "noiseLevel"
+    for i in (1, 2, 3):
+        if value(d, f"ModulationMatrix_Target{i}", "0") != "0":
+            fields[f"ModulationMatrix_Amount{i}"] = f"matrixAmount{i}"
+    return fields
+
+
+def drift(d, tempo=120, automation=()):
     poly_depth = number(d, "Global_PolyVoiceDepth", 0, 1)
     highpass = number(d, "Filter_HiPassFrequency", 9.99, 20480)
     wave = integer(d, "Oscillator1_Type", 6)
     controls = drift_envelope(d, 1)
     transpose = number(d, "Global_Transpose", -48, 48)
     volume = number(d, "Global_Volume", 0)
+    if {"level", "level2", "noiseLevel", "master"} & set(automation):
+        controls["master"], volume = volume, 1
+    if "transpose" in automation:
+        controls["transpose"], transpose = transpose, 0
     controls.update(
         triangle=int(wave == 1),
         tune=12 * number(d, "Oscillator1_Transpose", -2, 3) + transpose,
@@ -124,7 +153,7 @@ def drift(d, tempo=120):
     )
     shape = number(d, "Oscillator1_Shape", 0, 1)
     wave_controls = dict(wave1=wave, shape=shape)
-    if shape or wave not in (1, 4):
+    if shape or wave not in (1, 4) or "shape" in automation:
         controls.update(wave_controls)
     if integer(d, "Filter_Type", 1):
         controls["filterTypeII"] = 1
@@ -137,13 +166,13 @@ def drift(d, tempo=120):
     for prefix, path in (("cutoff", "Filter_Mod"), ("pitch", "PitchModulation_")):
         for slot in (1, 2):
             amount = number(d, f"{path}Amount{slot}", -1, 1)
-            if amount:
+            if amount or f"{prefix}Mod{slot}" in automation:
                 source = integer(d, f"{path}Source{slot}", 6)
                 controls.update({f"{prefix}Mod{slot}": amount, f"{prefix}Source{slot}": source})
                 modulation_sources.add(source)
     for slot in (1, 2, 3):
         amount = number(d, f"ModulationMatrix_Amount{slot}", -1, 1)
-        if not amount:
+        if not amount and f"matrixAmount{slot}" not in automation:
             continue
         target = integer(d, f"ModulationMatrix_Target{slot}", 11)
         if target == 0:
@@ -165,7 +194,7 @@ def drift(d, tempo=120):
             modulation_sources.add(2 if target == 8 else 1)
     routed_modulation = bool(modulation_sources)
     shape_mod = number(d, "Oscillator1_ShapeMod", -1, 1)
-    if shape_mod:
+    if shape_mod or "shapeMod" in automation:
         shape_source = integer(d, "Oscillator1_ShapeModSource", 6)
         controls.update(wave_controls, shapeMod=shape_mod, shapeSource=shape_source)
         modulation_sources.add(shape_source)
@@ -173,7 +202,7 @@ def drift(d, tempo=120):
         lfo_rate, ratio = drift_clock(d, "Lfo", tempo)
         lfo_shape = integer(d, "Lfo_Shape", 8)
         amount_mod = number(d, "Lfo_ModAmount", -1, 1)
-        if amount_mod:
+        if amount_mod or "lfoAmountMod" in automation:
             source = integer(d, "Lfo_ModSource", 7)
             controls.update(lfoAmountMod=amount_mod, lfoAmountSource=source)
             modulation_sources.add(source)
@@ -270,7 +299,38 @@ def simpler_snap_end(sample, frames, begin, end):
     return snapped if inside >= 2 else end
 
 
-def simpler(d, set_path, tempo=120):
+def simpler_fields(d):
+    mode = value(d, "Globals/PlaybackMode")
+    fields = {"VolumeAndPan/Volume": "volume_db", "VolumeAndPan/Panorama": "simplerPan",
+              "VolumeAndPan/VolumeVelScale": "sensitivity", "VolumeAndPan/PanoramaKeyScale": "simplerKeyPan"}
+    if mode == "0":
+        base = "VolumeAndPan/Envelope/"
+        fields[base+"SustainLevel"] = "sustain"
+        fields["Player/LoopModulators/LoopFade"] = "loopFade"
+        for stage in ("Attack", "Decay", "Release"):
+            fields[base+stage+"Time"] = stage.lower()
+            fields[base+stage+"Slope"] = stage.lower()+"Slope"
+    elif mode == "1":
+        for edge in ("In", "Out"):
+            fields[f"VolumeAndPan/OneShotEnvelope/Fade{edge}Time"] = f"fade{edge}"
+    base = "Filter/Slot/Value/SimplerFilter/"
+    if value(d, "Filter/IsOn") == "true":
+        fields.update({base+path: key for path, key in dict(Freq="filterHz", Res="filterRes",
+                       ModByPitch="filterKeyTracking", ModByVelocity="filterVelocity", X="filterMorph").items()})
+        if value(d, base+"Envelope/IsOn", "false") == "true" and mode != "2":
+            fields[base+"Envelope/Amount"] = "filterAmount"
+            fields[base+"Envelope/SustainLevel"] = "filterHold"
+            for stage in ("Attack", "Decay", "Release"):
+                fields[base+"Envelope/"+stage+"Time"] = "filter"+stage
+    if value(d, "Lfo/IsOn") == "true" and mode != "2":
+        fields.update({"Pitch/PitchLfoAmount": "lfoPitch", "VolumeAndPan/VolumeLfoAmount": "lfoVolume",
+                       "VolumeAndPan/PanoramaLfoAmount": "lfoPan", base+"ModByLfo": "lfoFilter"})
+        for field, key in dict(Frequency="lfoRate", Offset="lfoOffset", FrequencyKeyScale="lfoKey", Attack="lfoAttack").items():
+            fields["Lfo/Slot/Value/SimplerLfo/"+field] = key
+    return fields
+
+
+def simpler(d, set_path, tempo=120, automation=()):
     multi = d.tag == "MultiSampler"
     selector = number(d, "Player/SampleSelector", 0, 127)
     sample_map = d.find("Player/MultiSampleMap")
@@ -287,10 +347,10 @@ def simpler(d, set_path, tempo=120):
     if not active:
         raise ValueError(("Sampler" if multi else "Simpler") + " requires an active sample part")
     if multi:
-        patch = sampler.sampler(d, tempo)
+        patch = sampler.sampler(d, tempo, automation)
         shared, playback = None, {}
     else:
-        shared, playback = simpler_settings(d, tempo)
+        shared, playback = simpler_settings(d, tempo, automation)
     layers = []
     for part, selector_low, selector_high in active:
         layer = sample_layer(part, set_path, tempo, shared, **playback)
@@ -373,7 +433,7 @@ def simpler_envelope_controls(node, prefix, tempo):
     return controls
 
 
-def simpler_settings(d, tempo):
+def simpler_settings(d, tempo, automation=()):
     require(
         d,
         {
@@ -389,6 +449,8 @@ def simpler_settings(d, tempo):
     slice_playback = integer(d, "SimplerSlicing/PlaybackMode", 2) if mode == 2 else None
     controls = dict(level=10 ** (number(d, "VolumeAndPan/Volume", -120, 36) / 20),
                     sensitivity=number(d, "VolumeAndPan/VolumeVelScale", 0, 1))
+    if "volume_db" in automation:
+        controls["level"] = 1  # Layer gain remains independent of the device fader.
     fine = number(d, "Pitch/TransposeFine", -50, 50)
     device = dict(kind="simpler", voices=1, controls=controls,
                   transpose=number(d, "Pitch/TransposeKey", -48, 48) + fine / 100)
@@ -456,7 +518,7 @@ def simpler_settings(d, tempo):
             filterMorph=number(filter_node, "X", 0, 1) if filter_type == 4 else 0,
         )
         filter_env = filter_node.find("Envelope")
-        if flag(filter_env, "IsOn") and (amount := number(filter_env, "Amount", -72, 72)):
+        if flag(filter_env, "IsOn") and ((amount := number(filter_env, "Amount", -72, 72)) or "filterAmount" in automation):
             if not gated:
                 raise ValueError("Simpler/Filter/Envelope/Amount requires Classic or One-Shot Gate")
             controls.update(
@@ -474,7 +536,7 @@ def simpler_settings(d, tempo):
         )
         if controls.get("simpleFilter"):
             modulation["lfoFilter"] = number(filter_node, "ModByLfo", 0, 24)
-        if any(modulation.values()):
+        if any(modulation.values()) or modulation.keys() & set(automation):
             if not gated:
                 raise ValueError("Simpler/Lfo requires Classic or One-Shot Gate")
             require(lfo, {"RateType": 0, "StereoMode": 0, "Phase": 0})
@@ -582,7 +644,21 @@ DRUM_PLAYBACK_EFFECTS = (
 )
 
 
-def drum(d, set_path):
+def drum_fields(d):
+    fields = dict(Volume="volume_db", Voice_Gain="level", Pan="drumPan", Voice_VelocityToVolume="sensitivity",
+                  Voice_Envelope_Attack="attack", Voice_Envelope_Hold="hold", Voice_Envelope_Decay="decay",
+                  Voice_ModulationAmount="drumModAmount")
+    if value(d, "Voice_Filter_On") == "true":
+        fields.update(Voice_Filter_Frequency="filterHz", Voice_Filter_Resonance="filterRes",
+                      Voice_Filter_PeakGain="filterGain")
+    if value(d, "Effect_On") == "true":
+        amount, parameter = DRUM_PLAYBACK_EFFECTS[integer(d, "Effect_Type", len(DRUM_PLAYBACK_EFFECTS)-1)]
+        fields["Effect_"+amount[0]] = "drumEffectAmount"
+        fields["Effect_"+parameter[0]] = "drumEffectParameter"
+    return fields
+
+
+def drum(d, set_path, automation=()):
     envelope_mode = integer(d, "Voice_Envelope_Mode", 1)
     detune = number(d, "Voice_Detune", -.5, .5)
     pan = number(d, "Pan", -1, 1)
@@ -597,6 +673,8 @@ def drum(d, set_path):
         level=number(d, "Voice_Gain", 0) * 10 ** (number(d, "Volume", -120, 36) / 20),
         sensitivity=number(d, "Voice_VelocityToVolume", 0, 1),
     )
+    if "volume_db" in automation or "level" in automation:
+        controls.update(level=number(d, "Voice_Gain", 0), volume_db=number(d, "Volume", -120, 36))
     if envelope_mode:
         controls["drumGate"] = 1
     if pan:
@@ -612,7 +690,7 @@ def drum(d, set_path):
             filterGain=number(d, "Voice_Filter_PeakGain", 0.001, 100),
         )
     modulation = number(d, "Voice_ModulationAmount", -1, 1)
-    if modulation:
+    if modulation or "drumModAmount" in automation:
         require(d, {"Voice_ModulationSource": 0})
         target = integer(d, "Voice_ModulationTarget", 5)
         controls.update(drumModAmount=modulation, drumModTarget=target)
@@ -654,7 +732,7 @@ def electric(dev):
     return dict(kind="electric", voices=2 + integer(dev, "Polyphony", 30), controls=controls)
 
 
-def parse_instrument(dev, set_path, tempo, *, asset_root=None):
+def parse_instrument(dev, set_path, tempo, *, asset_root=None, automation=()):
     if dev.tag == "StringStudio":
         return tension(dev, tempo)
     if dev.tag == "LoungeLizard":
@@ -666,11 +744,11 @@ def parse_instrument(dev, set_path, tempo, *, asset_root=None):
     if dev.tag == "Operator":
         return operator(dev, tempo)
     if dev.tag == "Drift":
-        return drift(dev, tempo)
+        return drift(dev, tempo, automation)
     if dev.tag in ("OriginalSimpler", "MultiSampler"):
-        return simpler(dev, set_path, tempo)
+        return simpler(dev, set_path, tempo, automation)
     if dev.tag == "DrumCell":
-        return drum(dev, set_path)
+        return drum(dev, set_path, automation)
     if dev.tag == "PluginDevice":
         return parse_sfizz(dev, set_path, asset_root=asset_root)
     return None

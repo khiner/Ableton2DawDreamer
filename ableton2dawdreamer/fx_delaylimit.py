@@ -62,28 +62,43 @@ def filter_delay(dev, tempo):
     return {"kind": "filter_delay_multi", "controls": controls}
 
 
-def filter_delay_automation(dev, effect, tempo):
+def delay_automation(dev, effect, tempo):
+    """Keep the stepped beat division separate from the continuous time offset."""
     controls, lanes = effect["controls"], effect["automation"]
-    taps = ((controls["tap"], ""),) if effect["kind"] == "filter_delay" else (
-        (tap, f"_{tap}") for tap in range(1, 4)
-    )
-    for tap, suffix in taps:
-        division = "sync_division" + suffix
-        offset = "sync_offset" + suffix
-        if division not in lanes and offset not in lanes:
-            continue
+    filtered = dev.tag == "FilterDelay"
+    if not any(key.startswith("sync_") for key in lanes):
+        return
+
+    def bind(suffix, index_path, offset_path):
+        division, offset = "sync_division"+suffix, "sync_offset"+suffix
 
         def duration(index):
             if not 0 <= index < len(DELAY_SIXTEENTHS) or index != int(index):
-                raise ValueError(f"invalid FilterDelay/BeatDelayEnum{tap} value {index:g}")
+                raise ValueError(f"invalid {dev.tag}/{index_path} value {index:g}")
             return min(10000, division_ms(tempo, int(index)))
 
-        controls[division] = duration(integer(dev, f"BeatDelayEnum{tap}", len(DELAY_SIXTEENTHS) - 1))
-        controls[offset] = number(dev, f"BeatDelayOffset{tap}", -.5, .5)
+        controls[division] = duration(integer(dev, index_path, len(DELAY_SIXTEENTHS) - 1))
+        controls[offset] = number(dev, offset_path, -.5, .5)
         for point in lanes.get(division, ()):
             point[1] = duration(point[1])
         for point in lanes.get(offset, ()):
             if not -.5 <= point[1] <= .5:
-                raise ValueError(f"FilterDelay/BeatDelayOffset{tap} outside -0.5 to 0.5")
-            # The current Live offset lane stops at one-third below the division.
-            point[1] = max(-1/3, point[1])
+                raise ValueError(f"{dev.tag}/{offset_path} outside -0.5 to 0.5")
+            if filtered:
+                # The Filter Delay offset lane stops at one-third below the division.
+                point[1] = max(-1/3, point[1])
+            else:
+                point[1] = min(.333, max(-.333, point[1]))
+
+    if filtered:
+        for tap in range(1, 4):
+            suffix = "" if controls.get("tap") == tap else f"_{tap}"
+            if "sync_division"+suffix in lanes or "sync_offset"+suffix in lanes:
+                bind(suffix, f"BeatDelayEnum{tap}", f"BeatDelayOffset{tap}")
+    else:
+        linked = flag(dev, "DelayLine_Link")
+        for side, suffix in (("L", ""), ("R", "_right")):
+            if linked or "sync_division"+suffix in lanes or "sync_offset"+suffix in lanes:
+                bind(suffix, "DelayLine_SyncedSixteenth"+("L" if linked else side), "DelayLine_Offset"+side)
+        if linked:
+            controls["sync_linked"] = 1

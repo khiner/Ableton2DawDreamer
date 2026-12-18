@@ -188,6 +188,18 @@ class DeviceTests(unittest.TestCase):
                 self.assertEqual(len(y), length)
                 np.testing.assert_allclose(y[length//2], [left, right], atol=5e-5)
 
+    def test_impulse_master_moves_while_pad_volume_stays_at_strike(self):
+        pads = self.pads(.24*np.sin(2*np.pi*440*np.arange(48000)/48000))
+        for i, name in enumerate(("GlobalVolume", "VolumeVolume.6")):
+            envelope(self.track, pads, name, 783110+i, "FloatEvent", [(0, 0), (.5, 0), (.5, -12)])
+        project, song = moved_project(self.folder, self.tree)
+        song["tracks"][0].update(notes=[(71, 127, 0, 1)], sends={})
+        for rate in (44100, 48000):
+            audio = self.audio(song, rate, root=project)[:, 0]
+            # Remove the two-second exponential decay across adjacent windows.
+            before, after = np.split(audio[rate//5:3*rate//10], 2)
+            self.assertAlmostEqual(20*np.log10(after.std()/before.std()), -12-2.11, delta=.05)
+
     def test_linked_impulse_slots_after_source_removal(self):
         pads = self.pads(.24*np.sin(2*np.pi*440*np.arange(48000)/48000))
         envelope(self.track, pads, "StartTune.7", 783112, "FloatEvent", [(0, 0), (.5, 12), (1, 0)])

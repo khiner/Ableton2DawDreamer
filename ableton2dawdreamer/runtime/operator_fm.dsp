@@ -46,7 +46,7 @@ with {
         nentry("opRepeat%i",0.125,0,60,0.000001),
         nentry("opSyncGrid%i",0.125,0,60,0.000001),
         velocityGain(i),
-        baseLevel(i),pitchSpeed,global.lfoSecondaryDepth(23)!=0);
+        baseLevel(i),pitchSpeed,global.lfoSecondaryDepth(23)!=0,automatedRelease(i));
 
     velocityTime(i) = pow(2,8*(0.55-gain)*nentry("opVelocityTime%i",0,-1,1,0.000001));
     pitchSpeed = 1/global.timeFactor(freq,gate,gain);
@@ -89,7 +89,7 @@ with {
         velocityRatio = max(0.5, select2(checkbox("opVelocityQuantized%i"),adjusted,int(adjusted+0.5)));
         fixed = nentry("opFixed%i",0,0,200000,0.000001);
         fixedMode = checkbox("opFixedMode%i") | (fixed>0);
-        pitch = select2(fixedMode,trackedPitch*velocityRatio*oscBaseHz/max(1,freq),fixed*velocityRatio/ratio*global.oscillatorFixedRatio(freq,gate,gain))*select2(spreadEnabled,1,global.spreadRatio(side));
+        pitch = select2(fixedMode,trackedPitch*velocityRatio*oscBaseHz/max(1,freq),fixed*velocityRatio/ratio*global.oscillatorFixedRatio(freq,gate,gain))*global.spreadRatio(side);
         retrigger = checkbox("opRetrigger%i");
         cycle = o.phase(pitch,gate,retrigger,nentry("opPhase%i",0,0,1,0.000001)) + pm;
         amplitude = oscillatorAmplitude(i)*trackedLevel*velocityGain(i)*pow(2,keyScale*(global.key(freq)-60)/12);

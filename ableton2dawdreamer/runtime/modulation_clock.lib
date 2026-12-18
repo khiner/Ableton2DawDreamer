@@ -1,0 +1,16 @@
+import("stdfaust.lib");
+
+// Preserve phase when rate changes. Accumulate completed spans, measuring
+// the current span from its integer frame count to avoid long-term drift.
+cycle(frame,hz) = ma.frac(origin + advance(frame-start,hz)) with {
+    advance(n,f) = ma.frac(whole*f) + part*f/ma.SR with {
+        part = n % int(ma.SR);
+        whole = (n-part)/ma.SR;
+    };
+    reset = frame < frame';
+    changed = hz != hz';
+    start = ba.sAndH(reset | changed, frame);
+    origin = update ~ _;
+    update(previous) = select2(reset,select2(changed,previous,
+        ma.frac(previous+advance(frame-start',hz'))),0);
+};

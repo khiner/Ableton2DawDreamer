@@ -2,15 +2,11 @@
 import math
 
 from . import noise_stream, patch_source
+from .parameters import knob
 from .midi import CLIP_CONTROLLERS, PITCH_BEND
 
 STRIKE_CONTROLLERS = {"collision": CLIP_CONTROLLERS, "electric": (PITCH_BEND,), "tension": CLIP_CONTROLLERS}
 SYNTHS = {"analog", *STRIKE_CONTROLLERS}
-
-
-def knob(x):
-    """Map Live's midpoint detent to the continuous control scale."""
-    return min(128*x, 1+126*x)/127
 
 
 def modes(shape, quality, aspect_ratio):
@@ -70,6 +66,9 @@ def instrument_source(device, rate, name):
         extra = tension_source(controls, rate, lanes)
     elif kind == "analog":
         controls["glide"] = glide
+        for stage in ("oscillator", "amplifier"):
+            for i in (1, 2):
+                controls[f"{stage}Enabled{i}"] = int(controls[f"{stage}{i}"] > 0)
     program = patch_source(kind, controls, lanes, extra)
     if device.get("explicit_voice"):
         entry = "process(f,v,g,a,prior) = synth(f,v,g,prior)" if glide else "process(f,v,g,a) = voice(f,v,g)"
@@ -129,7 +128,7 @@ TENSION_FILTER_FLOOR = 20  # modulation reaches below the 30 Hz cutoff dial
 
 
 def tension_release(c, lanes):
-    decay = 1 if "stringDecay" in lanes else min(1, c["stringDecay"] + abs(c["stringDecayKbdMod"]))
+    decay = 1 if not {"stringDecay", "stringDecayKbdMod"}.isdisjoint(lanes) else min(1, c["stringDecay"] + abs(c["stringDecayKbdMod"]))
     ratio = 0 if "stringDecayRatio" in lanes else c["stringDecayRatio"]
     # Bound the slowest pitch-scaled loss. Rounding the release ratio
     # down a step also covers float32 values just below a knob detent.
@@ -172,7 +171,7 @@ def tension_tail(c, lanes):
         else:
             # Modulation can reach the bottom of the cutoff range. Include
             # the slow real pole of an overdamped section as well.
-            moving = "filterQFactor" in lanes or any(c["filterQFactor"+m+"Mod"] for m in ("Kbd", "LFO", "Env"))
+            moving = any(k.startswith("filterQFactor") for k in lanes) or any(c["filterQFactor"+m+"Mod"] for m in ("Kbd", "LFO", "Env"))
             q = 120 if moving or "opHostChannelPressure" in lanes else .1 * 1200**knob(c["filterQFactor"])
             if mode in (1, 7):
                 q = math.sqrt(q)

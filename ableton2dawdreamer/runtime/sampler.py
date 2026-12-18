@@ -9,7 +9,7 @@ from random import Random
 import numpy as np
 import soundfile as sf
 
-from .automation import controller_curve, envelope_positions
+from .automation import controller_curve, envelope_positions, smooth_lane
 from .operator_controllers import midi_controller_events
 from .instruments import sample_envelope_scale
 from .racks import zone_gain
@@ -554,12 +554,38 @@ def sources(hit, lanes, frame, frames_per_beat):
     return sources
 
 
+def strike_controls(patch, frame, frames_per_beat):
+    """Latch the stage settings once for both voice allocation and envelope playback."""
+    controls = patch["controls"].copy()
+    for key, points in patch.get("automation", {}).items():
+        env, _, field = key.partition(".")
+        if not field or env not in controls:
+            continue
+        if controls[env] is patch["controls"][env]:
+            controls[env] = dict(controls[env], levels=list(controls[env]["levels"]))
+        value = lane(points, frame, frames_per_beat)
+        if field.endswith("Level"):
+            index = ("attack", "decay", "sustain", "release").index(field[:-5])
+            controls[env]["levels"][index] = value
+        else:
+            controls[env][field] = value
+    return controls
+
+
 def voice(patch, hit, layers, scale, data, lanes, rate, frames_per_beat, rng):
     frames = np.arange(hit.stop-hit.start)
     c = patch["controls"].copy()
     for key, points in patch.get("automation", {}).items():
-        if key != "selector":
+        if key == "volume":
+            # Two 4 ms averages in dB, centered half a control block late.
+            width = round(.004*rate)
+            positions = np.arange(-width, len(frames)+width) + hit.start - 16
+            db = lane(points, positions, frames_per_beat)
+            c[key] = smooth_lane(smooth_lane(db, width), width)[width:-width]
+        elif key != "selector" and "." not in key:
             c[key] = lane(points, frames+hit.start, frames_per_beat, key == "cutoff")
+    if "volume_key" in c:
+        c["volume_key"] = np.maximum(0, c["volume_key"])
     controls = sources(hit, lanes, frames+hit.start, frames_per_beat)
 
     def env(shape):
@@ -570,7 +596,7 @@ def voice(patch, hit, layers, scale, data, lanes, rate, frames_per_beat, rng):
         attack, decay, _ = stages(c["amp"], hit, scale, rate, c["time_attack"])
         off = attack + decay
     keys = glide(hit, frames, max(1, round(patch["glide_time"]*rate)))
-    base = keys + c["transpose"] + controls["pitch_bend"]*c["bend_range"]
+    base = keys + c["transpose"] + c.get("semitones", 0) + c.get("cents", 0)/100 + controls["pitch_bend"]*c["bend_range"]
     base = base + controls["note_bend"]*c["note_bend_range"]
     amp = env(c["amp"])
     level = c["volume"] + .4*(hit.velocity-70)*c["sensitivity"] + .5*(hit.key-70)*c["volume_key"]
@@ -644,6 +670,7 @@ def render(patch, root, notes, seconds_per_beat, rate, limit):
     for hit in strikes(patch, notes, frames_per_beat):
         if limit is not None and hit.start >= limit*rate:
             break
+        c = strike_controls(patch, hit.start, frames_per_beat)
         initial = sources(hit, lanes, hit.start, frames_per_beat)
         mod = modulation(patch, hit, initial)
         index = lane(selector, hit.start, frames_per_beat) if selector else c["selector"]
@@ -671,7 +698,7 @@ def render(patch, root, notes, seconds_per_beat, rate, limit):
                 continue
         hit.stop = (hit.start+a+d if c["amp"]["mode"] == 4 else hit.off) + r
         # Unmodulated one-shots free their voices when the last layer runs out.
-        if (not lanes and not hit.expression and not patch["matrix"] and not patch["glide"] and "filter" not in c
+        if (not lanes and not patch.get("automation") and not hit.expression and not patch["matrix"] and not patch["glide"] and "filter" not in c
                 and not c.get("pitch_depth") and not c.get("lfo_pitch")
                 and not any("sustain_loop" in layer for layer, _ in layers)):
             def duration(layer):
@@ -682,15 +709,15 @@ def render(patch, root, notes, seconds_per_beat, rate, limit):
         if limit is not None:
             hit.stop = min(hit.stop, math.ceil(limit*rate))
         active.append(hit)
-        bank.append((hit, layers, scale))
+        bank.append((hit, layers, scale, c))
 
     # Trimming the render must not change the random pan or noise on earlier voices.
     rng = Random(patch.get("seed", 0))
-    result = np.zeros((2, max((hit.stop for hit, _, _ in bank), default=1)), dtype=np.float32)
-    for hit, layers, scale in bank:
+    result = np.zeros((2, max((hit.stop for hit, _, _, _ in bank), default=1)), dtype=np.float32)
+    for hit, layers, scale, c in bank:
         if hit.stop <= hit.start:
             continue
-        output = voice(patch, hit, layers, scale, data, lanes, rate, frames_per_beat, rng)
+        output = voice(dict(patch, controls=c), hit, layers, scale, data, lanes, rate, frames_per_beat, rng)
         for channel, samples in enumerate(output):
             if hit.stolen is not None:
                 count = hit.stop-hit.stolen

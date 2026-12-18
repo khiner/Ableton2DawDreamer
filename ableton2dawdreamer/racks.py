@@ -94,7 +94,12 @@ def read_rack(device, parent, lanes, read_chain, enabled):
 
 
 PAD_KEYS = (60, 62, 64, 65, 67, 69, 71, 72)
-PAD_LANES = {"StartStart": "start", "StartTune": "pitch", "StartStretch": "stretch",
+IMPULSE_GLOBALS = dict(GlobalVolume="gain", GlobalPitch="transpose", GlobalTime="time")
+PAD_LANES = {"StartVelocity": "pitchVel", "StartRandom": "pitchRandom", "StartStretchVel": "stretchVel",
+             "DecayDrive": "drive", "DecayDecay": "decay", "VolumePanVel": "panVel",
+             "VolumePanRand": "panRandom", "VolumeVolumeVel": "volumeVel", "FilterFreq": "hz",
+             "FilterQ": "q", "FilterVelocity": "filterVel", "FilterRandom": "filterRandom",
+             "StartStart": "start", "StartTune": "pitch", "StartStretch": "stretch",
              "VolumeVolume": "volume", "VolumePan": "pan"}
 
 
@@ -136,11 +141,11 @@ def impulse(device, parent, path, automation, links):
                             filterRandom=read("FilterRandom"))
         name = value(device, f"TabTitle.{i}", "") or f"Pad {i+1}"
         patch = dict(kind="impulse_slot", enabled=True, sample=sample, start=first, end=last, controls=controls)
-        lanes = {key: automation[f"{key}.{i}"] for key in PAD_LANES.values() if f"{key}.{i}" in automation}
-        if mapped := {key: links[f"{key}.{i}"] for key in PAD_LANES.values() if f"{key}.{i}" in links}:
-            patch["macro_links"] = mapped
-        if lanes:
-            patch["automation"] = lanes
+        paths = {key: key for key in IMPULSE_GLOBALS.values()}
+        paths.update({key: f"{key}.{i}" for key in PAD_LANES.values() if key in controls})
+        for name_, source in (("automation", automation), ("macro_links", links)):
+            if mapped := {key: source[path] for key, path in paths.items() if path in source}:
+                patch[name_] = mapped
         chains.append(dict(id=f'{parent["id"]}-pad-{i}', name=name, instrument=patch, midi=[], effects=[],
                            receive=key, play=key, choke=int(linked and i >= 6), sends={}, level=1, pan=0))
     return dict(kind="impulse", chains=chains, returns=[])

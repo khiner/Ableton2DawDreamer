@@ -21,7 +21,7 @@ zeroReleaseTail(level,age,cut,natural) = select2(age>cut,natural,
 // Phase-locked repetition starts at the first grid boundary at or after
 // one repeat interval from note-on. Loop mode adds a return to Initial after Decay.
 envelope(gate, initial, peak, sustain, endLevel, attack, decay, release,
-         attackCurve, decayCurve, releaseCurve, mode, loopTime, period, grid, velGain, oscLevel, speed, deadlineClock) =
+         attackCurve, decayCurve, releaseCurve, mode, loopTime, period, grid, velGain, oscLevel, speed, deadlineClock, movingRelease) =
     select2(heldGate, released, held)
 with {
     onset = gate > gate';
@@ -69,14 +69,15 @@ with {
     };
     triggerHeld = (progress<attackFrames+decayFrames) & (start>0);
     heldGate = select2(mode==4,gate,triggerHeld);
-    offAge = releaseClock(deadlineClock);
+    // Preserve completed progress when the remaining release time changes.
+    offAge = releaseClock(deadlineClock | movingRelease);
     releaseClock(0) = elapsed(speed,heldGate);
-    releaseClock(1) = advance ~ _
+    releaseClock(1) = releaseFrames*(advance ~ _)
     with {
         actualAge = elapsed(1.0,heldGate);
-        advance(progress) = select2(heldGate,
-            progress+select2(progress>=releaseFrames,
-                (releaseFrames-progress)/max(1,releaseFrames/speed-actualAge+1),1),0);
+        remaining = max(1,releaseFrames/speed-actualAge+1);
+        advance(progress) = select2(heldGate,progress+select2(progress>=1,
+            (1-progress)/remaining,1/releaseFrames),0);
     };
     slope(distance) = max(1,log(max(1,16384*abs(distance)*velGain)));
     shaped(x, curve, distance) = select2(abs(curve-1)<0.00001,segment(x,curve),

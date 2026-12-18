@@ -7,22 +7,16 @@ import numpy as np
 
 from . import TIME_TICKS, parameters
 from .midi import CLIP_CONTROLLERS
+from .parameters import ModulationLane
 from .racks import selector_levels
 
 
-LATENCY_ALIGNED_AUTOMATION = {
-    "amp", "cabinet", "corpus", "drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion",
+LATENCY_ALIGNED_AUTOMATION = parameters.EXTERNAL_BYPASS | {
+    "amp", "cabinet", "drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion",
     "echo", "grain_delay", "multiband", "multiband_sc",
-}
-FAUST_DISCRETE_EFFECTS = LATENCY_ALIGNED_AUTOMATION | {
-    "utility", "chorus_ensemble", "auto_filter", "auto_filter_sidechain",
     "glue", "glue_sc", "glue_os", "glue_sc_os", "pedal", "pedal_hq", "resonators",
 }
 MIXER_ENVELOPE_FLOOR_DB = -69.9999
-
-
-class ModulationLane(list):
-    """Control samples already interpolated on the modulator clock."""
 
 
 def erosion_strides(frames, values):
@@ -33,6 +27,12 @@ def erosion_strides(frames, values):
             raise ValueError("invalid Erosion frequency sweep")
         steps = 1000 * abs(math.log(end / start)) / math.log(18000 / 20)
         yield max(200, round(span / max(1, steps)))
+
+
+def sampled_control(kind, key):
+    return ((kind == "delay" and key.startswith("sync_offset"))
+            or (kind in ("gate", "gate_sidechain") and key == "threshold")
+            or (kind == "redux" and key == "bits"))
 
 
 def effect_automation_block(effects, tempo, rate, mixers=()):
@@ -49,14 +49,18 @@ def effect_automation_block(effects, tempo, rate, mixers=()):
         lanes = effect.get("automation")
         if not lanes:
             continue
+        if effect["kind"] == "delay" and any(key.startswith("sync_") for key in lanes):
+            return 1  # The sync tap is read one frame before it reaches the output.
         if effect["kind"] == "utility" and lanes.keys() & {"level", "balance"}:
             return 1
         block = min(block, 16)
-        if effect["kind"] in FAUST_DISCRETE_EFFECTS:
+        if effect["kind"] in LATENCY_ALIGNED_AUTOMATION:
             for label, points in lanes.items():
                 frames = (p[0] * frames_per_beat for p in points if math.isfinite(p[0]))
                 knots = (round(frame) if label == "clock_reset" else math.ceil(frame) for frame in frames)
                 block = math.gcd(block, *knots)
+                if sampled_control(effect["kind"], label):
+                    block = math.gcd(block, 200)
                 if effect["kind"] == "erosion" and label == "frequency_hz":
                     frames = np.ceil([p[0] * frames_per_beat for p in points])
                     block = math.gcd(block, *erosion_strides(frames, [p[1] for p in points]))
@@ -272,22 +276,29 @@ def filter_delay_time_curve(frames, values, positions, rate, *, sync_offset=Fals
 
 # Specialization removes disabled voices, unused modulation and MIDI-overridden tuning.
 PRUNABLE_CONTROLS = {
-    "operator_fm": CLIP_CONTROLLERS.keys() | {"opCutoff", "opResonance"} | {
-        f"op{field}{i}" for field in ("Level", "Feedback", "Coarse", "Fine") for i in range(4)
-    },
+    "operator_fm": CLIP_CONTROLLERS.keys() | set(parameters.OPERATOR_KNOBS.values()) | {"opLfoRate"},
     "tension": CLIP_CONTROLLERS.keys() | set(parameters.TENSION_KNOBS.values()),
     "collision": CLIP_CONTROLLERS.keys() | {"malletVolume", "malletStiffness", "noiseVolume", "volume1", "volume2", "level"},
     "corpus": {"frequency"},
+    **dict.fromkeys(("eq8", "eq8_os"), {"scale"} | {
+        f"{bank}{parameter}{index}" for bank in ("", "b") for index in range(1, 9)
+        for parameter in ("hz", "q", "db", "mode")
+    }),
 }
 
 
-def operator_lane_stride(key, rate):
-    if key.startswith("opCoarse"):
-        # Ratio Coarse holds intermediate settings for about 31.2 ms.
-        return max(1, int(.0312*rate))
-    if key.startswith(("opFine", "opFeedback")):
-        return 200
-    return 0
+def operator_updates(key, points, rate, tempo):
+    """Ratio knobs hold each setting for at least one control interval."""
+    if not key.startswith(("opCoarse", "opFine", "opFeedback")):
+        return None
+    knots = np.ceil([p[0] * (60 * rate / tempo) for p in points]).astype(np.int64)
+    values = np.array([p[1] for p in points])
+    if key.startswith("opFine"):
+        strides = (max(200, int(span / max(1, abs(delta))))
+                   for span, delta in zip(np.diff(knots), np.diff(values)))
+    else:
+        strides = repeat(max(1, int(.0312*rate)) if key.startswith("opCoarse") else 200)
+    return _update_grid(knots, values, strides)
 
 
 def _update_grid(frames, values, strides):
@@ -365,14 +376,46 @@ def _utility_pan(automation, frames_per_beat, processor, params):
             raise ValueError(f"failed to automate Utility {key}")
 
 
+MASTER_LEVEL = {"analog": "level", "electric": "volume", "tension": "bodyLevel", "collision": "level"}
+
+
+def physical_master(kind, points, rate, tempo, first_note):
+    """Live applies the last gain target in each render block on a millisecond tick."""
+    def dial(level):
+        x = np.sqrt(level)
+        return np.maximum(127*x/128, (127*x-1)/126)
+
+    if kind == "analog":
+        # Analog stores squared gain in the patch. Recover knob travel for ramps.
+        points = [(t, dial(v), *curve) for t, v, *curve in points]
+    updates, values = control_updates(points, rate, tempo)
+    block = updates // 512 * 512
+    last = np.r_[np.diff(block) != 0, True]
+    block, values = block[last], values[last]
+    tick = round(.001*rate)
+    origin = -32 if kind == "tension" else math.ceil(first_note * (60*rate/tempo))//512*512 + 16
+    starts = block + (origin-block) % tick
+    if kind == "collision":
+        return controller_curve((starts+tick, values))
+    if kind != "electric":
+        values = np.array([parameters.knob(v) for v in values])
+    # A fresh target interrupts the 4000-sample linear amplitude ramp.
+    gains = _ramp_curve(starts, starts + 4000, values**2, immediate=kind != "tension")
+    if kind == "analog":
+        return gains
+    return dial(gains) if kind == "tension" else np.sqrt(gains)
+
+
 def automate(processor, name, kind, params, automation, *, tempo, rate, sample_rate,
-             bend=None, drift_controllers=None, frame_offset=0, output_offset=0):
+             bend=None, drift_controllers=None, first_note=0., frame_offset=0, output_offset=0, specialized=()):
     if not automation:
         return
     operator = kind == "operator_fm"
     chain = kind == "chain_mixer"
     filter_delay = kind.startswith("filter_delay")
     family = kind.removesuffix("_sidechain").removesuffix("_hq").removesuffix("_multi")
+    if family == "sample_gate":
+        family = "simpler"
     modulated_pan = kind == "utility" and isinstance(automation.get("balance"), ModulationLane)
     if modulated_pan:
         _utility_pan(automation, 60*sample_rate/tempo, processor, params)
@@ -382,7 +425,7 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
         param = params.get(key)
         pan = (chain or kind == "mixer") and key in PAN_OUTPUTS
         if param is None and not pan:
-            if key in PRUNABLE_CONTROLS.get(kind, ()):
+            if key in specialized or key in PRUNABLE_CONTROLS.get(kind, ()):
                 continue
             raise ValueError(f"{name}: unknown {kind} automation control {key}")
         events = drift_controllers.get(key) if drift_controllers else None
@@ -397,22 +440,31 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
             continue
         beats, values = np.asarray([p[:2] for p in points], dtype=np.float64).T
         low, high = (-1, 1) if pan else (param["min"], param["max"])
+        if np.isclose(values.min(), low, rtol=1e-6, atol=0):
+            values = np.maximum(low, values)
+        if np.isclose(values.max(), high, rtol=1e-6, atol=0):
+            values = np.minimum(high, values)
         if (not valid_times(beats) or not np.isfinite(values).all()
                 or values.min() < low or values.max() > high):
             raise ValueError(f"{name}: invalid automation for {key}")
-        stride = operator_lane_stride(key, rate) if operator else 0
-        frames = beats * (60 * (rate if stride else sample_rate) / tempo) + frame_offset
+        if MASTER_LEVEL.get(kind) == key:
+            curve = physical_master(kind, points, sample_rate, tempo, first_note)
+            if not processor.set_automation(param["name"], curve.astype(np.float32, copy=False)):
+                raise ValueError(f"{name}: failed to automate {key}")
+            continue
+        updates = operator_updates(key, points, rate, tempo) if operator else None
+        frames = beats * (60 * (rate if updates is not None else sample_rate) / tempo) + frame_offset
         frequency_lane = kind == "erosion" and key == "frequency_hz"
         if key == "clock_reset":
             frames = np.rint(frames)
         elif output_offset and key != "active" and not frequency_lane:
             frames += output_offset
-        updates = None
-        if stride or frequency_lane:
-            oversampling = sample_rate // rate
-            frames = np.ceil(frames).astype(np.int64) * oversampling
-            strides = (erosion_strides(frames, values) if frequency_lane
-                       else repeat(stride * oversampling))
+        if updates is not None:
+            frames = np.ceil(frames).astype(np.int64) * (sample_rate // rate)
+            updates *= sample_rate // rate
+        elif frequency_lane or sampled_control(kind, key):
+            frames = np.ceil(frames).astype(np.int64)
+            strides = erosion_strides(frames, values) if frequency_lane else repeat(200)
             updates = _update_grid(frames, values, strides)
         filter_control = key.partition("_")[0] if filter_delay else None
         steps = []
@@ -452,14 +504,19 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
             if key == "level":
                 curve = np.where(curve < .5, parameters.UTILITY_KNEE*(2*curve)**parameters.UTILITY_POWER,
                                  10**(35*(curve-1)/20))
+        elif kind == "utility" and key == "width":
+            curve = np.interp(positions, frames, np.sqrt(values))**2
+        elif family in ("compressor", "gate") and key == "threshold":
+            curve = np.maximum(low, mixer_level_curve(frames, values, positions, False))
+        elif kind == "redux" and key == "bits":
+            curve = np.floor(np.interp(positions, frames, values) + .5)
         elif kind == "drum_buss" and key == "trim":
             # Input Trim shares Live's send-fader taper but bottoms out at −70 dB.
             curve = np.maximum(param["min"], mixer_level_curve(frames, values, positions, True))
-        elif ((kind, key) in {("channel_eq", "highpass"), ("delay", "freeze"), ("reverb", "freeze")}
-              or (kind == "chorus_ensemble" and key == "mode")
-              or (kind == "utility" and key == "input_mode")
-              or (filter_delay and key.startswith("sync_division"))
-              or (kind in FAUST_DISCRETE_EFFECTS and param["isDiscrete"])):
+        elif (((filter_delay or kind == "delay") and key.startswith("sync_division"))
+              or (kind in LATENCY_ALIGNED_AUTOMATION and param["step"] == 1)):
+            # Faust reports even fractional numeric entries as discrete.
+            # Switches and menus advance in integer steps.
             curve = values[np.maximum(0, np.searchsorted(frames, positions, side="right") - 1)]
         elif filter_delay and (filter_control == "milliseconds" or key.startswith("sync_offset")):
             curve = filter_delay_time_curve(frames, values, positions, sample_rate, sync_offset=key.startswith("sync_offset"))
@@ -474,6 +531,8 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
             elif key.startswith("opFine"):
                 curve = np.floor(curve + 1e-12)
             curve = controller_curve((updates, curve.astype(np.float32)))
+        if kind == "delay" and key.startswith("sync_") and len(curve) > 1:
+            curve = curve[1:]
         if steps:
             phase = np.zeros(len(curve)+16, dtype=np.float32)
             for i, frame in steps:
@@ -487,11 +546,11 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
             raise ValueError(f"{name}: failed to automate {key}")
 
 
-def rack_updates(lane, rate, tempo, *, stepped=False):
+def control_updates(lane, rate, tempo, *, stepped=False):
     """Start at the next sample, then advance every 200 frames in local ramp time."""
     beats, values = np.asarray([p[:2] for p in lane]).T
     if not valid_times(beats):
-        raise ValueError("rack automation requires ordered, nonnegative beat times")
+        raise ValueError("automation requires ordered, nonnegative beat times")
     ticks = np.rint(beats * TIME_TICKS)
     frames = np.round(ticks * (60 * rate / (TIME_TICKS * tempo)), 8)
     knots = np.ceil(frames).astype(int)
@@ -540,14 +599,14 @@ def _rack_ramps(events, gains, slew, stage, dormant=None):
 
 def activator_curve(chain, rate, tempo):
     bounds = chain.get("activator_range")
-    events, states = rack_updates(chain["activator"], rate, tempo, stepped=not bounds)
+    events, states = control_updates(chain["activator"], rate, tempo, stepped=not bounds)
     if bounds:
         states = parameters.in_range(states, bounds).astype(float)
     return _ramp_curve(*_rack_ramps(events, states, round(rate*.001), "activator"))
 
 
 def selector_curves(rack, zone, rate, tempo):
-    events, selector = rack_updates(rack["selector_lane"], rate, tempo)
+    events, selector = control_updates(rack["selector_lane"], rate, tempo)
     entry, level = np.asarray([selector_levels(rack, zone, value) for value in selector]).T
     slew = round(rate*.001)
     before = after = dormant = None

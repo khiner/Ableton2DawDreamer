@@ -154,7 +154,7 @@ class DrumRackTests(unittest.TestCase):
         self.assertTrue(midi["note_off"])
         notes = [(60, 100, 0., 2., 15), (60, 90, 3., .5, 20)]
         self.assertEqual(apply_midi(notes, [midi], 120, include_release_velocity=True),
-                         [(60, 100, 2., .02, 15), (60, 90, 3.5, .02, 20)])
+                         [(60, 100, 2., .02, 64), (60, 90, 3.5, .02, 64)])
         self.assertCountEqual([value(p, "Name") for p in samples.findall(".//MultiSamplePart")],
                               ["Soft hit", "Hard"])
         self.assertEqual([value(p, "LoopMode") for p in samples.findall(".//Envelope")], ["4", "4"])

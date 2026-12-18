@@ -1,10 +1,10 @@
-"""Static Live time, modulation and dynamics effect profiles."""
+"""Live time, modulation and dynamics effect profiles."""
 
 import math
 from functools import partial
 
 from .live_xml import (DELAY_SIXTEENTHS, SYNC_BEATS, checked_tempo, detector_eq, detector_input,
-                       flag, integer, number, require, sidechain_source, value)
+                       Parameter, flag, integer, number, read_controls, require, sidechain_source, value)
 
 
 def _choice(dev, key, *options):
@@ -51,7 +51,7 @@ def _modulation_clock(dev, tempo, mode, *, pan=False):
     return 1 / (_beat_seconds(tempo) * SYNC_BEATS[division] * {2: 1, 3: 2/3, 4: 3/2}[mode]), 0
 
 
-def delay(dev, tempo):
+def delay(dev, tempo, *, automation=()):
     choice = partial(_choice, dev)
     read = partial(number, dev)
     choice("DelayLine_CompatibilityMode", 0)
@@ -82,15 +82,15 @@ def delay(dev, tempo):
         "wet": wet,
         "equal_power": choice("DryWetMode", 0, 1),
     }
-    if filtered:
+    if filtered or "filter_on" in automation:
         settings.update(
-            filter_on=1, filter_hz=read("Filter_Frequency", 20, 20000),
+            filter_on=filtered, filter_hz=read("Filter_Frequency", 20, 20000),
             filter_width=read("Filter_Bandwidth", 0.5, 9),
         )
     time_amount = read("Modulation_AmountTime", 0, 1)
     filter_amount = read("Modulation_AmountFilter", 0, 1)
     settings.update(time_amount=time_amount, filter_amount=filter_amount)
-    if time_amount or filter_amount:
+    if time_amount or filter_amount or {"time_amount", "filter_amount"} & set(automation):
         rate, _ = _modulation_clock(dev, tempo, choice("Modulation_TimeMode", *range(6)))
         if not .001 <= rate <= 200:
             raise ValueError(f"Delay LFO rate {rate:g} Hz outside 0.001 to 200 Hz")
@@ -133,13 +133,17 @@ def auto_pan(dev, tempo):
     return {"kind": "auto_pan", "controls": controls}
 
 
-def chorus(dev, tempo):
+def chorus(dev, tempo, *, automation=()):
     read = partial(number, dev)
     _fixed(dev, Shaping=0, HighpassEnabled="false", VibratoOffset=0, ChorusDelayTime=1, ChorusTapCount=0)
+    feedback = read("Feedback", 0, .99)
+    invert = flag(dev, "InvertFeedback")
+    dynamic = "feedback" in automation or "invert_feedback" in automation
     return {"kind": "chorus_ensemble", "controls": {
         "mode": _choice(dev, "Mode", 0, 1, 2),
         "width": read("Width", 0, 1),
-        "feedback": read("Feedback", 0, .99) * (-1 if flag(dev, "InvertFeedback") else 1),
+        "feedback": feedback if dynamic or not invert else -feedback,
+        **({"invert_feedback": invert} if dynamic else {}),
         "warmth": read("Warmth", 0, 1),
         "rate": read("Rate", 0.1, 15),
         "amount": read("Amount", 0, 1),
@@ -149,43 +153,53 @@ def chorus(dev, tempo):
     }}
 
 
-def reverb(dev, tempo):
-    read = partial(number, dev)
-    enabled = partial(flag, dev)
+REVERB = dict(
+    room_size=Parameter("RoomSize", number, .22, 500),
+    quality=Parameter("RoomType", integer, 3),
+    low_cut=Parameter("BandLowOn", flag),
+    high_cut=Parameter("BandHighOn", flag),
+    filter_hz=Parameter("BandFreq", number, 20, 20000),
+    filter_width=Parameter("BandWidth", number, .5, 9),
+    bass_hz=Parameter("ShelfLoFreq", number, 20, 20000),
+    bass_decay=Parameter("ShelfLoGain", number, .2 - 1e-7, 1),
+    treble_hz=Parameter("ShelfHiFreq", number, 20, 20000),
+    treble_decay=Parameter("ShelfHiGain", number, .2 - 1e-7, 1),
+    spacing=Parameter("DiffuseDelay", number, 0, 1),
+    diffusion=Parameter("AllPassGain", number, 0, 1),
+    density=Parameter("AllPassSize", number, .04999, 1),
+    spin_hz=Parameter("EarlyReflectModFreq", number, .01, 10),
+    spin_depth=Parameter("EarlyReflectModDepth", number, 0, 100),
+    mod_hz=Parameter("SizeModFreq", number, .00999, 10),
+    mod_depth=Parameter("SizeModDepth", number, 0, 4.01),
+    freeze=Parameter("FreezeOn", flag),
+    freeze_flat=Parameter("FlatOn", flag),
+    freeze_cut=Parameter("CutOn", flag),
+    predelay=Parameter("PreDelay", number, 0.5, 250),
+    decay=Parameter("DecayTime", number, 200, 60000),
+    wet=Parameter("MixDirect", number, 0, 1),
+    stereo_width=Parameter("StereoSeparation", number, 0, 120),
+    early_gain=Parameter("MixReflect", number, 0, 2),
+    diffuse_gain=Parameter("MixDiffuse", number, 0, 2),
+)
+ROOM_SWITCHES = {
+    "bass": ("ShelfLowOn", "bass_decay", 1), "treble": ("ShelfHighOn", "treble_decay", 1),
+    "spin": ("SpinOn", "spin_depth", 0), "chorus": ("ChorusOn", "mod_depth", 0),
+}
+
+
+def reverb(dev, tempo, *, automation=()):
     _fixed(dev, StereoSeparationOnDrySignal="false", HighFilterType=0)
-    pre = read("PreDelay", 0.5, 250) / 1000
-    decay = read("DecayTime", 200, 60000) / 1000
-    return {"kind": "reverb", "controls": {
-        "room_size": read("RoomSize", .22, 500),
-        "quality": _choice(dev, "RoomType", 0, 1, 2, 3),
-        "low_cut": enabled("BandLowOn"),
-        "high_cut": enabled("BandHighOn"),
-        "filter_hz": read("BandFreq", 20, 20000),
-        "filter_width": read("BandWidth", .5, 9),
-        "bass_hz": read("ShelfLoFreq", 20, 20000),
-        "bass_decay": read("ShelfLoGain", .2 - 1e-7, 1) if enabled("ShelfLowOn") else 1,
-        "treble_hz": read("ShelfHiFreq", 20, 20000),
-        "treble_decay": read("ShelfHiGain", .2 - 1e-7, 1) if enabled("ShelfHighOn") else 1,
-        "spacing": read("DiffuseDelay", 0, 1),
-        "diffusion": read("AllPassGain", 0, 1),
-        "density": read("AllPassSize", .04999, 1),
-        "spin_hz": read("EarlyReflectModFreq", .01, 10),
-        "spin_depth": read("EarlyReflectModDepth", 0, 100) if enabled("SpinOn") else 0,
-        "mod_hz": read("SizeModFreq", .00999, 10),
-        "mod_depth": read("SizeModDepth", 0, 4.01) if enabled("ChorusOn") else 0,
-        "freeze": enabled("FreezeOn"),
-        "freeze_flat": enabled("FlatOn"),
-        "freeze_cut": enabled("CutOn"),
-        "predelay": pre,
-        "decay": decay,
-        "wet": read("MixDirect", 0, 1),
-        "stereo_width": read("StereoSeparation", 0, 120) / 100,
-        "early_gain": read("MixReflect", 0, 2) / 1.12201846,
-        "diffuse_gain": read("MixDiffuse", 0, 2) / 1.25892544,
-    }}
+    settings = read_controls(dev, REVERB)
+    for key, (path, target, neutral) in ROOM_SWITCHES.items():
+        enabled = flag(dev, path)
+        if key in automation or target in automation:
+            settings[key] = enabled
+        elif not enabled:
+            settings[target] = neutral
+    return dict(kind="reverb", controls=settings)
 
 
-def dynamics(dev, tempo):
+def dynamics(dev, tempo, *, automation=()):
     gate = dev.tag == "Gate"
     choice = partial(_choice, dev)
     read = partial(number, dev)
@@ -217,8 +231,10 @@ def dynamics(dev, tempo):
             knee_db=read("Knee", 0, 24), wet=read("DryWet", 0, 1),
         )
     prefix = "SideChainEq/" if gate else "SideChainEq_"
-    if flag(dev, prefix + "On"):
+    detector = flag(dev, prefix + "On")
+    if detector or "detector_eq" in automation:
         settings.update(detector_eq(dev, prefix, choice(prefix + "Mode", *range(6))))
+        settings["detector_eq"] = detector
     kind = "gate" if gate else "compressor"
     if source:
         settings.update(detector_input(dev))
@@ -226,7 +242,7 @@ def dynamics(dev, tempo):
     return {"kind": kind, "controls": settings}
 
 
-def flanger(dev, tempo):
+def flanger(dev, tempo, *, automation=()):
     require(dev, {"Modulation_Waveform": 0, "Modulation_DutyCycle": 0})
 
     def control(key, low, high):
@@ -262,7 +278,7 @@ def flanger(dev, tempo):
         amount=control("Modulation_Amount", 0, 1),
         sync=sync, sync2=sync2,
         spin_enabled=spin_enabled,
-        rate=lfo_rate("", sync), rate2=lfo_rate("2", sync2) if blend else 1,
+        rate=lfo_rate("", sync), rate2=lfo_rate("2", sync2) if blend or "lfo_blend" in automation else 1,
         phase=control("Modulation_PhaseOffset", 0, 360),
         spin=control("Modulation_Spin", -1, 1) if spin_enabled else 0,
         lfo_blend=blend, mod_blend=control("ModulationBlend", 0, 1),

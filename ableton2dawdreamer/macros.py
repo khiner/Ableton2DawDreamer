@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 
+from . import midi_devices
 from .live_xml import integer, number, value
 from .racks import RACKS
 from .runtime.macros import mapped, normalize
@@ -95,7 +96,8 @@ def resolve(rack, fields, lanes):
         else:
             link["range"] = [number(node, f"MidiControllerRange/{edge}") for edge in edges]
         lane = mapped(link, key, points)
-        if name not in sources:
+        midi = owner.tag in midi_devices.TYPES or midi_devices.is_stock_note_echo(owner)
+        if name not in sources and not midi:
             setting = lane[0][1]
             if event == "BoolEvent":
                 setting = str(bool(setting)).lower()
@@ -104,7 +106,9 @@ def resolve(rack, fields, lanes):
         if key == "activator":
             # Keep muted chains available and sample the continuous knob before testing thresholds.
             lanes.setdefault(owner, {}).update(activator=points, activator_range=link["range"])
-        elif name in sources or key in ("active", "bass_mono") or owner.tag in ("FilterDelay", "Operator"):
+        elif midi or name in sources or key in ("active", "bass_mono") or owner.tag in (
+                "FilterDelay", "Operator", "OriginalSimpler", "MultiSampler", "DrumCell", "Drift", "Eq8", "Reverb",
+                "Saturator", "Shifter", "Delay", "AutoFilter2", "Chorus2", "PhaserNew", "Gate", "Compressor2"):
             lanes.setdefault(owner, {})[key] = lane
 
     def visit(node):

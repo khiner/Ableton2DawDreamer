@@ -7,6 +7,7 @@ from pathlib import Path
 from ctypes import c_float
 
 from . import ROOT, dsp_file, operator_source, physical, racks, voice_schedule
+from .automation import control_values
 from .midi import CLIP_CONTROLLERS, UnboundedNoteEcho
 
 
@@ -64,19 +65,21 @@ def repitch_sample(data, source_markers, warp_markers, start, begin, length, rat
     return output.astype(np.float32)
 
 
-def operator_carrier_tail(controls, notes=None):
+def operator_carrier_tail(controls, notes=None, lanes=None):
     """Bound audible envelopes over keys and velocities scheduled on the track."""
     key_range = (0, 127)
     velocity_range = (0, 127)
     if notes:
         key_range = (min(n[0] for n in notes), max(n[0] for n in notes))
         velocity_range = (min(n[1] for n in notes), max(n[1] for n in notes))
-    key_scale = max(2 ** (3 * controls["opEnvKeyTime"] * (70-key)/64) for key in key_range)
+
+    key_scale = max(2 ** (3 * depth * (70-key)/64)
+                    for depth in control_values(controls, lanes, "opEnvKeyTime") for key in key_range)
     time_scale = 2 ** (3 * controls["opEnvTime"])
     longest = 0
     for i in voice_schedule.active_carriers(controls):
-        velocity_scale = max(2 ** (8 * (.55-v/127) * controls[f"opVelocityTime{i}"])
-                             for v in velocity_range)
+        velocity_scale = max(2 ** (8 * (.55-v/127) * depth)
+                             for depth in control_values(controls, lanes, f"opVelocityTime{i}") for v in velocity_range)
         seconds = controls[f"opRelease{i}"] * time_scale
         if controls[f"opLoopMode{i}"] == 4:
             seconds += (controls[f"opAttack{i}"] + controls[f"opDecay{i}"]) * time_scale
@@ -123,6 +126,21 @@ def sample_retrigger_tail(controls, velocity, held_seconds):
 
 def instrument_tail(device, root, lowest_pitch=0, *, notes=None, sample_rate=None):
     controls = device["controls"]
+    lanes = device.get("automation", {})
+    if lanes:
+        # Envelopes can lengthen while the last voice is sounding.
+        controls = controls.copy()
+        for key, points in lanes.items():
+            if not points or key not in controls:
+                continue
+            values = [controls[key], *(p[1] for p in points)]
+            if key == "filterHz" or (device["kind"] == "collision" and key in ("release1", "release2")):
+                controls[key] = min(values)
+            elif key.startswith(("release", "attack", "decay", "opRelease", "opAttack", "opDecay",
+                                 "opEnvTime", "opLfoDepth", "noiseRelease", "filterRes", "hold", "drumEffect")):
+                controls[key] = max(values)
+            elif key.startswith(("keyDecay", "velDecay", "drumModAmount")) or (key.startswith("opEnv") and "Level" in key):
+                controls[key] = max(values, key=abs)
     if device["kind"] == "tension":
         return physical.tension_tail(controls, device.get("automation", {}))
     if device["kind"] == "electric":
@@ -153,7 +171,7 @@ def instrument_tail(device, root, lowest_pitch=0, *, notes=None, sample_rate=Non
         scale = 2 ** (3 * matrix_time)
         release = device["release_seconds"]
         if "opEnvKeyTime" in controls:
-            release = operator_carrier_tail(controls, notes)
+            release = operator_carrier_tail(controls, notes, lanes)
         return release * scale + device.get("filter_tail_seconds", 0)
     if device["kind"] == "analog":
         def tail(i):

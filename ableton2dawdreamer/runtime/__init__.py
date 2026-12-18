@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 from zlib import crc32
 
+from .parameters import patch_bounds
+
 ROOT = Path(__file__).resolve().parent
 
 # Live's fixed-point clock applies to both clip seconds and Arrangement beats.
@@ -32,8 +34,8 @@ def patch_source(kind, controls, automation=(), extra=()):
             raise ValueError(f"invalid {kind} control {key}")
         name, indices = match.groups()
         if key in automation:
-            low = -1 if key in ("detune", "opHostPitchBend") else 0
-            value = f'hslider("{key}",{value},{low},1,.0001)'
+            low, high = patch_bounds(kind, name)
+            value = f'hslider("{key}",{value},{low},{high},.0001)'
         args = f"({','.join(indices)})" if indices else ""
         definitions.append(f"{name}{args} = {value};")
     definitions.extend(extra)

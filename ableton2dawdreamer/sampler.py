@@ -40,7 +40,32 @@ def envelope(node, tempo):
     return stages
 
 
-def sampler(device, tempo):
+def automation_fields(device):
+    fields = {"Player/SampleSelector": "selector", "Pitch/PitchLfoAmount": "lfo_pitch",
+              "Pitch/TransposeKey": "semitones", "Pitch/TransposeFine": "cents",
+              "Globals/SpreadAmount": "spread", "Pitch/Envelope/Slot/Value/SimplerPitchEnvelope/Amount": "pitch_depth"}
+    for key, path in dict(volume="Volume", pan="Panorama", pan_key="PanoramaKeyScale", pan_random="PanoramaRnd",
+                          sensitivity="VolumeVelScale", volume_key="VolumeKeyScale", lfo_pan="PanoramaLfoAmount",
+                          lfo_volume="VolumeLfoAmount").items():
+        fields["VolumeAndPan/"+path] = key
+    base = "Filter/Slot/Value/SimplerFilter/"
+    for key, path in dict(cutoff="Freq", resonance="Res", morph="X", drive="Drive", filter_key="ModByPitch",
+                          filter_vel="ModByVelocity", lfo_filter="ModByLfo", filter_depth="Envelope/Amount").items():
+        fields[base+path] = key
+    shaper = device.find("Shaper/Slot/Value/*")
+    if shaper is not None:
+        fields[f"Shaper/Slot/Value/{shaper.tag}/Amount"] = "amount"
+    for key, path in (("amp", "VolumeAndPan/Envelope/"), ("filter_env", base+"Envelope/"),
+                      ("pitch_env", "Pitch/Envelope/Slot/Value/SimplerPitchEnvelope/")):
+        for stage in LEVEL_STAGES:
+            fields[path+stage+"Level"] = key+"."+stage.lower()+"Level"
+            if stage != "Sustain":
+                fields[path+stage+"Time"] = key+"."+stage.lower()
+                fields[path+stage+"Slope"] = key+"."+stage.lower()+"Slope"
+    return fields
+
+
+def sampler(device, tempo, automation=()):
     require(device, {"Globals/IsSimpler": "false", "Globals/LegacyMode": "false"})
 
     def num(path, low, high):
@@ -60,7 +85,8 @@ def sampler(device, tempo):
         volume_key=max(0, number(a, "VolumeKeyScale", -1, 1)), pan=number(a, "Panorama", -1, 1),
         pan_key=number(a, "PanoramaKeyScale", -1, 1), pan_random=number(a, "PanoramaRnd", 0, 1),
         amp=envelope(a.find("Envelope"), tempo),
-        transpose=num("Pitch/TransposeKey", -48, 48) + num("Pitch/TransposeFine", -50, 50)/100,
+        transpose=(0 if "semitones" in automation else num("Pitch/TransposeKey", -48, 48))
+                  + (0 if "cents" in automation else num("Pitch/TransposeFine", -50, 50)/100),
         bend_range=number(g, "PitchBendRange", 0, 24), spread=number(g, "SpreadAmount", 0, 100),
         note_bend_range=number(g, "MpePitchBendRange", 0, 96),
         time=number(g, "EnvScale/EnvTime", -100, 100)/100,

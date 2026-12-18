@@ -25,10 +25,10 @@ def instruments(mixers):
             yield patch
 
 
-def post_fx(track, notes, tempo, end_beat, echo_end=None):
+def post_fx(track, notes, tempo, end_beat, echo_end=None, *, rate=48000):
     """Keep scale and release metadata until the final chain's MIDI effects."""
     patch = track.get("instrument") or {}
-    return apply_midi(notes, track["midi"], tempo, end_beat=end_beat, echo_end_beat=echo_end,
+    return apply_midi(notes, track["midi"], tempo, rate=rate, end_beat=end_beat, echo_end_beat=echo_end,
                       include_release_velocity=patch.get("kind") in ("sfizz", "sampler"),
                       include_expression=patch.get("kind") == "sampler", keep_context="chains" in patch)
 
@@ -78,7 +78,7 @@ def route(rack, chain, notes):
     return result
 
 
-def branches(rack, notes, tempo, end_beat, echo_end):
+def branches(rack, notes, tempo, end_beat, echo_end, *, rate=48000):
     """Yield each active chain's post-MIDI notes and pad choke boundaries."""
     groups = {}
     routed = []
@@ -98,7 +98,7 @@ def branches(rack, notes, tempo, end_beat, echo_end):
             cuts = sorted(groups[group] - starts)
             if cuts:
                 selected = [choked_note(note, cuts) for note in selected]
-        active = post_fx(chain, selected, tempo, end_beat, echo_end)
+        active = post_fx(chain, selected, tempo, end_beat, echo_end, rate=rate)
         if active:
             yield chain, active, cuts
 

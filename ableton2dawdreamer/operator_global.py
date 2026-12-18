@@ -60,7 +60,7 @@ def glide_schedule(device, voices):
     return {"mono_schedule": {"glide": seconds, "legato": True}}
 
 
-def controls(device, tempo=120):
+def controls(device, tempo=120, automation=()):
     require_modern_operator(device)
     read = partial(number, device)
 
@@ -102,7 +102,11 @@ def controls(device, tempo=120):
             rate = tempo / (60 * OPERATOR_SYNC_BEATS[subdivision])
         else:
             raw = read("Lfo/LfoRate", 0, 127)
-            rate = (0.020106 if mode == 0 else 8.1757989) * 2 ** (raw / 12)
+            rate = 0.020106 if mode == 0 else 8.1757989
+            if "opLfoRate" in automation:
+                result["opLfoRate"] = raw
+            else:
+                rate *= 2 ** (raw / 12)
         result.update(envelope_controls(device, read, "Lfo/LfoEnv/", 2, 0, 1, tempo))
         result.update(
             opLfoWave=wave,
@@ -149,7 +153,7 @@ def controls(device, tempo=120):
                 opShaperMix=read("Shaper/DryWet", 0, 100) / 100,
             )
         depth = read("Filter/EnvelopeAmount", -100, 100) / 100
-        if depth:
+        if depth or "opFilterEnv" in automation:
             result.update(envelope_controls(device, read, "Filter/Envelope/", 1, 0, 1, tempo))
             result["opFilterEnv"] = depth
     for source, name in MATRIX_SOURCES:

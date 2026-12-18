@@ -1,20 +1,48 @@
 """Import Corpus and Collision resonators from Live 12."""
-from .live_xml import SYNC_BEATS, flag, integer, midi_sidechain, number
+from .live_xml import Parameter, automation_targets, read_controls, SYNC_BEATS, flag, integer, midi_sidechain, number
 from .runtime.physical import knob
 
 
-def body(node, *, effect=False):
+def body_parameters(effect=False):
     return dict(
-        shape=integer(node, "ResonanceType" if effect else "Type", 6),
-        quality=integer(node, "ResonatorQuality" if effect else "Quality", 3),
-        transpose=number(node, "Transpose", -48, 48), fine=number(node, "FineTranspose", -100, 100),
-        decay=number(node, "Decay", 0, 1), release=number(node, "DecayOnNoteOff", 0, 1),
-        material=number(node, "FreqDamping" if effect else "Damp", -1, 1),
-        radius=number(node, "Radius", 0, 1), opening=number(node, "TubeOpening", 0, 1),
-        ratio=number(node, "Ratio", 0, 1), brightness=number(node, "AmpFreq", -1, 1),
-        stretch=number(node, "Inharmonics", -1, 1), bleed=number(node, "Bleed", 0, 1),
-        hit=number(node, "ExcitationX" if effect else "HitX", 0, 1),
-        left=number(node, "ListeningXL", 0, 1), right=number(node, "ListeningXR", 0, 1))
+        transpose=Parameter("Transpose", number, -48, 48), fine=Parameter("FineTranspose", number, -100, 100),
+        decay=Parameter("Decay", number, 0, 1), release=Parameter("DecayOnNoteOff", number, 0, 1),
+        material=Parameter("FreqDamping" if effect else "Damp", number, -1, 1),
+        radius=Parameter("Radius", number, 0, 1), opening=Parameter("TubeOpening", number, 0, 1),
+        brightness=Parameter("AmpFreq", number, -1, 1), stretch=Parameter("Inharmonics", number, -1, 1),
+        bleed=Parameter("Bleed", number, 0, 1), hit=Parameter("ExcitationX" if effect else "HitX", number, 0, 1),
+        left=Parameter("ListeningXL", number, 0, 1), right=Parameter("ListeningXR", number, 0, 1))
+
+
+def body(node, *, effect=False):
+    # Geometry determines the generated bank of resonant modes.
+    return dict(read_controls(node, body_parameters(effect)),
+                shape=integer(node, "ResonanceType" if effect else "Type", 6),
+                quality=integer(node, "ResonatorQuality" if effect else "Quality", 3),
+                ratio=number(node, "Ratio", 0, 1))
+
+
+CORPUS = automation_targets(body_parameters(True)) | dict(
+    On=("active", "BoolEvent"), Frequency="frequency", DryWet="wet", Drive="drive", StereoWidth="width",
+    Detune="detune", FilterMidFreq="center", FilterBandWidth="bandwidth", LfoSpin="spin", LfoPhase="phase",
+    LfoOffset="offset", LfoAmount="depth")
+
+EXCITERS = (("Mallet", ("Volume", "Stiffness", "NoiseAmount"), ("NoiseColor",)),
+            ("Noise", ("Volume", "Freq"), ("Q", "Attack", "Decay", "Sustain", "Release")))
+COLLISION = {"Volume": "level", "Noise/EnvToFreq": "noiseSweep"}
+for name, modulated, fixed in EXCITERS:
+    for field in (*modulated, *fixed):
+        COLLISION[name+"/"+field] = name.lower()+field
+    for field in modulated:
+        for route in ("KeyTo"+field, "VelTo"+field):
+            COLLISION[name+"/"+route] = name.lower()+route
+for index in ("1", "2"):
+    for path, control in (automation_targets(body_parameters()) | dict(
+            Volume="volume", Pan="pan", KeyToTranspose="tuning", StartTranspose="pitchEnv",
+            StartTime="pitchTime", RandomToHitX="randomHit")).items():
+        COLLISION[f"Resonator{index}/{path}"] = control+index
+    COLLISION[f"Lfo{index}/Amount"] = "depth"+index
+    COLLISION[f"Lfo{index}/Phase"] = "phase"+index
 
 
 def lfo(node, tempo, prefix=""):
@@ -53,10 +81,7 @@ def collision(dev, tempo):
             path = f"{source}Target{slot}"
             c[path] = integer(dev, path+"/Target", 17)
             c[f"{source}Amount{slot}"] = number(dev, path+"/Amount", -5, 5)
-    for name, modulated, fixed in (
-        ("Mallet", ("Volume", "Stiffness", "NoiseAmount"), ("NoiseColor",)),
-        ("Noise", ("Volume", "Freq"), ("Q", "Attack", "Decay", "Sustain", "Release")),
-    ):
+    for name, modulated, fixed in EXCITERS:
         prefix = name.lower()
         c[prefix+"On"] = flag(dev, name+"/OnOff")
         for field in (*modulated, *fixed):

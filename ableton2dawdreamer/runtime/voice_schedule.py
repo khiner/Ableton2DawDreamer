@@ -3,6 +3,7 @@ import math
 from operator import itemgetter
 from typing import NamedTuple
 
+from .parameters import envelope_value
 from .physical import STRIKE_CONTROLLERS, SYNTHS
 
 ALLOCATED = {"operator", "operator_fm", *STRIKE_CONTROLLERS}
@@ -47,14 +48,35 @@ def active_carriers(controls):
     return tuple(i for i in range(4) if controls.get(f"opOn{i}") and controls.get(f"opCarrier{i}"))
 
 
-def release_occupancy(device, key, velocity, duration, bound):
-    """Calculate the exponential cutoff for constant, flat carrier envelopes."""
+def moving_release(lane, off, tempo, scale, cutoff, bound):
+    """A changing release ends when elapsed time catches its moving deadline."""
+    def deadline(age):
+        return scale * envelope_value(lane, off + age * tempo/60, log=True)
+
+    initial = deadline(0)
+    if off >= lane[-1][0]:
+        return initial*cutoff
+    # A static exponential release can retire early at the silence threshold.
+    # Once its duration moves, keep the voice through the final envelope stage.
+    moving = False
+    for ms in range(1, math.ceil(bound * 1000)):
+        age = ms / 1000
+        length = deadline(age)
+        moving = moving or length != initial
+        if age >= length or (not moving and age >= initial*cutoff):
+            return age
+    return bound
+
+
+def release_occupancy(device, key, velocity, duration, bound, off, tempo):
+    """Calculate when a flat carrier becomes available for another attack."""
     c = device["controls"]
     if device["kind"] == "operator":
         return min(bound, c["release"])
     if device["kind"] != "operator_fm":
         return bound
-    if (device.get("automation") or device.get("filter_tail_seconds")
+    lanes = device.get("automation", {})
+    if (any(not name.startswith("opRelease") for name in lanes) or device.get("filter_tail_seconds")
             or any(c.get(f"opMatrix{source}Time") for source in ("Pressure", "Key", "Velocity"))
             or c.get("opPitchBTarget") == 23 or c.get("opLfoSecondaryTarget") == 23):
         return bound
@@ -71,7 +93,10 @@ def release_occupancy(device, key, velocity, duration, bound):
         level = c[f"opLevel{i}"] * (1+c[f"opVelocity{i}"]*(2*gain-1))**2
         speed = max(1, math.log(max(1, 16000*peak*level)))
         cutoff = min(1, math.log(max(1, peak/.001))/speed)
-        longest = max(longest, scale*c[f"opRelease{i}"]*cutoff + .001)
+        lane = lanes.get(f"opRelease{i}")
+        length = (moving_release(lane, off, tempo, scale, cutoff, bound) if lane
+                  else scale*c[f"opRelease{i}"]*cutoff)
+        longest = max(longest, length + .001)
     return min(bound, longest)
 
 
@@ -98,7 +123,7 @@ def allocate(device, notes, tempo, rate, release):
             else:
                 slot = min(slots, key=lambda s: (s[-1].end > begin, s[-1].start))
         delayed = bool(slot and slot[-1].free > begin)
-        tail = release_occupancy(device, key, velocity, (end - begin) / rate, release)
+        tail = release_occupancy(device, key, velocity, (end - begin) / rate, release, end / scale, tempo)
         slot.append(Trigger(key, velocity, begin, end, delayed, end + round(rate*tail)))
     return slots if explicit else []
 

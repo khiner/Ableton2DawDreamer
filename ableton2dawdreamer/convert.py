@@ -17,17 +17,17 @@ import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 
-from . import macros, modulators, racks, resonators
+from . import analog, instruments, macros, midi_devices, modulators, physical, racks, resonators, sampler, tension
 from .runtime.racks import instruments as rack_instruments, post_fx, strips as rack_strips
 from .audio_clips import append_audio_clip
-from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, parse_effect
-from .fx_delaylimit import filter_delay_automation
+from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, automation_fields as effect_fields, parse_effect
+from .fx_delaylimit import delay_automation
 from .grooves import groove_pool
 from .live_xml import (automation_point, clip_bounds, clip_envelopes, enabled_notes, fixed_tempo, integer, loop_settings,
                        midi_sidechain, number, sidechain_track, value)
 from .runtime.instruments import validate_instrument_notes
 from .runtime.midi import CLIP_CONTROLLERS, PITCH_BEND, UnboundedNoteEcho, retrigger
-from .runtime.parameters import TENSION_KNOBS, envelope_value
+from .runtime.parameters import EXTERNAL_BYPASS, OPERATOR_KNOBS, TENSION_KNOBS, envelope_value
 from .runtime.physical import STRIKE_CONTROLLERS
 from .runtime.routing import routing_plan
 from .instruments import ELECTRIC_KNOBS, parse_instrument
@@ -302,70 +302,39 @@ class ConversionError(ValueError):
 
 # Static mappings from saved device parameters to editable renderer controls.
 AUTOMATION_FIELDS = {
-    **DEVICE_AUTOMATION,
     **{tag: macros.fields(tag) for tag in racks.RACKS},
     "LoungeLizard": ELECTRIC_KNOBS,
-    "StringStudio": TENSION_KNOBS,
-    "MultiSampler": {"Player/SampleSelector": "selector", "VolumeAndPan/Volume": "volume",
-                     "VolumeAndPan/Panorama": "pan", "Filter/Slot/Value/SimplerFilter/Freq": "cutoff",
-                     "Filter/Slot/Value/SimplerFilter/Res": "resonance"},
-    "InstrumentImpulse": {f"{name}.{i}": f"{control}.{i}" for i in range(len(racks.PAD_KEYS))
+    "StringStudio": TENSION_KNOBS | tension.MODULATIONS,
+    "InstrumentImpulse": racks.IMPULSE_GLOBALS | {f"{name}.{i}": f"{control}.{i}" for i in range(len(racks.PAD_KEYS))
                           for name, control in racks.PAD_LANES.items()},
-    "Corpus": {"Frequency": "frequency", "DryWet": "wet", "Drive": "drive",
-               "StereoWidth": "width", "Decay": "decay", "Detune": "detune"},
-    "Collision": {"Volume": "level", "Mallet/Volume": "malletVolume",
-                  "Mallet/Stiffness": "malletStiffness", "Noise/Volume": "noiseVolume",
-                  "Resonator1/Volume": "volume1", "Resonator2/Volume": "volume2"},
+    "Corpus": physical.CORPUS,
+    "Collision": physical.COLLISION,
     "TrackSendHolder": {"Send": "level"},
     "MixerDevice": {"Volume": "level", "Panorama": "pan", "Speaker": ("activator", "BoolEvent")},
     "Mixer": {"Volume": "level", "Pan": "pan", "Speaker": ("speaker", "BoolEvent"),
               "SplitStereoPanL": "left", "SplitStereoPanR": "right"},
-    "StereoGain": {"Gain": "level", "Balance": "balance", "StereoWidth": "width",
-                   "ChannelMode": ("input_mode", "EnumEvent"), "Mono": ("mono", "BoolEvent"),
-                   "PhaseInvertL": ("invert_l", "BoolEvent"), "PhaseInvertR": ("invert_r", "BoolEvent"),
-                   "Mute": ("mute", "BoolEvent"), "BassMono": ("bass_mono", "BoolEvent"),
-                   "BassMonoFrequency": "bass_hz", "DcFilter": ("dc_filter", "BoolEvent")},
-    "Reverb": {"FreezeOn": ("freeze", "BoolEvent"), "MixDirect": "wet"},
-    "Chorus2": {"Mode": ("mode", "EnumEvent"), "Amount": "amount", "Width": "width", "Rate": "rate",
-                "Warmth": "warmth", "DryWet": "wet", "OutputGain": "output"},
-    "Saturator": {"PreDrive": "drive_db", "PostDrive": "output_db", "DryWet": "mix"},
-    "Overdrive": {"Drive": "drive", "Tone": "tone", "DryWet": "mix", "PreserveDynamics": "dynamics"},
-    "Limiter": {"Gain": "gain_db", "Ceiling": "ceiling_db", "LinkAmount": "link"},
-    "AutoFilter2": {"Filter_Frequency": "hz", "Filter_Resonance": "resonance", "Filter_Drive": "drive",
-                    "Filter_Morph": "morph", "Output": "output", "DryWet": "mix", "SoftClipOn": ("clip", "BoolEvent")},
-    "ChannelEq": {"MidFrequency": "hz", "LowShelfGain": "low", "MidGain": "mid",
-                  "HighShelfGain": "high", "Gain": "level", "HighpassOn": ("highpass", "BoolEvent")},
-    "Operator": {"Globals/Volume": "opVolume", "Globals/Panorama": "opPan",
-                 "Filter/Frequency": "opCutoff", "Filter/Resonance": "opResonance",
-                 **{f"Operator.{i}/{field}": f"{control}{i}" for i in range(4)
-                    for field, control in (("Volume", "opLevel"), ("Feedback", "opFeedback"),
-                                           ("Tune/Coarse", "opCoarse"), ("Tune/Fine", "opFine"))}},
+
 }
 
 
 def automation_fields(device):
-    if device.tag == "Delay":
-        fields = {"Feedback": "feedback", "DryWet": "wet", "Freeze": ("freeze", "BoolEvent"),
-                  "Modulation_AmountTime": "time_amount", "Modulation_AmountFilter": "filter_amount"}
-        if value(device, "DelayLine_SyncL") == "false":
-            fields["DelayLine_TimeL"] = "seconds"
-        if value(device, "DelayLine_Link") == "false" and value(device, "DelayLine_SyncR") == "false":
-            fields["DelayLine_TimeR"] = "seconds_right"
+    if (fields := midi_devices.automation_fields(device)) is not None:
         return fields
-    if device.tag == "FilterDelay":
-        taps = [i for i in range(1, 4) if value(device, f"On{i}") == "true"]
-        fields = {"DryVolume": "dry"}
-        for i in taps:
-            suffix = "" if len(taps) == 1 else f"_{i}"
-            tap_fields = {"Pan": "pan", "Volume": "level", "Feedback": "feedback"}
-            if value(device, f"FilterOn{i}") == "true":
-                tap_fields.update(MidFreq="hz", BandWidth="octaves")
-            if value(device, f"DelayTimeSwitch{i}") == "false":
-                tap_fields["DelayTime"] = "milliseconds"
-            else:
-                fields[f"BeatDelayEnum{i}"] = ("sync_division" + suffix, "EnumEvent")
-                tap_fields["BeatDelayOffset"] = "sync_offset"
-            fields.update({f"{field}{i}": control + suffix for field, control in tap_fields.items()})
+    if device.tag == "Operator":
+        if value(device, "Lfo/LfoRange", "") in ("0", "1"):
+            return OPERATOR_KNOBS | {"Lfo/LfoRate": "opLfoRate"}
+        return OPERATOR_KNOBS
+    if device.tag == "UltraAnalog":
+        return analog.automation_fields(device)
+    if device.tag == "MultiSampler":
+        return sampler.automation_fields(device)
+    if device.tag == "OriginalSimpler":
+        return instruments.simpler_fields(device)
+    if device.tag == "Drift":
+        return instruments.drift_fields(device)
+    if device.tag == "DrumCell":
+        return instruments.drum_fields(device)
+    if (fields := effect_fields(device)) is not None:
         return fields
     return AUTOMATION_FIELDS.get(device.tag, {})
 
@@ -382,7 +351,6 @@ def automation(track, mappings=None):
     """Bind arrangement envelopes by their saved automation target IDs."""
     targets = {}
     fields = {}
-    note_echo_targets = set()
     lanes = macros.Automation()
     mappings = mappings or modulators.Mappings(())
     for owner in [*track.findall(MIXER), *track.findall(SEND_HOLDERS), *device_owners(track)]:
@@ -393,11 +361,6 @@ def automation(track, mappings=None):
                 key = value(param, "Name")
                 if target is not None and key in modulators.AUTOMATABLE.get(name, ()):
                     targets[target.get("Id")] = owner, key, "FloatEvent"
-        if is_stock_note_echo(owner):
-            device_targets = owner.findall("On/AutomationTarget")
-            if value(owner, "On", "true") == "true":
-                device_targets.extend(owner.findall("ParameterList/ParameterList/*/Timeable/AutomationTarget"))
-            note_echo_targets.update(target.get("Id") for target in device_targets)
         for field, binding in automation_fields(owner).items():
             parameter = owner.find(field)
             if parameter is None:
@@ -409,15 +372,23 @@ def automation(track, mappings=None):
                 targets[target.get("Id")] = fields[parameter]
     for envelope in track.findall("AutomationEnvelopes/Envelopes/AutomationEnvelope"):
         events = envelope.findall("Automation/Events/*")
-        if events and note_echo_targets:
-            target = value(envelope, "EnvelopeTarget/PointeeId", "")
-            if target in note_echo_targets:
-                raise ValueError(f"unsupported Note Echo automation target {target}")
         if not any(float(event.attrib["Time"]) >= 0 for event in events):
             continue
         target = value(envelope, "EnvelopeTarget/PointeeId")
         if target not in targets:
-            raise ValueError(f"unsupported track automation target {target}")
+            # Look up the XML path only on failure. Target IDs alone are opaque in Live.
+            node = next((n for n in track.iter("AutomationTarget") if n.get("Id") == target), None)
+            label = ""
+            if node is not None:
+                parent = {child: p for p in track.iter() for child in p}
+                path = []
+                while node is not track:
+                    node = parent[node]
+                    path.append(node.tag)
+                    if node.tag == "Mixer" or (node is not track and parent[node].tag == "Devices"):
+                        break
+                label = " (" + "/".join(reversed(path)) + ")"
+            raise ValueError(f"unsupported track automation target {target}{label}")
         owner, control, expected = targets[target]
         label = f"{owner.tag}/{control}"
         points = [automation_point(event, label, expected) for event in events]
@@ -560,12 +531,13 @@ def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, gl
             elif device.tag == "InstrumentImpulse":
                 parsed = racks.impulse(device, item, path, device_lanes or {}, lanes.links.get(device, {}))
                 device_lanes = None  # Each pad owns its strike automation.
-            elif (parsed := parse_midi(device, tempo, global_groove=global_groove)) is not None:
+            elif (parsed := parse_midi(device, tempo, global_groove=global_groove,
+                                     automation=device_lanes)) is not None:
                 destination = "midi"
             else:
                 parsed = (parse_operator_fm(device, tempo, device_lanes or {}, links=lanes.links.get(device))
                           if device.tag == "Operator" and (clip_envelopes or device in lanes)
-                          else parse_instrument(device, path, tempo, asset_root=asset_root))
+                          else parse_instrument(device, path, tempo, asset_root=asset_root, automation=device_lanes or {}))
                 if parsed is None:
                     raise ValueError(f"unsupported {device.tag} or device order")
             if device.tag == "StereoGain" and device_lanes and "bass_mono" in device_lanes:
@@ -581,8 +553,8 @@ def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, gl
             parsed.update(name=label, enabled=enabled)
             if device_lanes:
                 parsed["automation"] = device_lanes
-                if device.tag == "FilterDelay":
-                    filter_delay_automation(device, parsed, tempo)
+                if device.tag in ("Delay", "FilterDelay"):
+                    delay_automation(device, parsed, tempo)
         except (KeyError, ValueError, OSError) as error:
             if enabled:
                 errors.append(f"{name}, {device.tag} [{device.get('Id')}] ({label}): {error}")
@@ -792,8 +764,10 @@ def parse(path, *, asset_root=None, seed=0):
                 bind_resonator_scales(resonant_effects, live, clips)
             if not clips:
                 continue
-            include_scale = is_midi and any(device["enabled"] and device.get("use_current_scale")
-                                            for strip in rack_strips(item) for device in strip.get("midi", ()))
+            include_scale = is_midi and any(
+                device["enabled"] and (device.get("use_current_scale") or "use_current_scale" in device.get("automation", {}))
+                for strip in rack_strips(item) for device in strip.get("midi", ())
+            )
             expression = is_midi and {p["kind"] for p in rack_instruments(rack_strips(item))} == {"sampler"}
             # Keep equal-start MIDI clips in Arrangement order.
             order = (lambda c: clips[c][0]) if is_midi else clips.__getitem__
@@ -842,6 +816,8 @@ def copy_runtime(project, kinds):
     runtime = Path(__file__).with_name("runtime")
     available = {path.name for path in runtime.iterdir() if path.suffix in (".dsp", ".lib")}
     pending = {kind + ".dsp" for kind in kinds}
+    if EXTERNAL_BYPASS.intersection(kinds):
+        pending.add("effect_bypass.lib")
     missing = pending - available
     if missing:
         raise FileNotFoundError("missing project Faust source: " + ", ".join(sorted(missing)))

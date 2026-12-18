@@ -203,7 +203,9 @@ voice(f,v,g) = output <: _,_ with {
     offAge = elapsed(g);
     // One round trip through the string. A first-order allpass models
     // stiffness. A low-pass removes more energy from the upper modes.
-    heldLoss = p.stringLoss/(scale*pow(1000,dial(p.stringDecay,p.stringDecayKbdMod)));
+    // Strike and damper return each capture the current string decay.
+    decay = ba.sAndH(hit | (g<g'), p.stringDecay);
+    heldLoss = p.stringLoss/(scale*pow(1000,dial(decay,p.stringDecayKbdMod)));
     // At key-up the string changes its round-trip gain over 10 ms.
     releaseLoss = heldLoss*pow(1000,detent(p.stringDecayRatio))*(p.stringDecayRatio>0);
     blend = unit(offAge/.01);

@@ -6,7 +6,7 @@ import numpy as np
 import soundfile as sf
 
 from .audio_clips import timeline_frame
-from .automation import envelope_positions
+from .automation import control_updates, envelope_positions
 
 
 # Ladder pole coefficients measured at intervals of 0.05 cycles per sample.
@@ -217,16 +217,26 @@ def render(patch, root, notes, seconds_per_beat, rate, seed, limit):
     source = np.broadcast_to(source, (len(source), 2))
     rng = np.random.default_rng(seed)
     starts = np.array([note[2] for note in notes])
+    controls = patch["controls"].copy()
     lanes = {}
+    master = None
     for key, points in patch.get("automation", {}).items():
+        if key == "gain":
+            # Global Volume acts on sounding hits. Pad volume is latched at the strike.
+            master = control_updates(points, rate, 60/seconds_per_beat)
+            controls["gain"] = 0
+            continue
         beats, values = np.array([point[:2] for point in points]).T
-        lanes[key] = np.interp(envelope_positions(beats, points, starts), beats, values)
+        positions = envelope_positions(beats, points, starts)
+        if key in ("hz", "q", "decay") and np.all(values > 0):
+            lanes[key] = np.exp(np.interp(positions, beats, np.log(values)))
+        else:
+            lanes[key] = np.interp(positions, beats, values)
 
     # A pad is monophonic. Each hit ends at the next onset or the render limit.
     stop = math.ceil(limit*rate) if limit is not None else math.inf
     onsets = [timeline_frame(float(beat), seconds_per_beat*rate) for beat in starts]
     onsets.append(stop)
-    controls = patch["controls"].copy()
     pieces = []
     end = 1
     for i, (at, retrigger) in enumerate(pairwise(onsets)):
@@ -241,4 +251,8 @@ def render(patch, root, notes, seconds_per_beat, rate, seed, limit):
     output = np.zeros((2, max(1, end)), dtype=np.float32)
     for at, audio in pieces:
         output[:, at:at+len(audio)] = audio.T
+    if master is not None:
+        frames, db = master
+        # Extend the final target through the pad tail.
+        output *= 10**(db[frames.searchsorted(np.arange(end), side="right")-1]/20)
     return output

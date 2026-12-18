@@ -1,9 +1,15 @@
 import("stdfaust.lib");
 stepTime(time, position) = time : ba.sAndH((position == 0) | ((ba.time % 16) == int(position)));
-seconds = stepTime(hslider("seconds",0.25,0.001,5,0.000001),
+freeLeft = stepTime(hslider("seconds",0.25,0.001,5,0.000001),
                    nentry("seconds_step_frame",0,0,15,1));
-right = stepTime(hslider("seconds_right",0,0,5,0.000001),
+freeRight = stepTime(hslider("seconds_right",0,0,5,0.000001),
                  nentry("seconds_right_step_frame",0,0,15,1));
+// Linking shares the clock division. Each channel still has its own offset.
+division = nentry("sync_division",0,0,10000,.001);
+rightDivision = select2(checkbox("sync_linked"),nentry("sync_division_right",0,0,10000,.001),division);
+tapTime(free,ms,offset) = select2(ms>0,free,min(5,max(.001,.001*ms*(1+offset))));
+seconds = tapTime(freeLeft,division,hslider("sync_offset",0,-.5,.5,.00001));
+right = tapTime(freeRight,rightDivision,hslider("sync_offset_right",0,-.5,.5,.00001));
 ping = checkbox("ping_pong");
 fb = hslider("feedback",0.3,0,0.95,0.000001);
 wet = hslider("wet",0.5,0,1,0.000001);
@@ -23,12 +29,8 @@ lfoRate = hslider("modulation_rate",.5,.001,200,.000001);
 waveShape = nentry("waveform",0,0,6,1);
 morph = hslider("morph",0,0,1,.000001);
 
-// Calculating phase from integer frames avoids cumulative rounding across long Arrangements.
-phaseAt(frame) = ma.frac(ma.frac(wholeSeconds*lfoRate) + frameInSecond*lfoRate/ma.SR)
-with {
-    frameInSecond = frame % int(ma.SR);
-    wholeSeconds = (frame-frameInSecond) / int(ma.SR);
-};
+clock = library("modulation_clock.lib");
+phaseAt(frame) = clock.cycle(frame,lfoRate);
 phase = phaseAt(ba.time);
 wrapped = phase < phase';
 randomStep = no.noise : ba.sAndH(wrapped | (ba.time == 0));
@@ -66,14 +68,16 @@ delayLimit = min(maximum-3,ma.SR*5-1);
 boundedDelay(d) = max(0,min(delayLimit,d));
 warpedDelay = tape.warpedDelay(maximum,boundedDelay,timeDepth);
 
+tap(frames) = de.fdelay3(maximum,boundedDelay(frames));
+directDelay(origin,time) = tap(ma.SR*time-1);
 transitionDelay(origin, time, input) = ba.selectn(3, transition, repitch, fade, jump) with {
     frames = ma.SR*time-1;
     age = max(0,ba.time-origin);
     timeWave = waveAt(phaseAt(age));
     jumpRatio = pow(2,timeDepth*(2*(timeWave>=0)-1));
     modulatedDelay(base) = select2(transition==2,warpedDelay(base,timeWave),base*jumpRatio);
-    tap(t) = de.fdelay3(maximum,boundedDelay(t),input);
-    read(t) = tap(t + modulation)
+    readTap(t) = tap(t,input);
+    read(t) = readTap(t + modulation)
     with {
         // A saved Freeze starts with a nominal tap and no clock correction.
         modulation = (modulatedDelay(t+1) - (t+1)) : ba.sAndH(1-freeze);
@@ -110,13 +114,13 @@ transitionDelay(origin, time, input) = ba.selectn(3, transition, repitch, fade, 
     fadeTick = (ba.time == 0) | ((changes > 0) & (fadeOffset == 0));
     target = frames : ba.sAndH(fadeTick);
     prior = target' : ba.sAndH(fadeTick);
-    crossfade = tap(prior) + (tap(target)-tap(prior))*fadeOffset/float(period);
-    staticFade = select2((changes > 0) & (ba.time-fadeOrigin >= period),tap(frames),crossfade);
+    crossfade = readTap(prior) + (readTap(target)-readTap(prior))*fadeOffset/float(period);
+    staticFade = select2((changes > 0) & (ba.time-fadeOrigin >= period),readTap(frames),crossfade);
 
     // The modulation clock requests a new tap after each 25 ms crossfade.
     offset = age % period;
     boundary = age-offset;
-    fadeTap(at) = tap(frames + held)
+    fadeTap(at) = readTap(frames + held)
     with {
         correction = (frames+1)*(pow(2,timeDepth*waveAt(phaseAt(max(0,at))))-1);
         held = correction : ba.sAndH(1-freeze);
@@ -127,15 +131,15 @@ transitionDelay(origin, time, input) = ba.selectn(3, transition, repitch, fade, 
     fade = select2(timeAmount>0,staticFade,motion);
     jump = read(frames);
 };
-line(origin,time,filtered) = + : (_ <: _,band : freezeFilter) : transitionDelay(origin,time)
+line(reader,origin,time,filtered) = + : (_ <: _,band : freezeFilter) : reader(origin,time)
 with {
     freezeFilter(dry,wet) = select2(filtered,dry,wet + freezeMix*(dry-wet));
 };
 feedback(l,r) = loopGain*select2(ping,l,r), select2(ping,loopGain*r,l)
 with { loopGain = fb + freezeMix*(1-fb); };
 merge(a,b,c,d) = a,c,b,d;
-echo(origin) = (merge : (line(origin,seconds,filterOn),
-                        line(origin,select2(right>0,seconds,right),filterOn*(1-ping)))) ~ feedback : (mem,mem);
+echo(reader,origin) = (merge : (line(reader,origin,seconds,filterOn),
+                        line(reader,origin,select2(right>0,seconds,right),filterOn*(1-ping)))) ~ feedback : (mem,mem);
 powerMix = checkbox("equal_power");
 dryGain = select2(powerMix,1-wet,cos(wet*ma.PI/2))*(wet<1);
 wetGain = select2(powerMix,wet,sin(wet*ma.PI/2));
@@ -147,8 +151,10 @@ echoInput(firstSignal,hasSignal,l,r) = inputGain*select2(ping,l,(l+r)/sqrt(2)), 
     inputGain = 1 - select2(initialFreeze*(1-thawed), freezeMix, savedFade);
 };
 mix(l,r,leftEcho,rightEcho) = dryGain*l + wetGain*leftEcho, dryGain*r + wetGain*rightEcho;
-process(l,r) = (l,r,(echoInput(firstSignal,hasSignal,l,r) : echo(firstSignal))) : mix
+render(reader,l,r) = (l,r,(echoInput(firstSignal,hasSignal,l,r) : echo(reader,firstSignal))) : mix
 with {
     hasSignal = (max(abs(l),abs(r)) > 1e-10) : (max ~ _);
     firstSignal = ba.time : ba.sAndH(hasSignal > hasSignal');
 };
+process = render(transitionDelay);
+direct = render(directDelay);

@@ -14,9 +14,10 @@ import soundfile as sf
 from . import (ROOT, audio_clips, cabinet, dsp_file, eq8_source, impulse, instruments, macros, midi_sidechain, modulators,
                noise_stream, operator_controllers, operator_oversample, physical, racks, sampler, sfizz, voice_schedule)
 from . import mix_stems as stem_export
+from .parameters import EXTERNAL_BYPASS
 from .automation import (
     LATENCY_ALIGNED_AUTOMATION, activator_curve, automate, control_values, controller_curve, effect_automation_block,
-    mixer_controls, mixer_has_gain, operator_lane_stride, selector_curves,
+    mixer_controls, mixer_has_gain, operator_updates, selector_curves,
 )
 from .cli import add_render_options, load_json, render_options, render_settings
 from .midi import UnboundedNoteEcho, apply_midi
@@ -78,21 +79,52 @@ def activity_starts(schedules, plan, frames_per_beat):
                 yield strip["id"], starts
 
 
+def _bypass(source, latency, inputs):
+    """Blend with the aligned program input. Detector inputs feed only the effect."""
+    args = ",".join(f"x{i}" for i in range(2*inputs))
+    return f'''
+        import("stdfaust.lib");
+        fx = environment {{ {source} }};
+        bypass = library("effect_bypass.lib");
+        wet = bypass.wetMix(checkbox("active"),{latency});
+        blend(dry,processed) = (1-wet)*(dry@{latency}) + wet*processed;
+        process({args}) = x0,x1,fx.process({args}) : _,ro.cross(2),_ : blend,blend;
+    '''
+
+
 def make_effect(host, name, kind, input_count, controls, automation, *, rate, tempo, dsp_source=None, frame_offset=0):
     processor = host.make_faust_processor(name)
     processor.compile_flags = [*processor.compile_flags, "-I", str(ROOT)]
-    if dsp_source is not None:
-        processor.set_dsp_string(dsp_source)
-    elif kind == "corpus":
-        processor.set_dsp_string(physical.corpus_source(controls, automation, midi=input_count == 2))
-        controls = {}
-    elif kind == "cabinet":
+    lanes = automation or {}
+    specialized = controls if kind == "corpus" else ()
+    if dsp_source is None and kind == "cabinet":
         controls = cabinet.configure(processor, controls, automation, rate)
-    elif kind in ("eq8", "eq8_os"):
-        controls = eq8_source.configure(processor, kind, controls)
     else:
-        dsp_kind = "mixer" if kind in ("send", "chain_mixer") else kind
-        processor.set_dsp(str(dsp_file(dsp_kind)))
+        bypass = "active" in lanes and kind in EXTERNAL_BYPASS
+        if bypass:
+            latency = effect_latency(dict(kind=kind, controls=controls), rate)
+        if dsp_source is None:
+            if kind == "corpus":
+                dsp_source = physical.corpus_source(controls, automation, midi=input_count == 2)
+                controls = {}
+            elif kind in ("auto_filter", "auto_filter_sidechain") and lanes.keys() & {"rate", "spin"}:
+                dsp_source = f'fx = library("{kind}.dsp"); process = fx.moving;'
+            elif kind == "delay" and not controls.get("time_amount") and "time_amount" not in lanes:
+                # A stationary tap or a hard Jump needs no transport or crossfade model.
+                moving = any(k.startswith(("seconds", "sync_")) for k in lanes)
+                if (not moving or controls.get("transition") == 2) and "transition" not in lanes:
+                    dsp_source = 'delay = library("delay.dsp"); process = delay.direct;'
+                    controls = {k: v for k, v in controls.items() if k not in ("time_amount", "transition")}
+            elif kind in ("eq8", "eq8_os"):
+                dsp_source, controls = eq8_source.cascade(kind, controls, lanes)
+            if dsp_source is None:
+                dsp_kind = "mixer" if kind in ("send", "chain_mixer") else kind
+                if bypass:
+                    dsp_source = dsp_file(dsp_kind).read_text()
+                else:
+                    processor.set_dsp(str(dsp_file(dsp_kind)))
+        if dsp_source is not None:
+            processor.set_dsp_string(_bypass(dsp_source, latency, input_count) if bypass else dsp_source)
     params = {p["label"]: p for p in processor.get_parameters_description()}
     if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (2 * input_count, 2):
         raise ValueError(f"{name}: expected a stereo Faust effect")
@@ -112,7 +144,7 @@ def make_effect(host, name, kind, input_count, controls, automation, *, rate, te
     # Erosion has controls at both the write head and the compensated read head.
     output_offset = effect_latency({"kind": kind}, rate) if kind == "erosion" else 0
     automate(processor, name, kind, params, automation, tempo=tempo, rate=rate, sample_rate=rate,
-             frame_offset=frame_offset, output_offset=output_offset)
+             frame_offset=frame_offset, output_offset=output_offset, specialized=specialized)
     return processor
 
 
@@ -317,7 +349,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     def schedule(track, notes, echo_end):
         key, patch = track["id"], track["instrument"]
         if "chains" in patch:
-            routed = list(racks.branches(patch, notes, tempo, arrangement_end, echo_end))
+            routed = list(racks.branches(patch, notes, tempo, arrangement_end, echo_end, rate=rate))
             children[key] = routed
             return [part for chain, selected, _ in routed for part in schedule(chain, selected, echo_end)]
         if "sample_layers" in patch and patch["kind"] != "sampler":
@@ -327,6 +359,8 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             layers = [(key, patch, notes)]
         parts = []
         for name, part, active in layers:
+            if part is not patch and "automation" in patch:
+                part = dict(part, automation=patch["automation"])
             instruments.validate_instrument_notes(part, active, tempo)
             end = max((n[2] + n[3] for n in active), default=0) * seconds_per_beat
             parts.append((name, part, active, end))
@@ -345,7 +379,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         while True:
             try:
                 if enabled or post_fx in routed_midi:
-                    notes = racks.post_fx(track, track["notes"], tempo, arrangement_end, echo_end)
+                    notes = racks.post_fx(track, track["notes"], tempo, arrangement_end, echo_end, rate=rate)
                 parts = schedule(track, notes if enabled else [], echo_end) if patch else []
                 break
             except UnboundedNoteEcho as error:
@@ -402,6 +436,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     def instrument_source(track_name, part, release, host, nodes, sample_rate, bend=None, drift_controllers=None):
         key, instrument, notes, note_end = part
         kind = instrument["kind"]
+        first_note = min((n[2] for n in notes), default=0.)
         if kind in physical.STRIKE_CONTROLLERS:
             notes = physical.strike_notes(notes, sample_rate, tempo, instrument)
         if kind in physical.SYNTHS and not instrument.get("mono_schedule"):
@@ -412,11 +447,12 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         def voice(name, **options):
             patch = dict(instrument, **options) if options else instrument
             processor = instruments.make_instrument(host, name, patch, root, sample_rate, neutral_unrouted_hosts=True)
-            if patch.get("automation") and not options.get("sample_host_voices"):
+            if patch.get("automation"):
                 params = {p["label"]: p for p in processor.get_parameters_description()}
                 automate(processor, track_name, kind, params, patch["automation"],
                          tempo=tempo, rate=rate, sample_rate=sample_rate, bend=bend,
-                         drift_controllers=drift_controllers)
+                         drift_controllers=drift_controllers, first_note=first_note,
+                         specialized=controls if kind in physical.SYNTHS or kind == "operator_fm" else ())
             return processor
 
         def connect_voice(processor, buffer=None, suffix="_controls"):
@@ -542,10 +578,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 block = math.gcd(block, 16)
             drift_controllers = {}
             for lane_name, points in automation.items():
-                stride = operator_lane_stride(lane_name, rate)
-                if stride:
-                    knots = (math.ceil(p[0] * (60 * rate / tempo)) for p in points)
-                    block = math.gcd(block, stride, *knots)
+                updates = operator_updates(lane_name, points, rate, tempo)
+                if updates is not None:
+                    block = math.gcd(block, *updates)
                 elif instrument["kind"] == "drift" and lane_name in ("driftHostWheel", "driftHostPressure"):
                     events = operator_controllers.midi_controller_events(points, rate, tempo)
                     drift_controllers[lane_name] = events

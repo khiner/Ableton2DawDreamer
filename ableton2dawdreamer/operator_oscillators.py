@@ -7,6 +7,7 @@ from .live_xml import flag, number, value
 from .operator_envelopes import OPERATOR_SYNC_BEATS, SILENT_LEVEL, stage_controls, stage_levels, synced_seconds
 from .operator_global import controls as global_controls, filter_tail_seconds, glide_schedule
 from .runtime.operator_source import MAX_HARMONICS
+from .runtime.parameters import DIVISORS
 
 
 VOICE_COUNTS = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 32)
@@ -146,7 +147,7 @@ def oscillator_controls(osc, index, tempo, automation=()):
 
 
 def parse_operator_fm(device, tempo=120, automation=(), *, links=None):
-    settings = global_controls(device, tempo)
+    settings = global_controls(device, tempo, automation)
     settings["opVolume"] = number(device, "Globals/Volume", 0, 64)
     for index in range(4):
         osc = device.find(f"Operator.{index}")
@@ -168,18 +169,19 @@ def parse_operator_fm(device, tempo=120, automation=(), *, links=None):
         velocity_time = settings[f"opVelocityTime{index}"]
         tails.append(seconds * 2 ** max(0, 8*.55*velocity_time, -8*.45*velocity_time))
     # A later variation or controller take can reach either mapped filter endpoint.
-    links = links or {}
+    bounds = settings.copy()
+    for key, points in dict(automation).items():
+        if key in settings:
+            divisor = DIVISORS["Operator"].get(key, 1)
+            limits = (links or {}).get(key, {}).get("range", ())
+            values = [settings[key], *(p[1] for p in points), *(v/divisor for v in limits)]
+            bounds[key] = (min if key == "opCutoff" else max)(values, key=abs)
     polyphony = operator_polyphony(device)
     return dict(
         kind="operator_fm",
         **polyphony,
         controls=settings,
         release_seconds=max(tails, default=0) * time_scale,
-        filter_tail_seconds=filter_tail_seconds(settings | {
-            control: select([settings[control], *(point[1] for point in automation[control]),
-                             *links.get(control, {}).get("range", ())])
-            for control, select in (("opCutoff", min), ("opResonance", max))
-            if control in settings and control in automation
-        }),
+        filter_tail_seconds=filter_tail_seconds(bounds),
         **glide_schedule(device, polyphony["voices"]),
     )

@@ -1,5 +1,6 @@
 import("stdfaust.lib");
-hz = hslider("shift_hz",0,-10500,10500,.00001);
+fine = hslider("fine",0,-500,500,.00001);
+hz = fine+hslider("shift_hz",0,-10500,10500,.00001);
 driveOn = checkbox("drive_on");
 driveDb = hslider("drive_db",0,0,24,.00001);
 wet = hslider("wet",1,0,1,.00001);
@@ -9,8 +10,8 @@ ap(a) = fi.allpass_comb(2,2,-a);
 inphase = ap(.077144) : ap(.482011) : ap(.796808) : ap(.941253);
 quadrature = ap(.265978) : ap(.665131) : ap(.884097) : ap(.982006) : mem;
 mode = nentry("mode",1,0,2,1);
-fineR = hslider("right_offset",0,-1000,1000,.00001);
-pitch = hslider("pitch",0,-25,25,.00001);
+fineR = -2*fine*checkbox("wide")+hslider("right_offset",0,-1000,1000,.00001);
+pitch = fine+hslider("pitch",0,-25,25,.00001);
 window = hslider("window",.08,.00999999,.35,.000001);
 amount = hslider("lfo_amount",0,0,5000,.00001);
 rate = hslider("lfo_rate",1,.00001,400,.00001);
