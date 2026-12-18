@@ -291,45 +291,38 @@ def mono_control_buffer(notes, tempo, rate, settings, tail):
     lanes = np.zeros((3, stop), dtype=np.float32)
     glide = round(settings["glide"] * rate)
     curve = settings.get("glide_curve", 1)
+    # Analog and Drift slide in Hz. Operator and Simpler slide in semitones.
     linear_hz = settings.get("linear_hz", False)
-    current = None
-    previous_velocity = 0
-    played = False
+    legato_gate = 2 if settings.get("phase_reset") else 1
 
-    # Interpolate in Hz for Analog and in semitones for the other synths.
     def hz(key):
         return 440 * np.exp2((key - 69) / 12)
 
-    origin = target_pitch = position = hz(60) if linear_hz else 60
-    slide_start = 0
-    duration = glide
+    current, velocity, slide_start = None, 0, 0
+    origin = destination = position = hz(60) if linear_hz else 60
     for start, end in pairwise([*events, stop]):
         target, overlapping = events[start]
-        retrigger = False
-        transition = target != current and target is not None
-        if transition:
-            _, pitch, previous_velocity = target
-            glide_from_previous = overlapping or (settings.get("always") and played)
-            target_pitch = hz(pitch) if linear_hz else pitch
-            origin = position if glide and glide_from_previous else target_pitch
-            if settings.get("proportional"):
-                duration = round(glide * abs(target_pitch-origin) / 12)
-            played = True
+        if target is not None:
+            lanes[2, start:end] = 1
+        if target is not None and target != current:
+            _, pitch, velocity = target
+            destination = hz(pitch) if linear_hz else pitch
+            origin = position if glide and overlapping else destination
             slide_start = start
-            retrigger = current is not None and (not overlapping or not settings["legato"])
+            if current is not None:
+                lanes[2, start] = legato_gate if overlapping and settings["legato"] else 0
         current = target
-        # Include the boundary so an interrupted slide resumes at its exact pitch.
-        phase = np.minimum((np.arange(start, end + 1) - slide_start) / max(1, duration), 1) ** curve
-        if settings.get("exponential"):
-            phase = 1 - np.exp(-10*phase)
-        pitches = origin + phase * (target_pitch - origin)
-        position = pitches[-1]
-        lanes[0, start:end] = pitches[:-1] if linear_hz else hz(pitches[:-1])
-        lanes[1, start:end] = previous_velocity / 127
-        if current is not None:
-            lanes[2, start + int(retrigger):end] = 1
-            if transition and overlapping and not retrigger and settings.get("phase_reset"):
-                lanes[2, start] = 2
+        if origin == destination:
+            pitches = position = destination
+        else:
+            # Include the boundary so an interrupted slide resumes at its exact pitch.
+            phase = np.minimum((np.arange(start, end + 1) - slide_start) / glide, 1) ** curve
+            if settings.get("exponential"):
+                phase = 1 - np.exp(-10*phase)
+            slide = origin + phase * (destination - origin)
+            position, pitches = slide[-1], slide[:-1]
+        lanes[0, start:end] = pitches if linear_hz else hz(pitches)
+        lanes[1, start:end] = velocity / 127
     return lanes
 
 
@@ -346,8 +339,7 @@ def poly_glide_buffer(notes, tempo, rate):
     lane = np.zeros((1, max(frames, default=0) + 2), dtype=np.float32)
     latest_pitch = 60
     last_end = 0.
-    for index, (beat, frame) in enumerate(zip(onsets, frames)):
-        next_frame = frames[index+1] if index+1 < len(frames) else len(lane[0])
+    for beat, (frame, next_frame) in zip(onsets, pairwise([*frames, lane.shape[1]])):
         if last_end > beat:
             lane[0, frame:next_frame] = 440*2**((latest_pitch-69)/12)
         latest_pitch = by_onset[beat][-1][0]
@@ -547,7 +539,7 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
             source = source.replace(entry, scheduled_voice, 1)
         source = operator_source.specialize(source, params, device.get("automation", {}))
     elif kind in physical.SYNTHS:
-        source = physical.instrument_source(device, rate)
+        source = physical.instrument_source(device, rate, name)
         params.clear()
     if source is not None:
         proc.set_dsp_string(source)

@@ -1,16 +1,13 @@
 // Shared keyboard controls, unison and filters for Analog and Tension.
 import("physical.lib");
-// The native three-control voice starts without a previous pitch.
-voice(f,v,g) = synth(f,v,g,0);
 
 rise(t,delay,fade) = unit((t-delay)/max(1/ma.SR,fade));
 semitones(f) = 12*log(max(1,f)/440)/log(2);
 
-portamento(f,prior,trigger,age,proportional) = (start>0)*distance*exp(-10*age/max(.00001,duration)) with {
-    start = ba.sAndH(trigger,prior);
-    distance = 12*log(max(1,start)/max(1,f))/log(2);
-    duration = p.glide*select2(proportional,1,abs(distance)/12);
-};
+// Both keyboards count complete millisecond ticks within a 512-frame block.
+tickFrames = int(ma.SR/1000);
+tickStart(offset) = int(max(0,ba.time%512-offset)/tickFrames)*tickFrames;
+vibratoError(draw) = 1+.1*p.vibratoError*draw;
 unisonDelay(i) = de.delay(16384,int(p.delay*i*ma.SR));
 
 section(0,hz,q,x) = fi.svf.lp(hz,q,x);
@@ -32,10 +29,10 @@ formants(cutoff,res,steep,x) = band(f1,g1)+band(f2,g2)+band(f3,g3) with {
     q = 15+15*steep;
     band(f,g) = g*sqrt(44100/(ma.PI*q*f))*fi.svf.bp(f*pow(4,unit(cutoff)-.5),q,x);
 };
-voiceFilter(mode) = response(int(mode/2),mode%2);
-response(4,steep,cutoff,res,x) = formants(cutoff,res,steep,x);
-response(mode,steep,cutoff,res,x) = x : seq(j,1+steep,section(mode,hz,quality)) with {
-    hz = min(.495*ma.SR,30*pow(22000/30,unit(cutoff)));
+voiceFilter(mode,minHz) = response(int(mode/2),mode%2,minHz);
+response(4,steep,minHz,cutoff,res,x) = formants(cutoff,res,steep,x);
+response(mode,steep,minHz,cutoff,res,x) = x : seq(j,1+steep,section(mode,hz,quality)) with {
+    hz = max(minHz,min(.495*ma.SR,30*pow(22000/30,min(1,cutoff))));
     q = .1*pow(1200,unit(res));
     // Only the low- and high-pass filters split Q between stages.
     quality = select2(steep*((mode==0)|(mode==3)),q,sqrt(q));
@@ -44,7 +41,8 @@ response(mode,steep,cutoff,res,x) = x : seq(j,1+steep,section(mode,hz,quality)) 
 // Key tracking, LFO and envelope depth are signed. Cutoff has a second
 // sensitivity curve for its wider envelope range.
 bipolar(x) = x*abs(x);
-modCutoff(base,tracking,keyDepth,lfo,lfoDepth,env,envDepth) = base+4*log(2)/log(22000/30)*(
-    tracking*bipolar(keyDepth)+lfo*bipolar(lfoDepth)+4*env*bipolar(bipolar(envDepth)));
-modResonance(base,tracking,keyDepth,lfo,lfoDepth,env,envDepth) = base+4*log(2)/log(1200)*(
-    tracking*bipolar(keyDepth)+lfo*bipolar(lfoDepth)+env*bipolar(envDepth));
+modCutoff = modulateFilter(22000/30,cutoffDepth);
+modResonance = modulateFilter(1200,bipolar);
+cutoffDepth(x) = 4*bipolar(bipolar(x));
+modulateFilter(span,depth,base,tracking,keyDepth,lfo,lfoDepth,env,envDepth) =
+    base+4*log(2)/log(span)*(tracking*bipolar(keyDepth)+lfo*bipolar(lfoDepth)+env*depth(envDepth));

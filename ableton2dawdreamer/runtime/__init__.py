@@ -3,11 +3,17 @@
 import math
 from pathlib import Path
 import re
+from zlib import crc32
 
 ROOT = Path(__file__).resolve().parent
 
 # Live's fixed-point clock applies to both clip seconds and Arrangement beats.
 TIME_TICKS = 3_843_840
+
+
+def noise_stream(name):
+    """Stable per-processor seed exactly representable in a Faust float."""
+    return crc32(name.encode()) & 0x7fffff
 
 
 def dsp_file(kind):

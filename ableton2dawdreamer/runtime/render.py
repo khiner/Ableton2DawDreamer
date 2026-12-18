@@ -12,7 +12,7 @@ import numpy as np
 import soundfile as sf
 
 from . import (ROOT, audio_clips, cabinet, dsp_file, eq8_source, impulse, instruments, macros, midi_sidechain, modulators,
-               operator_controllers, operator_oversample, physical, racks, sampler, sfizz, voice_schedule)
+               noise_stream, operator_controllers, operator_oversample, physical, racks, sampler, sfizz, voice_schedule)
 from . import mix_stems as stem_export
 from .automation import (
     LATENCY_ALIGNED_AUTOMATION, activator_curve, automate, control_values, controller_curve, effect_automation_block,
@@ -259,7 +259,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 inputs.append(taps[detector["track"], detector["tap"]])
             if effect["kind"] == "erosion":
                 # Independent noise per insert, repeatable across mix-stem passes.
-                controls = controls | {"stream": crc32(name.encode()) & 0x7fffff}
+                controls = controls | {"stream": noise_stream(name)}
             if "midi_source" in effect:
                 midi = effect["midi_source"]
                 notes, bend = midi_taps[midi["track"], midi["tap"]]

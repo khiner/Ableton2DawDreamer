@@ -1,7 +1,7 @@
 """Build Faust voices and estimate decay times for Live's physical instruments."""
 import math
 
-from . import patch_source
+from . import noise_stream, patch_source
 from .midi import CLIP_CONTROLLERS, PITCH_BEND
 
 STRIKE_CONTROLLERS = {"collision": CLIP_CONTROLLERS, "electric": (PITCH_BEND,), "tension": CLIP_CONTROLLERS}
@@ -56,7 +56,7 @@ def corpus_source(controls, lanes, midi):
     return program + ("process = corpus;" if midi else "process(l,r) = corpus(l,r,0,1);")
 
 
-def instrument_source(device, rate):
+def instrument_source(device, rate, name):
     """Specialize the patch and connect either native MIDI or scheduled voice inputs."""
     kind = device["kind"]
     controls = device["controls"] | dict.fromkeys(STRIKE_CONTROLLERS.get(kind, ()), 0)
@@ -66,8 +66,9 @@ def instrument_source(device, rate):
     if kind == "collision":
         extra = _geometry(controls, "1", "2")
     elif kind == "tension":
+        controls["stream"] = noise_stream(name)
         extra = tension_source(controls, rate, lanes)
-    if kind in ("analog", "tension"):
+    elif kind == "analog":
         controls["glide"] = glide
     program = patch_source(kind, controls, lanes, extra)
     if device.get("explicit_voice"):
@@ -124,6 +125,7 @@ def collision_tail(c, note=None):
 
 TENSION_RELEASE_LIMIT = 36
 TENSION_LOSS = 180.6  # inverse seconds at middle C with minimum decay
+TENSION_FILTER_FLOOR = 20  # modulation reaches below the 30 Hz cutoff dial
 
 
 def tension_release(c, lanes):
@@ -150,6 +152,7 @@ def tension_source(controls, rate, lanes):
         return n
 
     yield f"stringLoss = {TENSION_LOSS};"
+    yield f"filterFloor = {TENSION_FILTER_FLOOR};"
     # A heavy pad can move after the string dies. Let it settle within
     # the render allowance, leaving a quarter second for the output filter.
     limit = min(TENSION_RELEASE_LIMIT, .5 + tension_release(controls, lanes))
@@ -173,7 +176,7 @@ def tension_tail(c, lanes):
             q = 120 if moving or "opHostChannelPressure" in lanes else .1 * 1200**knob(c["filterQFactor"])
             if mode in (1, 7):
                 q = math.sqrt(q)
-            release += (24 if mode % 2 else 18) * max(5, q) / (math.pi * 30)
+            release += (24 if mode % 2 else 18) * max(5, q) / (math.pi * TENSION_FILTER_FLOOR)
     if c["useBody"]:
         decay = 1 if "bodyDecay" in lanes else c["bodyDecay"]
         # The longest path can traverse its diffuser several times per round trip.
@@ -213,19 +216,18 @@ def strike_notes(notes, rate, tempo, device):
         frame = frame_at(beat)
         if tension:
             start = align(frame)
-            end = align(frame_at(beat + duration))
-            result.append((pitch, velocity, start / frames_per_beat, max(1, end-start) / frames_per_beat))
-            continue
-
-        origin += max(0, frame // block * block - active_until)
-        snapped = align(frame)
-        if kind == "electric":
-            snapped += tick  # Allow one tick for hammer contact.
-        result.append((pitch, velocity, snapped / frames_per_beat, duration))
-        # Allow the release clock to idle another 90 ms and one export block.
-        # Electric uses a three-second estimate after key-up.
-        held = duration*60/tempo
-        seconds = collision_tail(controls, (pitch, velocity, held)) if kind == "collision" else held + 3
-        end = snapped + rate*(seconds + .09)
-        active_until = max(active_until, (math.ceil(end / block) + 1)*block)
+            duration = max(1, align(frame_at(beat + duration)) - start) / frames_per_beat
+        else:
+            # Electric and Collision pause their clocks after release.
+            origin += max(0, frame // block * block - active_until)
+            start = align(frame)
+            held = duration*60/tempo
+            if kind == "electric":
+                start += tick  # Hammer travel
+                seconds = held + 3
+            else:
+                seconds = collision_tail(controls, (pitch, velocity, held))
+            end = start + rate*(seconds + .09)
+            active_until = max(active_until, (math.ceil(end / block) + 1)*block)
+        result.append((pitch, velocity, start / frames_per_beat, duration))
     return result

@@ -10,7 +10,7 @@ import soundfile as sf
 
 from ableton2dawdreamer.audio_effects import parse_effect
 from ableton2dawdreamer.runtime.render import render
-from ableton2dawdreamer.tension import KNOBS, tension
+from ableton2dawdreamer.tension import KNOBS, MODULATIONS, SWITCHES, tension
 from tests.live_set_xml import envelope, insert, read, saved_device
 from tests.test_device_routing import moved_project
 from tests.test_effects import RATES, process
@@ -26,7 +26,7 @@ CAB = dict(On=True, CabinetType=1, MicrophonePosition=0, MicrophoneTypeSwitch=Fa
 
 def string_settings(**changes):
     controls = dict.fromkeys(KNOBS, .5)
-    controls.update(Polyphony=2, KeyboardUnisonToggle=False, KeyboardError=0, KeyboardPriority=2,
+    controls.update(On=True, Polyphony=2, KeyboardUnisonToggle=False, KeyboardError=0, KeyboardPriority=2,
                     KeyboardUnisonDelay=0, KeyboardDetune=0, KeyboardFineTune=.5, KeyboardStretch=.5,
                     Transpose=0, Octave=0, PortamentoToggle=False, PortamentoProportional=True,
                     PitchBendRange=2, ExcitatorType=3, ExcitatorVelocity=.55, GeoExcitatorPosition=.35,
@@ -34,16 +34,11 @@ def string_settings(**changes):
                     BodySize=2, BodyType=0, BodyLevel=4/9, FilterType=0, LFOWaveShape=0, LFOSync=16, LFOSyncToggle=1,
                     LFODelay=0, LFOFadeIn=0, DamperGated=True, GeoDamperAbsolute=False,
                     GeoExcitatorAbsolute=False, FilterEnvelopeAttackMod=0, FilterEnvelopeAmpMod=0)
-    for name in "Vibrato Excitator Pickup Damper Termination Body Filter FilterEnvelope LFO".split():
-        controls[name+"Toggle"] = name == "Excitator"
-    for name in ("GeoExcitator", "GeoDamper", "ExcitatorParameterX", "ExcitatorVelocity",
-                 "ExcitatorStiffness", "TerminationFingerForce", "StringDecay", "StringDamping",
-                 "DamperVelocity", "DamperMass", "DamperStiffness", "FilterCutoffFrequency", "FilterQFactor"):
-        for source in ("Kbd", "Vel", "LFO", "Env"):
-            controls[name+source+("Modulation" if name.startswith("Geo") else "Mod")] = 0
+    controls.update({name+"Toggle": name == "Excitator" for name in SWITCHES})
+    controls.update(dict.fromkeys(MODULATIONS, 0))
     for i in (1, 2):
         controls[f"ChannelPressureTarget{i}"] = controls[f"ChannelPressureRange{i}"] = 0
-    return dict(controls, On=True) | changes
+    return controls | changes
 
 
 def strings(rate, notes, end, tail=0, **settings):
@@ -65,6 +60,10 @@ def level_db(x, rate, start=.15, end=1.35):
     return 10*np.log10(np.mean(x[round(start*rate):round(end*rate)]**2))
 
 
+def levels_db(x, rate, *windows):
+    return np.array([level_db(x, rate, start, end) for start, end in windows])
+
+
 def spectrum(x, rate, start, end):
     """Return Hann-windowed magnitudes at integer frequencies in Hz."""
     y = x[round(start*rate):round(end*rate)]
@@ -77,7 +76,7 @@ class GuitarTests(unittest.TestCase):
             for i, level in enumerate((-30, -21, -21, -31)):
                 x = string_note(rate, end=3, tail=.75, ExcitatorType=i,
                                 ExcitatorVelocity=.33 if i == 0 else .55)
-                self.assertAlmostEqual(10*np.log10(np.mean(x[int(.14*rate):int(.24*rate)]**2)), level, delta=4)
+                self.assertAlmostEqual(level_db(x, rate, .14, .24), level, delta=4)
                 peaks = abs(np.fft.rfft(x[rate//8:rate], rate*2))
                 self.assertAlmostEqual((peaks[480:560].argmax()+480)/2, 261.63, delta=1.3)
                 self.assertLess(abs(x[-rate//8:]).max(), 1e-5)
@@ -88,8 +87,7 @@ class GuitarTests(unittest.TestCase):
                             ExcitatorVelocity=.79, ExcitatorDamping=.55, ExcitatorStiffness=.78,
                             StringDecay=.78, StringDecayRatio=.7, StringDamping=.91,
                             StringInharmonicity=.5, BodyLevel=.18)
-            windows = ((1.35, 1.372), (1.375, 1.387), (1.387, 1.407))
-            levels = np.array([level_db(x, rate, a, b) for a, b in windows])
+            levels = levels_db(x, rate, (1.35, 1.372), (1.375, 1.387), (1.387, 1.407))
             np.testing.assert_allclose(levels[1:] - levels[0], [-2.4, -13.6], atol=1)
 
             # At this speed the bow slips without setting the string in motion.
@@ -110,16 +108,10 @@ class GuitarTests(unittest.TestCase):
 
     def test_pitch_dependent_damping_and_unison(self):
         for rate in RATES:
-            def note(key, unison=False, **settings):
-                controls = dict(StringDecay=.75, KeyboardUnisonToggle=unison, KeyboardUnison=0)
-                return string_note(rate, key, end=3, **(controls | settings))
+            note = partial(string_note, rate, end=3, StringDecay=.75, KeyboardUnison=0)
 
-            def level(x, t):
-                return level_db(x, rate, t, t+.1)
-
-            def levels(key, unison=False, **settings):
-                x = note(key, unison, **settings)
-                return np.array([level(x, .16), level(x, .46)])
+            def levels(key, **settings):
+                return levels_db(note(key, **settings), rate, (.16, .26), (.46, .56))
 
             # Live attenuation over 270 ms for the first four partials of middle C.
             x = string_note(rate, StringDecay=.53, StringDamping=.5, BodyLevel=.25,
@@ -135,7 +127,7 @@ class GuitarTests(unittest.TestCase):
             high = levels(76)
             self.assertAlmostEqual(bass[1]-bass[0], -3.38, delta=.6)
             self.assertAlmostEqual(high[1]-high[0], -11.1, delta=.8)
-            np.testing.assert_allclose(levels(45, True)-bass, 6.02, atol=.05)
+            np.testing.assert_allclose(levels(45, KeyboardUnisonToggle=True)-bass, 6.02, atol=.05)
             np.testing.assert_array_equal(levels(45, DamperDamping=.1, DamperGated=False), bass)
 
             # A disabled bow must let the damper strike decay freely.
@@ -166,7 +158,7 @@ class GuitarTests(unittest.TestCase):
                 bass = note(45, **hammer)
                 attack = bass[round(.124*rate):round(.165*rate)]
                 self.assertAlmostEqual(10*np.log10(np.max(attack**2)/np.mean(attack**2)), crest, delta=1.5)
-                change = level(note(77, **hammer), .16) - level(bass, .16)
+                change = level_db(note(77, **hammer), rate, .16, .26) - level_db(bass, rate, .16, .26)
                 self.assertAlmostEqual(change, gain, delta=2)
 
             # Negative velocity modulation can push mass below the knob minimum.
@@ -235,6 +227,31 @@ class GuitarTests(unittest.TestCase):
             self.assertAlmostEqual(peaks[:330].argmax(), 262, delta=1)
             self.assertAlmostEqual(330+peaks[330:500].argmax(), 392, delta=2)
 
+    def test_tension_keyboard(self):
+        pluck = dict(GeoExcitatorPosition=.34, ExcitatorParameterX=.54, ExcitatorDamping=.6,
+                     ExcitatorStiffness=.61, StringDamping=.6, StringDecay=.9, StringDecayRatio=.6, BodyLevel=.15)
+        for rate in RATES:
+            # Live starts fresh voices at middle C. Proportional shortens the six-semitone slide.
+            for proportional, expected in ((False, [340, 362]), (True, [353, 368])):
+                x = string_note(rate, 66, **pluck, PortamentoToggle=True, PortamentoLegato=False,
+                                PortamentoTime=.6, PortamentoProportional=proportional)
+                peaks = [spectrum(x, rate, t, t+.05).argmax() for t in (.2, .3)]
+                np.testing.assert_allclose(peaks, expected, atol=2)
+
+            # Mono Legato skips the first slide and still strikes the second key.
+            x = strings(rate, [[66, 100, .25, 1.5], [72, 100, 1.5, 2]], 4, **pluck,
+                        Polyphony=0, PortamentoToggle=True, PortamentoLegato=True, PortamentoTime=.55)[:, 0]
+            self.assertAlmostEqual(spectrum(x, rate, .2, .25).argmax(), 370, delta=1)
+            self.assertAlmostEqual(spectrum(x, rate, .8, .85).argmax(), 508, delta=2)
+            self.assertAlmostEqual(level_db(x, rate, .78, .82), -34.5, delta=.3)
+
+            # Keyboard Error raises the pitch independently on successive strikes.
+            notes = [[60, 100, 2*i, 1.7] for i in range(8)]
+            x = strings(rate, notes, 16, **pluck, KeyboardError=1, Polyphony=0, PortamentoLegato=False)[:, 0]
+            # The second harmonic sometimes dominates. Track the fundamental near middle C.
+            peaks = [240 + spectrum(x, rate, i+.1, i+.8)[240:285].argmax() for i in range(8)]
+            self.assertTrue(262 <= min(peaks) < max(peaks) <= 265, peaks)
+
     def test_string_modulation(self):
         for rate in RATES:
             note = partial(string_note, rate, GeoExcitatorPosition=.37,
@@ -246,22 +263,35 @@ class GuitarTests(unittest.TestCase):
                 y = x[start:start+rate//20]
                 return np.dot(y*np.hanning(len(y)), np.exp(-2j*np.pi*261.62*np.arange(len(y))/rate))
 
-            # Estimate pitch from phase advance across 20 ms. A half-scale
-            # delay leaves the first half-second unmodulated in Live.
-            x = note(VibratoToggle=True, VibratoSpeed=.5, VibratoAmount=.6, VibratoError=0,
-                     VibratoDelay=.5, VibratoFadeIn=0)
-            for t, expected in ((.43, 0), (.53, -12.8), (.62, 13), (.72, -13)):
-                ratio = fundamental(x, t+.01)/fundamental(x, t-.01)
-                phase = np.angle(ratio*np.exp(-2j*np.pi*261.62*.02))
-                cents = 1200*np.log2(1+phase/(2*np.pi*261.62*.02))
-                self.assertAlmostEqual(cents, expected, delta=1)
+            def pitch(x, t, interval):
+                ratio = fundamental(x, t+interval/2)/fundamental(x, t-interval/2)
+                rotation = 2*np.pi*261.62*interval
+                return 1200*np.log2(1+np.angle(ratio*np.exp(-1j*rotation))/rotation)
+
+            # A half-scale delay leaves the first half-second unmodulated in Live.
+            vibrato = partial(note, VibratoToggle=True, VibratoSpeed=.5, VibratoError=0, VibratoFadeIn=0)
+            x = vibrato(VibratoAmount=.6, VibratoDelay=.5)
+            cents = [pitch(x, t, .02) for t in (.43, .53, .62, .72)]
+            np.testing.assert_allclose(cents, [0, -12.8, 13, -13], rtol=0, atol=1)
+
+            # At full depth only the upward swing runs out of bridge travel.
+            # A shorter phase interval avoids wrapping on the downward swing.
+            x = vibrato(VibratoAmount=1, VibratoDelay=0)
+            expected = (117.7, -200.8, 112.2) if rate == 44100 else (126.3, -201.8, 117.5)
+            np.testing.assert_allclose([pitch(x, t, .01) for t in (.24, .34, .60)], expected, atol=1.5)
 
             dry = note()
-            def filter_gain(wave, times):
+
+            def filter_gain(wave, times, **settings):
                 x = note(FilterToggle=True, FilterCutoffFrequency=.326, FilterQFactor=.27,
-                         FilterCutoffFrequencyLFOMod=.68, LFOToggle=True, LFOWaveShape=wave)
+                         FilterCutoffFrequencyLFOMod=.68, LFOToggle=True, LFOWaveShape=wave, **settings)
                 return 20*np.log10([abs(fundamental(x, t)/fundamental(dry, t)) for t in times])
 
+            free = filter_gain(0, (.18, .77, 1.04), LFOSyncToggle=0, LFOSpeed=.74)
+            np.testing.assert_allclose(free, [-18.6, -16.6, -16.1], atol=.7)
+            # At maximum speed the period is 60 ms. Check successive cycles.
+            fast = filter_gain(0, (1.04, 1.10, 1.135), LFOSyncToggle=0, LFOSpeed=1)
+            np.testing.assert_allclose(fast, [-1.8, -1.8, -10.5], atol=.8)
             for wave, levels in ((1, (-3.7, -19.7, -3.9)), (2, (-.1, -7.1, -22.5))):
                 np.testing.assert_allclose(filter_gain(wave, (.0625, .125, .1875)), levels, atol=1)
             # Random holds a value for a cycle. Smoothed Random moves within it.
@@ -271,6 +301,20 @@ class GuitarTests(unittest.TestCase):
             self.assertGreater(np.ptp(held), 3)
             self.assertLess(np.ptp(held, axis=1).max(), .1)
             self.assertGreater(np.ptp(smooth, axis=1).max(), 3)
+
+            # Live changes the filter on the first whole millisecond tick.
+            # Both envelopes pull the cutoff below the dial's 30 Hz minimum.
+            def closing(depth):
+                return note(FilterToggle=True, FilterCutoffFrequency=.35, FilterQFactor=.32,
+                            FilterEnvelopeToggle=True, FilterEnvelopeAttack=.42, FilterEnvelopeSustain=1,
+                            FilterCutoffFrequencyEnvMod=depth)
+
+            low, higher = closing(-.7539682388), closing(-.68)
+            onset = 5512 if rate == 44100 else 5968
+            first_change = np.flatnonzero(abs(low-higher) > 1e-7)[0]
+            self.assertEqual(first_change-onset, rate//1000)
+            expected = (-75.60, -69.90) if rate == 44100 else (-75.52, -69.82)
+            np.testing.assert_allclose([level_db(x, rate, .45, .49) for x in (low, higher)], expected, atol=.05)
 
     def test_velocity_moves_the_hammer(self):
         for rate, onset, levels in ((44100, 5536, (-31.10, -35.79)), (48000, 5995, (-30.69, -34.34))):
@@ -286,14 +330,16 @@ class GuitarTests(unittest.TestCase):
 
             # Two saved depths just below a step. Mass stays below
             # the boundary while speed rounds up at float32 precision.
-            def strike(mass, speed):
-                return string_note(rate, ExcitatorType=1,
-                                   ExcitatorParameterXVelMod=mass, ExcitatorVelocityVelMod=speed,
+            def strike(depth, speed, exciter=1):
+                return string_note(rate, ExcitatorType=exciter,
+                                   ExcitatorParameterXVelMod=depth, ExcitatorVelocityVelMod=speed,
                                    ExcitatorParameterX=.48, ExcitatorVelocity=.65, BodyLevel=.17)
 
             x = strike(.5952380896, .6428571343)
             np.testing.assert_array_equal(x, strike(.595, .643))
             self.assertGreater(abs(x-strike(.596, .642)).max(), .005)
+            # At the same saved depth, pick reach rounds up just like speed.
+            np.testing.assert_array_equal(strike(.5952380896, .6428571343, 3), strike(.596, .643, 3))
 
     def test_string_dispersion_and_contact(self):
         for rate, fourth in zip(RATES, (1091, 1084)):
@@ -318,14 +364,23 @@ class GuitarTests(unittest.TestCase):
 
             # Moving the pickup toward the pick shortens the first
             # wave's travel time. Live frames are relative to MIDI onset.
-            for exciter, position, frames in (
-                (1, .0001, (143, 125)), (1, 1, (68, 43)),
-                (3, .0001, (156, 138)), (3, 1, (81, 56)),
+            for exciter, position, stiffness, frames in (
+                (1, .0001, 0, (143, 125)), (1, 1, 0, (68, 43)), (1, 1, .68, (63, 37)),
+                (3, .0001, 0, (156, 138)), (3, 1, 0, (81, 56)),
             ):
                 x = note(key=48, ExcitatorType=exciter, PickupToggle=True, PickupPosition=position,
-                         StringDamping=.69, StringDecay=.75, StringDecayRatio=.05, BodyLevel=.27)
-                onset = np.flatnonzero(abs(x) > 1e-6)[0] - round(.125*rate)
-                self.assertAlmostEqual(onset, frames[RATES.index(rate)], delta=4)
+                         StringInharmonicity=stiffness, StringDamping=.69, StringDecay=.75,
+                         StringDecayRatio=.05, BodyLevel=.27)
+                onset = np.flatnonzero(abs(x) > 1e-6)[0]
+                self.assertAlmostEqual(onset - round(.125*rate), frames[RATES.index(rate)], delta=1)
+                # The pickup hears the direct attack before bridge losses.
+                if exciter == 1:
+                    attack = 10*np.log10(np.mean(x[onset:onset+8]**2))
+                    self.assertAlmostEqual(attack, (-32.28, -31.72)[RATES.index(rate)], delta=.05)
+                else:
+                    # Moving the pickup shifts arrival and release together.
+                    slip = np.diff(x[onset:onset+250]).argmin()
+                    self.assertEqual(slip, (187, 203)[RATES.index(rate)])
 
             # Measure the filter opening at two velocities. Either attack
             # time or peak height alone can respond to a harder stroke.
@@ -340,8 +395,8 @@ class GuitarTests(unittest.TestCase):
                              FilterCutoffFrequencyEnvMod=depth, FilterEnvelopeAttackMod=int(attack > 0),
                              FilterEnvelopeAmpMod=int(attack == 0))
                     # The initial pull is audible even below the fundamental.
-                    for (start, end), db in zip(((.125, .156), (.225, .325)), expected):
-                        self.assertAlmostEqual(level_db(x, rate, start, end), db, delta=2)
+                    actual = levels_db(x, rate, (.125, .156), (.225, .325))
+                    np.testing.assert_allclose(actual, expected, rtol=0, atol=2)
 
     def test_pluck_and_pick_position(self):
         for rate in RATES:
@@ -378,19 +433,22 @@ class GuitarTests(unittest.TestCase):
         for rate in RATES:
             note = partial(string_note, rate)
             # A light, stiff pad stays in contact without choking the note.
-            x = note(GeoExcitatorPosition=.54, ExcitatorStiffness=.65, ExcitatorDamping=.6,
-                     StringDamping=.36, StringDecay=.83, BodyLevel=.18, DamperToggle=True,
-                     DamperGated=False, DamperMass=.24, DamperStiffness=.73, DamperVelocity=.15,
-                     DamperDamping=.55, GeoDamperPosition=.62)
+            seated = partial(note, GeoExcitatorPosition=.54, ExcitatorStiffness=.65, ExcitatorDamping=.6,
+                             StringDamping=.36, StringDecay=.83, BodyLevel=.18, DamperToggle=True,
+                             DamperGated=False, DamperStiffness=.73, DamperVelocity=.15, GeoDamperPosition=.62)
+            x = seated(DamperMass=.24, DamperDamping=.55)
             self.assertAlmostEqual(level_db(x, rate), -49, delta=4)
+            for mass, expected in ((.56, -63.3), (.89, -52.6)):
+                x = seated(ExcitatorType=1, DamperMass=mass, DamperDamping=.75)
+                self.assertAlmostEqual(level_db(x, rate), expected, delta=2)
 
             # Isolate the lift and return. Live's velocity position
             # control tracks key just like its keyboard control.
+            pad = partial(note, ExcitatorToggle=False, DamperToggle=True, DamperVelocity=.64,
+                          DamperMass=.55, DamperStiffness=.62, DamperDamping=.57, StringDecayRatio=.05)
             for key, expected, frames, landing in ((54, -14, (58, 72), -22.1), (66, -1.6, (19, 30), -28.5)):
-                x = note(key, ExcitatorToggle=False, DamperToggle=True, DamperVelocity=.64,
-                         DamperMass=.55, DamperStiffness=.62, DamperDamping=.57,
-                         GeoDamperPosition=.4, GeoDamperVelModulation=-.55,
-                         StringDamping=.65, StringDecay=.78, StringDecayRatio=.05, BodyLevel=.22)
+                x = pad(key, GeoDamperPosition=.4, GeoDamperVelModulation=-.55,
+                        StringDamping=.65, StringDecay=.78, BodyLevel=.22)
                 peaks = spectrum(x, rate, .143, .24)
                 fundamental = 440*2**((key-69)/12)
                 ratio = peaks[round(4*fundamental)]/peaks[round(fundamental)]
@@ -400,54 +458,63 @@ class GuitarTests(unittest.TestCase):
                 self.assertAlmostEqual(np.argmax(impact > .1*impact.max()), frames[RATES.index(rate)], delta=4)
                 self.assertAlmostEqual(level_db(x, rate, 1.395, 1.455), landing, delta=1.5)
 
-            # At the same resistance a heavier pad can reflect more
-            # energy back into the string. Live middle C, gate off.
-            for mass, expected in ((.56, -63.3), (.89, -52.6)):
-                x = note(ExcitatorType=1, GeoExcitatorPosition=.54, ExcitatorStiffness=.65,
-                         ExcitatorDamping=.6, DamperToggle=True, DamperGated=False, DamperMass=mass,
-                         DamperStiffness=.73, DamperDamping=.75, DamperVelocity=.15,
-                         GeoDamperPosition=.62, StringDamping=.36, StringDecay=.83, BodyLevel=.18)
-                self.assertAlmostEqual(level_db(x, rate), expected, delta=2)
-
             # With the main exciter off, the damper alone strikes twice.
-            x = note(ExcitatorToggle=False, DamperToggle=True, DamperMass=.55,
-                     DamperVelocity=.64, DamperStiffness=.62, DamperDamping=.57,
-                     GeoDamperPosition=.62, StringDecay=.75, StringDamping=.69,
-                     StringDecayRatio=.05, BodyLevel=.27)
-            for start, end, level in ((.15, 1.35, -52), (1.375, 1.395, -16)):
-                self.assertAlmostEqual(level_db(x, rate, start, end), level, delta=2)
+            x = pad(GeoDamperPosition=.62, StringDecay=.75, StringDamping=.69, BodyLevel=.27)
+            levels = levels_db(x, rate, (.15, 1.35), (1.375, 1.395))
+            np.testing.assert_allclose(levels, [-52, -16], rtol=0, atol=2)
+
+            # A pad against the nut still needs a full trip out and back.
+            x = pad(66, 50, GeoDamperPosition=.4, GeoDamperVelModulation=-.82,
+                    StringDecay=.78, StringDamping=.65, BodyLevel=.22)
+            self.assertAlmostEqual(level_db(x, rate), -72.45 if rate == 44100 else -73.16, delta=.1)
 
     def test_bow_contact(self):
         for rate in RATES:
-            note = partial(string_note, rate)
+            bow = partial(string_note, rate, ExcitatorType=0)
+            # Stretch shifts middle C away from the neutral point for bow stiffness.
+            x = bow(KeyboardStretch=.8015873, ExcitatorVelocity=.52381,
+                    ExcitatorParameterX=.671875, ExcitatorParameterXVelMod=.0546875,
+                    ExcitatorStiffness=.555556, ExcitatorStiffnessKbdMod=-.48577,
+                    GeoExcitatorPosition=.322835, StringDamping=.5390625,
+                    StringInharmonicity=.109375, BodyLevel=.531746)
+            self.assertAlmostEqual(level_db(x, rate, .125, .14), -16.91 if rate == 44100 else -17.31, delta=.06)
+
+            # Rounding the string length before positioning the bow moves
+            # this attack one frame early and changes the sustained tone.
+            x = bow(63, GeoExcitatorPosition=.768, ExcitatorParameterX=.702,
+                    ExcitatorStiffness=.493, ExcitatorVelocity=.312, ExcitatorDamping=.4,
+                    StringDamping=.406, StringDecay=.598, StringInharmonicity=.132, BodyLevel=.17)
+            self.assertEqual(np.argmax(abs(x) > 1e-7), 5533 if rate == 44100 else 5991)
+            self.assertAlmostEqual(level_db(x, rate), -45.03 if rate == 44100 else -48.77, delta=2)
+
             # A slow, stiff bow displaces the string. Letting go produces
             # a second attack even with the damper disabled.
-            x = note(ExcitatorType=0, ExcitatorVelocity=.32, ExcitatorParameterX=.58,
-                     ExcitatorStiffness=.84, ExcitatorDamping=.4, GeoExcitatorPosition=.52,
-                     StringDecay=.73, StringDamping=.7, BodyLevel=.17)
-            for start, end, level in ((.125, .16, -56), (1.375, 1.45, -52), (1.45, 1.8, -61)):
-                self.assertAlmostEqual(level_db(x, rate, start, end), level, delta=4)
+            x = bow(ExcitatorVelocity=.32, ExcitatorParameterX=.58,
+                    ExcitatorStiffness=.84, ExcitatorDamping=.4, GeoExcitatorPosition=.52,
+                    StringDecay=.73, StringDamping=.7, BodyLevel=.17)
+            levels = levels_db(x, rate, (.125, .16), (1.375, 1.45), (1.45, 1.8))
+            np.testing.assert_allclose(levels, [-56, -52, -61], rtol=0, atol=4)
             self.assertLess(abs(x[rate//2:rate]).max(), 1e-4)
 
             # A lightly pressed, stiff bow alternates between grip and slip.
-            x = note(key=47, ExcitatorType=0, ExcitatorVelocity=.44309, ExcitatorParameterX=.26613,
-                     ExcitatorStiffness=.79749, ExcitatorDamping=.65704, GeoExcitatorPosition=.15819,
-                     StringDamping=.85689, StringDecay=.86356, BodyLevel=.22)
+            x = bow(key=47, ExcitatorVelocity=.44309, ExcitatorParameterX=.26613,
+                    ExcitatorStiffness=.79749, ExcitatorDamping=.65704, GeoExcitatorPosition=.15819,
+                    StringDamping=.85689, StringDecay=.86356, BodyLevel=.22)
             self.assertAlmostEqual(level_db(x, rate, .125, .15), -49.9, delta=.5)
             self.assertAlmostEqual(level_db(x, rate), -45, delta=2.5)
 
             # On a low string the slow stroke stays below breakaway.
             # Releasing the displaced string is louder than the attack.
-            x = note(key=44, ExcitatorType=0, ExcitatorVelocity=.30535, ExcitatorParameterX=.65316,
-                     ExcitatorStiffness=.61703, ExcitatorDamping=.64849, GeoExcitatorPosition=.71109,
-                     StringDamping=.60737, StringDecay=.72498, BodyLevel=.25)
-            for start, end, level in ((.125, .15, -45.8), (.15, 1.35, -63.9), (1.375, 1.55, -35.6)):
-                self.assertAlmostEqual(level_db(x, rate, start, end), level, delta=.5)
+            x = bow(key=44, ExcitatorVelocity=.30535, ExcitatorParameterX=.65316,
+                    ExcitatorStiffness=.61703, ExcitatorDamping=.64849, GeoExcitatorPosition=.71109,
+                    StringDamping=.60737, StringDecay=.72498, BodyLevel=.25)
+            levels = levels_db(x, rate, (.125, .15), (.15, 1.35), (1.375, 1.55))
+            np.testing.assert_allclose(levels, [-45.8, -63.9, -35.6], rtol=0, atol=.5)
 
             # Bowing further from the bridge on a dispersive string.
-            x = note(ExcitatorType=0, ExcitatorVelocity=.423, ExcitatorParameterX=.61,
-                     ExcitatorStiffness=.55, ExcitatorDamping=.63, GeoExcitatorPosition=.73,
-                     StringDecay=.72, StringDamping=.65, StringInharmonicity=.94, BodyLevel=.15)
+            x = bow(ExcitatorVelocity=.423, ExcitatorParameterX=.61,
+                    ExcitatorStiffness=.55, ExcitatorDamping=.63, GeoExcitatorPosition=.73,
+                    StringDecay=.72, StringDamping=.65, StringInharmonicity=.94, BodyLevel=.15)
             self.assertAlmostEqual(level_db(x, rate), -46.35, delta=.7)
 
     def test_hammer_rebound(self):

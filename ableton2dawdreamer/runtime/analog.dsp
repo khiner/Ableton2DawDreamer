@@ -47,9 +47,7 @@ tuned(note) = select2(ma.SR==48000,261.5374,261.4788)*octaveRatio(note/12);
 // Analog starts a new oscillator on a millisecond grid offset 16 samples
 // into each 512-frame Live block. The pitch settles with a short phase lag.
 phaseOffset(wave,note,f) = ma.frac((frames+lag)*f/ma.SR) with {
-    pos = ba.time%512;
-    tick = int(ma.SR/1000);
-    frames = pos-15-int(max(0,pos-16)/tick)*tick;
+    frames = ba.time%512-15-tickStart(16);
     k = note/12;
     lag = select2(wave==2,k*(-14.14 + k*(1.69-.049*k)),-13.5);
 };
@@ -57,7 +55,7 @@ osc(i,key,t,trigger,mod) = p.oscillator(i)*(wave+p.sub(i)*sub) with {
     depth = p.OscillatorEnvAmount(i);
     sweep = ma.signum(depth)*.125*pow(576,abs(depth))*max(0,1-t/p.pitchTime(i));
     l = p.OscillatorLFOModPitch(i);
-    note = (key-60)*p.keyTrack(i)+p.pitch(i)+sweep+48*l*abs(l)*mod;
+    note = (key-60)*p.keyTrack(i)+p.pitch(i)+sweep+48*bipolar(l)*mod;
     f = min(.47*ma.SR,tuned(note));
     offset = phaseOffset(p.wave(i),note,f);
     step = min(.47,f*p.multiplier(i)/ma.SR);
@@ -86,7 +84,7 @@ osc(i,key,t,trigger,mod) = p.oscillator(i)*(wave+p.sub(i)*sub) with {
 filterPath(i,cutoff,res,x) = filterSwitch(p.filterOn(i),i,cutoff,res,x);
 filterSwitch(0,i,cutoff,res,x) = x;
 filterSwitch(1,i,cutoff,res,x) =
-    voiceFilter(p.mode(i),cutoff,res,x) : saturate(p.drive(i));
+    voiceFilter(p.mode(i),30,cutoff,res,x) : saturate(p.drive(i));
 // The first three curves saturate symmetrically. The other three share
 // the same negative knee, with less headroom on the positive half-cycle.
 saturate(0) = _;
@@ -104,9 +102,11 @@ transfer(drive,hot) = select2(hot<0,soft,0-soft) with {
 layer(f,v,g,prior,u) = par(i,2,stereo(i+1)) :> _,_ with {
     trigger = g>g';
     age = elapsed(trigger);
-    glide = portamento(f,prior,trigger,age,0);
+    start = ba.sAndH(trigger,prior);
+    glide = (start>0)*semitonesFromStart*exp(-10*age/max(.00001,p.glide));
+    semitonesFromStart = 12*log(max(1,start)/max(1,f))/log(2);
     random = ba.sAndH(trigger,no.noise);
-    vib = sin(2*ma.PI*age*p.vibratoHz*(1+.1*p.vibratoError*random)) *
+    vib = sin(2*ma.PI*age*p.vibratoHz*vibratoError(random)) *
         p.vibrato*rise(age,p.vibratoDelay,p.vibratoFade);
     key = 69+semitones(f);
     tracking = (key+p.tune-60)/12;
@@ -144,3 +144,5 @@ layer(f,v,g,prior,u) = par(i,2,stereo(i+1)) :> _,_ with {
 };
 synth(f,v,g,prior) = par(u,p.unison,layer(f,v,g,prior,u):par(ch,2,unisonDelay(u))) :> _,_ : *(level),*(level)
 with { level = p.level*sqrt(2); };
+
+voice(f,v,g) = synth(f,v,g,0);
