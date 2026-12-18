@@ -12,7 +12,8 @@ import soundfile as sf
 from ableton2dawdreamer.convert import ConversionError, parse
 from ableton2dawdreamer.runtime import macros, modulators
 from tests import FIXTURES
-from tests.live_set_xml import envelope, field, rack, read, save, set_value, signal_set
+from tests.live_set_xml import clip_envelope, envelope, field, rack, read, save, set_value, signal_set
+from tests.test_conversion import example_midi
 from tests.test_device_routing import moved_project
 from tests.test_racks import bind
 from tests.test_render import render_cli
@@ -67,6 +68,51 @@ class Modulators(unittest.TestCase):
                 audio = sf.read(output)[0]
                 left, right = np.abs(audio[np.round(np.array(times)*rate).astype(int)]).T
                 np.testing.assert_allclose(np.arctan2(right, left)*2/np.pi, expected, atol=.005)
+
+    def test_clip_controls_follow_automation_and_restore_base_between_clips(self):
+        tree, clip = example_midi()
+        track = tree.find(".//MidiTrack")
+        mixer = track.find("DeviceChain/Mixer")
+        utility = track.find(".//Devices/StereoGain")
+        set_value(utility, "Gain", 1)
+        set_value(mixer, "Pan", -.25)
+        # The base transpose steps while a two-beat envelope repeats independently.
+        op = track.find(".//Devices/Operator")
+        op.find("Globals/Transpose").remove(op.find("Globals/Transpose/AutomationTarget"))
+        envelope(track, op, "Globals/Transpose", 999901, "FloatEvent", [(0, 0), (3, 0), (3, 3)])
+        pitch = op.find("Globals/Transpose/ModulationTarget").get("Id")
+        clip_envelope(clip, pitch, [(0, 12), (1, 12), (1, -3)], loop=(0, 2, 0))
+        for node, path, amount in ((mixer, "Volume", 0), (mixer, "Pan", 1),
+                                   (mixer, "Sends/TrackSendHolder/Send", 0), (utility, "Gain", 0)):
+            clip_envelope(clip, node.find(path+"/ModulationTarget").get("Id"), [(0, amount)])
+        project, song = self.project(tree)
+        for rate in (44100, 48000):
+            t = modulators.prepare(song, rate, rate*3, None)["tracks"][0]
+            def values(points):
+                return np.interp([.5, 1.5, 2.5, 3.5, 4.5, 5.5], *np.array(points).T)
+            np.testing.assert_allclose(values(t["instrument"]["automation"]["opTranspose"]),
+                                       [0, 12, -3, 15, 0, 3], atol=1e-8)
+            np.testing.assert_allclose(values(t["automation"]["pan"]), [-.25, .5, .5, .5, .5, -.25])
+            # Live 12.4.17 measured travel at half depth, relative to each saved gain.
+            for points, base, drop in ((t["automation"]["level"], 1, 17),
+                                       (next(iter(t["send_automation"].values())), .5, 17),
+                                       (t["effects"][0]["automation"]["level"], 1, 17.5)):
+                np.testing.assert_allclose(20*np.log10(values(points)/base), [0, *([-drop]*4), 0], atol=.03)
+            render_cli(project, project.parent/"mix.wav", rate, "--tail", "0", cwd=project.parent)
+
+    def test_warp_switch_activates_device_modulation(self):
+        for warped in (False, True):
+            tree = signal_set(4, IsWarped=warped, **{"Loop/LoopEnd": 4 if warped else 2.5})
+            clip = tree.find(".//AudioTrack//ArrangerAutomation/Events/AudioClip")
+            for i, m in enumerate(clip.find("WarpMarkers")):
+                m.attrib.update(BeatTime=str(i*4), SecTime=str(i*2.5))
+            utility = read(FIXTURES/"devices/Operator.als").find(".//StereoGain")
+            tree.find(".//AudioTrack/DeviceChain/DeviceChain/Devices").append(utility)
+            set_value(utility, "Balance", .4)
+            clip_envelope(clip, utility.find("Balance/ModulationTarget").get("Id"),
+                          [(0, -.5), (1, -.5), (1, 1)], loop=(0, 2, 0))
+            project, _ = self.project(tree, np.full((120000, 2), .125))
+            self.check_pan(project, [.3, .9, 1.5, 2.1], [.55, 1, .55, 1] if warped else [.7]*4)
 
     def test_audio_sources(self):
         clips = signal_set(4, **{"Loop/LoopEnd": 2.5, "Loop/OutMarker": 2.5})
@@ -205,11 +251,7 @@ class Modulators(unittest.TestCase):
         track = tree.find(".//MidiTrack")
         target = track.find("DeviceChain/MainSequencer/MidiControllers/ControllerTargets.13")
         clip = track.find(".//ArrangerAutomation/Events/MidiClip")
-        field(clip, "Envelopes/Envelopes/ClipEnvelope/EnvelopeTarget/PointeeId", target.get("Id"))
-        events = clip.find(".//ClipEnvelope")
-        points = ET.SubElement(ET.SubElement(events, "Automation"), "Events")
-        ET.SubElement(points, "FloatEvent", Time="0", Value="0")
-        ET.SubElement(points, "FloatEvent", Time="1", Value="127")
+        clip_envelope(clip, target.get("Id"), [(0, 0), (1, 127)])
         project, song = self.project(tree)
         self.assertIn("cc11", song["tracks"][0]["midi_controllers"])
         self.check_pan(project, [.55, .65, 1.6], [.109, .307, 1])

@@ -7,7 +7,7 @@ import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
-from .automation import envelope_positions, send_db, smooth_lane
+from .automation import sample_lane, send_db, smooth_lane, split_loops
 
 
 def load_sample(path):
@@ -154,20 +154,6 @@ def local_frames(settings, elapsed, frames_per_beat):
     return positions
 
 
-def envelope(lane, frames_per_beat, positions):
-    points = lane["points"]
-    frames = np.array([p[0] for p in points]) * frames_per_beat
-    if any(len(p) > 2 for p in points):
-        # Curve inversion expects increasing coordinates within each pass.
-        positions = np.concatenate([envelope_positions(frames, points, run)
-                                    for run in split_loops(positions)])
-    return np.interp(positions, frames, [p[1] for p in points])
-
-
-def split_loops(positions):
-    return np.split(positions, np.flatnonzero(np.diff(positions) < 0) + 1)
-
-
 def attacks(audio, rate):
     """Estimate Beats slice starts from rises in short-window stereo power."""
     from scipy.signal import find_peaks
@@ -262,7 +248,7 @@ def mapped_audio(clip, audio, frames_per_beat, rate, frames, preroll, hits):
             sample_at[starts < first + .005 * rate] = first + .1 * frames_per_beat
             if "offset" in pitch:
                 sample_at = local_frames(pitch, sample_at - origin, frames_per_beat)
-            pitches = np.clip(transpose + envelope(pitch, frames_per_beat, sample_at), -48, 48)
+            pitches = np.clip(transpose + sample_lane(pitch["points"], sample_at, frames_per_beat), -48, 48)
         else:
             pitches = np.full(len(starts), transpose)
         result = stretch_spans(audio, rate, markers, starts, pitches, last)
@@ -293,7 +279,7 @@ def mapped_audio(clip, audio, frames_per_beat, rate, frames, preroll, hits):
             positions = local_frames(gain, np.arange(frames) - preroll, frames_per_beat)
         elif not clip["loop"]:
             positions = origin + np.arange(frames) - preroll
-        level = envelope(gain, frames_per_beat, positions)
+        level = sample_lane(gain["points"], positions, frames_per_beat)
         travel = smooth_lane(np.clip((1 + level) / 2, 0, 1), max(1, round(.00028 * rate)))
         output *= np.where(travel <= 1e-10, 0, 10 ** (send_db(travel) / 20))
     return output

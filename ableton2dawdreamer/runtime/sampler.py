@@ -9,7 +9,7 @@ from random import Random
 import numpy as np
 import soundfile as sf
 
-from .automation import controller_curve, envelope_positions, smooth_lane
+from .automation import controller_curve, sample_lane, smooth_lane
 from .performance import midi_controller_events
 from .instruments import sample_envelope_scale
 from .racks import zone_gain
@@ -162,15 +162,6 @@ def envelope(env, hit, scale, rate, scale_attack, frames, block=1):
         begin = level[max(0, off-1)]
         level[off:] = begin + (final-begin)*curve((frames[off:]-off)/r, env["releaseSlope"], 9.17)
     return level
-
-
-def lane(points, frame, frames_per_beat, log=False):
-    times = np.array([p[0] for p in points])*frames_per_beat
-    levels = [p[1] for p in points]
-    positions = envelope_positions(times, points, np.atleast_1d(frame))
-    values = (np.exp(np.interp(positions, times, np.log(levels))) if log
-              else np.interp(positions, times, levels))
-    return values if np.ndim(frame) else values[0]
 
 
 def lfo_wave(lfo, hit, frames, rate, scale, seed, side):
@@ -563,7 +554,7 @@ def strike_controls(patch, frame, frames_per_beat):
             continue
         if controls[env] is patch["controls"][env]:
             controls[env] = dict(controls[env], levels=list(controls[env]["levels"]))
-        value = lane(points, frame, frames_per_beat)
+        value = sample_lane(points, frame, frames_per_beat)
         if field.endswith("Level"):
             index = ("attack", "decay", "sustain", "release").index(field[:-5])
             controls[env]["levels"][index] = value
@@ -580,10 +571,10 @@ def voice(patch, hit, layers, scale, data, lanes, rate, frames_per_beat, rng):
             # Two 4 ms averages in dB, centered half a control block late.
             width = round(.004*rate)
             positions = np.arange(-width, len(frames)+width) + hit.start - 16
-            db = lane(points, positions, frames_per_beat)
+            db = sample_lane(points, positions, frames_per_beat)
             c[key] = smooth_lane(smooth_lane(db, width), width)[width:-width]
         elif key != "selector" and "." not in key:
-            c[key] = lane(points, frames+hit.start, frames_per_beat, key == "cutoff")
+            c[key] = sample_lane(points, frames+hit.start, frames_per_beat, log=key == "cutoff")
     if "volume_key" in c:
         c["volume_key"] = np.maximum(0, c["volume_key"])
     controls = sources(hit, lanes, frames+hit.start, frames_per_beat)
@@ -673,7 +664,7 @@ def render(patch, root, notes, seconds_per_beat, rate, limit):
         c = strike_controls(patch, hit.start, frames_per_beat)
         initial = sources(hit, lanes, hit.start, frames_per_beat)
         mod = modulation(patch, hit, initial)
-        index = lane(selector, hit.start, frames_per_beat) if selector else c["selector"]
+        index = sample_lane(selector, hit.start, frames_per_beat) if selector else c["selector"]
         index = np.clip(round(index+127*mod["selector"]), 0, 127)
         layers = list(select_layers(patch, hit, index, counters, rng, frames_per_beat))
         if not layers:

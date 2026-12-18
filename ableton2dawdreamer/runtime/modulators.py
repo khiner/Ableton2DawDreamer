@@ -5,7 +5,7 @@ from copy import deepcopy
 import numpy as np
 
 from . import macros, parameters, racks
-from .automation import ModulationLane, envelope_positions, send_db
+from .automation import ModulationLane, sample_lane, send_db
 from .midi import apply_midi
 
 
@@ -14,14 +14,6 @@ DIVISIONS = (1/16, 1/12, 1/8, 1/6, .25, 1/3, .5, 2/3, .75, 1, 1.25, 4/3, 1.5,
 ENV_DIVISIONS = (1/12, 1/8, 1/6, .25, 1/3, .5, 2/3, 1, 4/3, 2, 4, 8, 12, 16, 24, 32)
 CONTROLLERS = {1: "cc1", 2: "pitch_bend", 3: "channel_pressure",
                5: "cc11", 8: "cc74", 9: "cc64"}
-
-
-def _lane(points, beats, *, discrete=False):
-    times = np.array([p[0] for p in points])
-    values = np.array([p[1] for p in points])
-    if discrete:
-        return values[np.maximum(0, times.searchsorted(beats, side="right")-1)]
-    return np.interp(envelope_positions(times, points, beats), times, values)
 
 
 def _power(value, low, high, exponent):
@@ -237,7 +229,7 @@ def _expression(c, slot, notes, controllers, beats, clock, rng):
     source = int(knob("Source"))
     if source in CONTROLLERS:
         points = controllers.get(CONTROLLERS[source], [[0, 0]])
-        x = _lane(points, beats)
+        x = sample_lane(points, beats)
         if source == 2:
             x = .5*(1+x)
     else:
@@ -341,11 +333,18 @@ def _generate(source, notes, controllers, beats, clock, rate, audio):
     return signal if knots is None else (knots, signal)
 
 
+SEND = parameters.fader_scale(send_db)
+
+
 def _travel(tag, key, low):
     if tag == "TrackSendHolder" or (tag == "Operator" and key.startswith("opLevel")) or (tag, key) == ("DrumBuss", "trim"):
-        return lambda gain: parameters._inverse(send_db, 20*np.log10(max(gain, .00031623))), lambda x: 10**(send_db(x)/20)
+        return SEND
     if (tag, key) in (("Mixer", "level"), ("Operator", "opVolume")):
         return parameters.FADER
+    if tag == "UltraAnalog" and (scale := parameters.ANALOG_SCALES.get(key.rstrip("1234"))):
+        return lambda v: parameters._inverse(scale[0], v), scale[0]
+    if tag == "Drift" and key in ("level", "level2", "noiseLevel"):
+        return parameters.drift_travel, parameters.drift_gain
     if scale := parameters.MAPPED_KNOBS.get((tag, key)):
         return scale
     if low > 0 and parameters.logarithmic(tag, key):
@@ -353,23 +352,66 @@ def _travel(tag, key, low):
     return None, None
 
 
-def _map(key, link, lane, signals, beats):
-    # A stepped LFO carries its own event times. Only combine clocks for
-    # destinations that also have continuous modulation or automation.
-    regular = beats
-    grids = [s[0] for r in link["routes"] if isinstance(s := signals[r["source"]], tuple)]
-    if grids:
-        if len(grids) < len(link["routes"]) or len(lane) > 1:
-            grids.append(regular)
-        beats = np.unique(np.concatenate(grids))
+def _clip_lane(clips, neutral):
+    """Clip modulation returns to the underlying setting between clips."""
+    for clip in clips:
+        start, end = clip["start"], clip["end"]
+        if start > 0:
+            yield [start, neutral]
+        yield from parameters.clip_points((start, end), clip, clip["points"])
+        yield [end, neutral]
+
+
+def _map_clock(regular, sources, lane, clip):
+    # Stepped LFOs carry their own clocks. Sample the regular grid only for
+    # continuous signals, automation, or clip modulation.
+    clocks = [signal[0] for signal in sources if isinstance(signal, tuple)]
+    if not clocks or len(clocks) < len(sources) or len(lane) > 1 or clip:
+        clocks.append(regular)
+    if not clip:
+        ticks = clocks[0] if len(clocks) == 1 else np.unique(np.concatenate(clocks))
+        return ticks, ticks
+
+    # Sample both limits of a step, writing both values at its exact beat.
+    times = [np.array([p[0] for p in points]) for points in (lane, clip)]
+    jumps = np.unique(np.concatenate([t[1:][np.diff(t) == 0] for t in times]))
+    jumps = jumps[jumps > 0]
+    ticks = np.unique(np.concatenate([*clocks, *times]))
+    ticks = ticks[ticks >= 0]
+    indices = ticks.searchsorted(jumps)
+    return np.insert(ticks, indices, np.nextafter(jumps, -np.inf)), np.insert(ticks, indices, jumps)
+
+
+def _map(key, link, lane, signals, regular):
+    routes = link["routes"]
+    sources = [signals[r["source"]] for r in routes]
+    tag = link["device"]
+    # Fader envelopes have +1 at unity. Bipolar controls rest at zero.
+    level = ((key == "level" and tag in ("Mixer", "MixerDevice", "TrackSendHolder", "StereoGain", "UltraAnalog"))
+             or key == "opVolume" or key.startswith("opLevel"))
+    clip = list(_clip_lane(link.get("clips", ()), float(level)))
+    beats, grid = _map_clock(regular, sources, lane, clip)
     low, high = link["bounds"]
-    forward, inverse = _travel(link["device"], key, low)
-    a, b = (forward(low), forward(high)) if forward else (low, high)
+    forward, inverse = _travel(tag, key, low)
+    a, b = low, high
     if forward:
+        a, b = forward(low), forward(high)
         lane = [[t, forward(v), *curve] for t, v, *curve in lane]
-    position = (_lane(lane, beats, discrete=link["discrete"])-a)/(b-a)
-    for route in link["routes"]:
-        signal = signals[route["source"]]
+    base = sample_lane(lane, beats, discrete=link["discrete"])
+    position = (base-a)/(b-a)
+    if clip:
+        amount = sample_lane(clip, beats)
+        if level:
+            position *= (amount + 1) / 2
+        elif key in ("pan", "balance", "opPan", "simplerPan", "drumPan", "volume_db"):
+            position += amount * np.minimum(position, 1 - position)
+        elif key in ("opTranspose", "semitones"):
+            position = (np.trunc(base + amount)-a)/(b-a)
+        elif (tag, key) == ("Drift", "transpose"):
+            position = np.rint((position + amount/2)*(b-a))/(b-a)
+        else:
+            position += amount / 2
+    for route, signal in zip(routes, sources):
         if isinstance(signal, dict):
             signal = signal[route["slot"]]
         if isinstance(signal, tuple):
@@ -392,7 +434,8 @@ def _map(key, link, lane, signals, beats):
     # Keep both ends of each plateau. Switches and held MIDI values can span many bars.
     changes = np.diff(values) != 0
     keep = np.r_[True, changes] | np.r_[changes, False]
-    return ModulationLane(np.column_stack((beats[keep], values[keep])).tolist())
+    points = np.column_stack((grid[keep], values[keep])).tolist()
+    return ModulationLane(points) if routes else points
 
 
 def _targets(strip):
@@ -446,7 +489,7 @@ def _analysis_passes(tracks, followers):
 def prepare(song, rate, frames, capture):
     """Resolve control sources before rack macros and the ordinary automation pass."""
     tracks = [*song["tracks"], *song["returns"], song["main"]]
-    if not any(strip.get("modulators") for strip in racks.strips(*tracks)):
+    if not any(strip.get("modulators") or any(_targets(strip)) for strip in racks.strips(*tracks)):
         return song
     song = deepcopy(song)
     tracks = [*song["tracks"], *song["returns"], song["main"]]
@@ -456,17 +499,19 @@ def prepare(song, rate, frames, capture):
     beats = np.arange(0, frames+int(rate*.001), int(rate*.001))/(rate*clock)
     signals, followers = {}, {}
     for track in tracks:
+        sources = [source for strip in racks.strips(track) for source in strip.get("modulators", ())]
+        if not sources:
+            continue
         notes = dict(_source_notes(track, track.get("notes", []), tempo, end, rate))
-        for strip in racks.strips(track):
-            for source in strip.get("modulators", []):
-                key = source["id"]
-                for label, points in source.get("automation", {}).items():
-                    source["controls"][label] = _lane(points, beats)
-                if source["name"] == "Envelope Follower":
-                    followers[key] = source
-                else:
-                    signals[key] = _generate(source, notes.get(key), track.get("midi_controllers", {}),
-                                             beats, clock, rate, None)
+        for source in sources:
+            key = source["id"]
+            for label, points in source.get("automation", {}).items():
+                source["controls"][label] = sample_lane(points, beats)
+            if source["name"] == "Envelope Follower":
+                followers[key] = source
+            else:
+                signals[key] = _generate(source, notes.get(key), track.get("midi_controllers", {}),
+                                         beats, clock, rate, None)
     pending = []
     for strip in racks.strips(*tracks):
         for key, link, lanes, label in _targets(strip):

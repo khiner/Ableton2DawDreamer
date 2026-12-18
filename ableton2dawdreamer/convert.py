@@ -23,11 +23,11 @@ from .audio_clips import AUDIO_ENVELOPES, append_audio_clip
 from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, automation_fields as effect_fields, parse_effect
 from .fx_delaylimit import delay_automation
 from .grooves import groove_pool
-from .live_xml import (automation_point, clip_bounds, clip_envelopes, clip_targets, enabled_notes, fixed_tempo, integer,
-                       loop_settings, midi_sidechain, number, sidechain_track, value)
+from .live_xml import (ArrangementClip, automation_point, clip_targets, enabled_notes, fixed_tempo, integer,
+                       midi_sidechain, number, sidechain_track, value)
 from .runtime.instruments import validate_instrument_notes
 from .runtime.midi import UnboundedNoteEcho, retrigger
-from .runtime.parameters import EXTERNAL_BYPASS, OPERATOR_KNOBS, TENSION_KNOBS, envelope_value
+from .runtime.parameters import EXTERNAL_BYPASS, OPERATOR_KNOBS, TENSION_KNOBS, clip_points, clip_segments
 from .runtime.routing import routing_plan
 from .instruments import ELECTRIC_KNOBS, parse_instrument
 from .operator_oscillators import parse_operator_fm
@@ -63,7 +63,7 @@ def bind_resonator_scales(effects, live, clips):
               or any(point[1] for point in fx.get("automation", {}).get("use_scale", ()))]
     if not scaled:
         return
-    contexts = [(start, end, clip_scale(clip)) for clip, (start, end) in clips.items()]
+    contexts = [(*clip.bounds, clip_scale(clip.node)) for clip in clips]
     fallback = clip_scale(live, field="InKey")
     lanes = resonators.resonator_scale_lanes(fallback, sorted(contexts, key=lambda c: c[:2]))
     for effect in scaled:
@@ -71,20 +71,6 @@ def bind_resonator_scales(effects, live, clips):
             effect["controls"][control] = points[0][1]
             if len(points) > 1:
                 effect.setdefault("automation", {})[control] = points
-
-
-def clip_segments(bounds, loop):
-    cursor, end = bounds
-    position = loop["offset"]
-    while cursor < end:
-        length = end - cursor
-        if loop["loop"]:
-            length = min(length, loop["loop_end"] - position)
-        if cursor + length <= cursor:
-            raise ValueError("clip loop cannot advance at this beat position")
-        yield cursor, position, length
-        cursor += length
-        position = loop["loop_start"]
 
 
 def midi_targets(track, kinds, strips=()):
@@ -99,38 +85,31 @@ def midi_targets(track, kinds, strips=()):
     return clip_targets(track, {f"MidiControllers/ControllerTargets.{i}": key for i, key in slots.items()})
 
 
-def add_controller_lanes(item, clip, targets, kinds, *, midi_key_source=False):
+def add_controller_lanes(item, clip, lanes, kinds, *, midi_key_source=False):
     """Merge clip envelopes in Arrangement order, holding each value across gaps."""
     sfizz = "sfizz" in kinds
-    if sfizz and any(value(clip, field, "-1") != "-1"
+    if sfizz and any(value(clip.node, field, "-1") != "-1"
                      for field in ("BankSelectCoarse", "BankSelectFine", "ProgramChange")):
         raise ValueError("sfizz clip MIDI bank and program changes are unsupported")
-    lanes = clip_envelopes(clip, targets)
     if not lanes:
         return
     if not kinds and not (midi_key_source and lanes.keys() <= {"pitch_bend"}):
         raise ValueError("clip MIDI controllers require a supported instrument")
-    bounds, loop = clip_bounds(clip), loop_settings(clip)
+    controllers = item.setdefault("midi_controllers", {})
+    start = clip.bounds[0]
     for label, lane in lanes.items():
         low, high, scale = (-8192, 8191, 8192) if label == "pitch_bend" else (0, 127, 127)
-        events = lane["points"]
-        for event in events:
-            if not low <= event[1] <= high:
+        events = []
+        for beat, v, *curve in lane["points"]:
+            if not low <= v <= high:
                 raise ValueError(f"invalid clip envelope point for {label}")
-            event[1] /= scale
-        start = bounds[0]
-        points = item.setdefault("midi_controllers", {}).setdefault(label, [])
+            events.append([beat, v / scale, *curve])
+        points = controllers.setdefault(label, [] if sfizz or not start else [[0, 0]])
         if points and start < points[-1][0]:
             raise ValueError("overlapping controller clips")
-        if not points and start > 0 and not sfizz:
-            points.append([0, 0])
         if points and start > points[-1][0]:
             points.append([start, points[-1][1]])
-        for cursor, position, length in clip_segments(bounds, loop):
-            end = position + length
-            points.append([cursor, envelope_value(events, position)])
-            points.extend([cursor + beat - position, v] for beat, v in events if position < beat < end)
-            points.append([cursor + length, envelope_value(events, end, left_limit=True)])
+        points.extend(clip_points(clip.bounds, lane if "loop" in lane else clip.loop, events))
 
 
 def note_expression(clip):
@@ -176,51 +155,75 @@ def clip_events(clip, groove, loop_start, scale, seed):
         extra = (release_velocity,) if release_velocity != 64 or scale is not None else ()
         if scale is not None:
             extra += (scale,)
-        if curves := expression.get(note.get("NoteId")):
+        note_id = note.get("NoteId")
+        if curves := expression.get(note_id):
             extra = (release_velocity, scale, curves)
-        lanes[pitch].append((pitch, velocity, beat, duration, probability, deviation, *extra))
+        lanes[pitch].append((pitch, velocity, beat, duration, probability, deviation, note_id, *extra))
+    # Quantized ties favor longer gates, then the later source hit.
     for lane in lanes.values():
         if groove:
-            # Quantized ties favor longer gates, then the later source hit.
             lane.reverse()
-            lane.sort(key=lambda n: (n[2], -n[3]))
-        else:
-            lane.sort(key=lambda n: n[2])
+        lane.sort(key=lambda n: (n[2], -n[3]) if groove else n[2])
 
     # Initially tied pitches ascend. Each new hit queues behind those already waiting.
     sequence = count()
     return list(heapq.merge(*(lanes[p] for p in sorted(lanes)), key=lambda n: (n[2], next(sequence))))
 
 
-def clip_notes(clip, *, include_scale=False, allow_expression=False, grooves=None, seed=0):
+def probability_groups(clip):
+    if not (groups := clip.findall("Notes/NoteProbabilityGroups/*")):
+        return []
+    available = {note.get("NoteId") for note in clip.findall("Notes/KeyTracks/*/Notes/MidiNoteEvent")}
+    result = []
+    for group in groups:
+        members = [ref.get("NoteId") for ref in group.findall("Notes/NoteId")]
+        if group.tag != "NoteProbabilityGroup" or not members or None in members:
+            raise ValueError("invalid probability group")
+        if len(set(members) & available) != len(members):
+            raise ValueError("invalid or duplicate probability group member")
+        available.difference_update(members)
+        result.append((members, integer(group, "GroupType", 1), number(group, "Probability", 0, 1)))
+    return result
+
+
+def clip_notes(event, *, include_scale=False, allow_expression=False, grooves=None, seed=0):
+    clip = event.node
     if value(clip, "Disabled", "false") == "true":
         return []
     groove_id = value(clip, "GrooveSettings/GrooveId", "-1")
-    groove = None
-    if groove_id != "-1":
-        if grooves is None:
-            raise ValueError(f"missing Groove Pool entry {groove_id}")
-        groove = grooves(groove_id)
-    if clip.find("Notes/NoteProbabilityGroups/*") is not None:
-        raise ValueError("grouped note probability")
+    if groove_id != "-1" and grooves is None:
+        raise ValueError(f"missing Groove Pool entry {groove_id}")
+    groove = None if groove_id == "-1" else grooves(groove_id)
+    groups = probability_groups(clip)
     if not allow_expression and clip.find("Notes/PerNoteEventStore/EventLists/*") is not None:
         raise ValueError("per-note expression")
     scale = clip_scale(clip) if include_scale else None
-    bounds = clip_bounds(clip)
-    loop = loop_settings(clip)
+    bounds, loop = event.bounds, event.loop
     events = clip_events(clip, groove, loop["loop_start"], scale, seed)
     rng = Random(seed)
     notes = []
+
+    def hit(chance):
+        return chance == 1 or rng.random() < chance
+
     # Pickups whose releases lie beyond the loop are never revisited.
     loop_end = loop["loop_end"] if loop["loop"] else math.inf
     for cursor, position, length in clip_segments(bounds, loop):
-        for pitch, vel, beat, duration, probability, deviation, *extra in events:
+        # A group replaces its members' individual chances for this loop pass.
+        selected = {}
+        for members, play_one, chance in groups:
+            play = hit(chance)
+            selected.update(dict.fromkeys(members, play and not play_one))
+            if play and play_one:
+                selected[rng.choice(members)] = True
+        for pitch, vel, beat, duration, probability, deviation, note_id, *extra in events:
             offset = beat - position
             # Ignore rounding dust at the exclusive end of a partial loop.
             if offset < -1e-10 or offset >= length - 1e-10:
                 continue
             offset = max(0, offset)
-            if probability < 1 and rng.random() >= probability:
+            play = selected[note_id] if note_id in selected else hit(probability)
+            if not play:
                 continue
             if deviation:
                 vel = rng.uniform(vel, min(127, max(1, vel + deviation)))
@@ -249,29 +252,25 @@ AUTOMATION_FIELDS = {
     "MixerDevice": {"Volume": "level", "Panorama": "pan", "Speaker": ("activator", "BoolEvent")},
     "Mixer": {"Volume": "level", "Pan": "pan", "Speaker": ("speaker", "BoolEvent"),
               "SplitStereoPanL": "left", "SplitStereoPanR": "right"},
-
+}
+INSTRUMENT_FIELDS = {
+    "UltraAnalog": analog.automation_fields,
+    "MultiSampler": sampler.automation_fields,
+    "OriginalSimpler": instruments.simpler_fields,
+    "Drift": instruments.drift_fields,
+    "DrumCell": instruments.drum_fields,
 }
 
 
 def automation_fields(device):
-    if (fields := midi_devices.automation_fields(device)) is not None:
-        return fields
     if device.tag == "Operator":
-        if value(device, "Lfo/LfoRange", "") in ("0", "1"):
-            return OPERATOR_KNOBS | {"Lfo/LfoRate": "opLfoRate"}
-        return OPERATOR_KNOBS
-    if device.tag == "UltraAnalog":
-        return analog.automation_fields(device)
-    if device.tag == "MultiSampler":
-        return sampler.automation_fields(device)
-    if device.tag == "OriginalSimpler":
-        return instruments.simpler_fields(device)
-    if device.tag == "Drift":
-        return instruments.drift_fields(device)
-    if device.tag == "DrumCell":
-        return instruments.drum_fields(device)
-    if (fields := effect_fields(device)) is not None:
-        return fields
+        free = value(device, "Lfo/LfoRange", "") in ("0", "1")
+        return OPERATOR_KNOBS | {"Lfo/LfoRate": "opLfoRate"} if free else OPERATOR_KNOBS
+    if read_fields := INSTRUMENT_FIELDS.get(device.tag):
+        return read_fields(device)
+    for reader in (midi_devices.automation_fields, effect_fields):
+        if (fields := reader(device)) is not None:
+            return fields
     return AUTOMATION_FIELDS.get(device.tag, {})
 
 
@@ -283,8 +282,8 @@ def device_owners(track):
             yield from device.iterfind(".//MixerDevice")
 
 
-def automation(track, mappings=None):
-    """Bind arrangement envelopes by their saved automation target IDs."""
+def automation(track, mappings=None, clips=()):
+    """Bind Arrangement and clip envelopes before specializing the signal path."""
     targets = {}
     fields = {}
     lanes = macros.Automation()
@@ -341,7 +340,9 @@ def automation(track, mappings=None):
         if control in owner_lanes:
             raise ValueError(f"duplicate automation for {label}")
         owner_lanes[control] = points
-    mappings.bind(fields, lanes)
+    # Device controls must be marked dynamic before parsing the rack and voices.
+    # Sequencer targets depend on those voices, so resolve the remainder afterwards.
+    mappings.bind(fields, lanes, clips)
     for device in track.findall(DEVICES + "*"):
         if device.tag in racks.RACKS:
             macros.resolve(device, fields, lanes)
@@ -426,14 +427,14 @@ def read_mixer(track, name, lanes):
 
 
 def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, global_groove=0,
-                 midi_key_source=False, asset_root=None, clip_envelopes=False):
+                 midi_key_source=False, asset_root=None):
     name = item["name"]
     is_midi = "midi" in item
 
     def read_chain(branch, chain):
         devices = racks.BRANCH_DEVICES if "midi" in chain else racks.AUDIO_DEVICES
         read_devices(branch, chain, path, tempo, errors, lanes, devices=devices, global_groove=global_groove,
-                     asset_root=asset_root, clip_envelopes=clip_envelopes)
+                     asset_root=asset_root)
 
     for device in track.findall(devices + "*"):
         device_lanes = lanes.get(device)
@@ -472,7 +473,7 @@ def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, gl
                 destination = "midi"
             else:
                 parsed = (parse_operator_fm(device, tempo, device_lanes or {}, links=lanes.links.get(device))
-                          if device.tag == "Operator" and (clip_envelopes or device in lanes)
+                          if device.tag == "Operator" and (lanes.has_controllers or device in lanes)
                           else parse_instrument(device, path, tempo, asset_root=asset_root, automation=device_lanes or {}))
                 if parsed is None:
                     raise ValueError(f"unsupported {device.tag} or device order")
@@ -605,21 +606,23 @@ def parse(path, *, asset_root=None, seed=0):
         try:
             events = track.findall("DeviceChain/MainSequencer/*/ArrangerAutomation/Events/*") if kind else ()
             has_arrangement_clip |= bool(events)
-            clips = {}
+            clips = []
             for clip in events:
                 try:
                     if clip.tag != kind + "Clip":
                         raise ValueError(f"unsupported {track.tag} event {clip.tag}")
-                    start, end = clip_bounds(clip)
+                    event = ArrangementClip(clip)
                 except ValueError as error:
                     errors.append(_clip_error(name, clip, error))
                     continue
-                song["end"] = max(song["end"], end)  # Disabled clips also set the render length.
+                song["end"] = max(song["end"], event.bounds[1])  # Disabled clips also set the render length.
                 if value(clip, "Disabled", "false") != "true":
-                    clips[clip] = (start, end)
+                    clips.append(event)
+            # Equal-start MIDI clips retain their original Arrangement order.
+            clips.sort(key=lambda c: c.bounds[0] if is_midi else c.bounds)
             # Only a saved mute requires reading activator automation before pruning empty tracks.
             muted = value(track, MIXER + "/Speaker", "true") == "false"
-            lanes = automation(track, mappings) if muted else None
+            lanes = automation(track, mappings, clips) if muted else None
             if muted and "speaker" in lanes.get(track.find(MIXER), {}):
                 muted = False
             detector_source = track.get("Id") in detector_ids
@@ -650,7 +653,7 @@ def parse(path, *, asset_root=None, seed=0):
             if track.tag == "ReturnTrack" and track.get("Id") not in active_returns:
                 continue
             if lanes is None:
-                lanes = automation(track, mappings)
+                lanes = automation(track, mappings, clips)
             if track is not main and not (audible or midi_key_source or bus):
                 continue
             if not kind and not bus and track.tag not in ("MainTrack", "MasterTrack", "ReturnTrack"):
@@ -682,10 +685,8 @@ def parse(path, *, asset_root=None, seed=0):
                 song["main"] = item
             else:
                 song["returns"].append(item)
-            has_envelopes = any(c.find("Envelopes/Envelopes/*") is not None for c in clips)
             read_devices(track, item, path, tempo, errors, lanes, global_groove=global_groove,
-                         midi_key_source=midi_key_source, asset_root=asset_root,
-                         clip_envelopes=is_midi and has_envelopes)
+                         midi_key_source=midi_key_source, asset_root=asset_root)
             # Saved sidechain routes identify a track number without its type.
             strips = list(rack_strips(item))
             effects = [fx for strip in strips for fx in strip["effects"]]
@@ -707,22 +708,19 @@ def parse(path, *, asset_root=None, seed=0):
                 for strip in strips for device in strip.get("midi", ())
             )
             kinds = {p["kind"] for p in rack_instruments(strips)}
-            targets = {}
-            if has_envelopes:
-                targets = midi_targets(track, kinds, strips) if is_midi else clip_targets(track, AUDIO_ENVELOPES)
-            # Keep equal-start MIDI clips in Arrangement order.
-            order = (lambda c: clips[c][0]) if is_midi else clips.__getitem__
-            for clip in sorted(clips, key=order):
+            targets = midi_targets(track, kinds, strips) if is_midi else clip_targets(track, AUDIO_ENVELOPES)
+            for clip in clips:
                 try:
+                    envelopes = clip.sequencer_lanes(targets)
                     if is_midi:
-                        add_controller_lanes(item, clip, targets, kinds, midi_key_source=midi_key_source)
-                        clip_seed = f"{seed}:{item['id']}:{clip.get('Id')}:{clips[clip][0]}"
+                        add_controller_lanes(item, clip, envelopes, kinds, midi_key_source=midi_key_source)
+                        clip_seed = f"{seed}:{item['id']}:{clip.node.get('Id')}:{clip.bounds[0]}"
                         item["notes"].extend(clip_notes(clip, include_scale=include_scale, grooves=grooves,
                                                        allow_expression=kinds == {"sampler"}, seed=clip_seed))
                     else:
-                        append_audio_clip(item["audio_clips"], clip, targets, path, tempo, *clips[clip])
+                        append_audio_clip(item["audio_clips"], clip, envelopes, path, tempo)
                 except (ValueError, OSError) as error:
-                    errors.append(_clip_error(name, clip, error))
+                    errors.append(_clip_error(name, clip.node, error))
             if is_midi:
                 item["notes"].sort(key=lambda n: n[2])
         except (ValueError, KeyError) as error:

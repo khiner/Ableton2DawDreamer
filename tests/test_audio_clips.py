@@ -6,7 +6,6 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
-import xml.etree.ElementTree as ET
 
 import numpy as np
 import soundfile as sf
@@ -14,7 +13,7 @@ import soundfile as sf
 from ableton2dawdreamer.convert import ConversionError, parse
 from ableton2dawdreamer.runtime.audio_clips import track_audio
 from tests import FIXTURES
-from tests.live_set_xml import field, set_value, signal_set
+from tests.live_set_xml import clip_envelope, set_value, signal_set
 from tests.test_render import convert_cli, render_cli
 from tests.test_conversion import read_live_set, write_live_set
 
@@ -58,21 +57,11 @@ class AudioClipTests(unittest.TestCase):
         for i, marker in enumerate(clip.find("WarpMarkers")):
             marker.attrib.update(BeatTime=str(4*i), SecTime=str(2.5*i))
 
-        def lane(name, points):
-            target = seq.find(name + "ModulationTarget").get("Id")
-            env = ET.SubElement(clip.find("Envelopes/Envelopes"), "ClipEnvelope", Id=target)
-            field(env, "EnvelopeTarget/PointeeId", target)
-            automation = ET.SubElement(ET.SubElement(env, "Automation"), "Events")
-            for beat, value in points:
-                ET.SubElement(automation, "FloatEvent", Time=str(beat), Value=str(value))
-            return env
-
-        lane("Transposition", [(0, 0), (1, 0), (1, 7), (2, 7)])
-        gain = lane("Volume", [(0, 0), (1, 1)])
-        gain.find(".//FloatEvent").set("CurveControl1Y", "0")
-        loop = deepcopy(clip.find("Loop"))
-        set_value(loop, "LoopEnd", 1)
-        ET.SubElement(ET.SubElement(gain, "LoopSlot"), "Value").append(loop)
+        clip_envelope(clip, seq.find("TranspositionModulationTarget").get("Id"),
+                      [(0, 0), (1, 0), (1, 7), (2, 7)])
+        gain = clip_envelope(clip, seq.find("VolumeModulationTarget").get("Id"),
+                             [(0, 0), (1, 1)], loop=(0, 1, 0))
+        gain[0].set("CurveControl1Y", "0")
         plain = deepcopy(clip)
         plain.set("Time", "4")
         for key, val in (("CurrentStart", 4), ("CurrentEnd", 6), ("IsWarped", False), ("Loop/LoopOn", False)):

@@ -6,7 +6,7 @@ import numpy as np
 import soundfile as sf
 
 from .audio_clips import timeline_frame
-from .automation import control_updates, envelope_positions
+from .automation import control_updates, sample_lane
 
 
 # Ladder pole coefficients measured at intervals of 0.05 cycles per sample.
@@ -226,12 +226,8 @@ def render(patch, root, notes, seconds_per_beat, rate, seed, limit):
             master = control_updates(points, rate, 60/seconds_per_beat)
             controls["gain"] = 0
             continue
-        beats, values = np.array([point[:2] for point in points]).T
-        positions = envelope_positions(beats, points, starts)
-        if key in ("hz", "q", "decay") and np.all(values > 0):
-            lanes[key] = np.exp(np.interp(positions, beats, np.log(values)))
-        else:
-            lanes[key] = np.interp(positions, beats, values)
+        log = key in ("hz", "q", "decay") and all(p[1] > 0 for p in points)
+        lanes[key] = sample_lane(points, starts, log=log)
 
     # A pad is monophonic. Each hit ends at the next onset or the render limit.
     stop = math.ceil(limit*rate) if limit is not None else math.inf

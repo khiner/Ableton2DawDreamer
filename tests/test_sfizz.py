@@ -14,6 +14,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 import soundfile as sf
 
+from ableton2dawdreamer.live_xml import ArrangementClip
 from ableton2dawdreamer.convert import ConversionError, DEVICES, add_controller_lanes, convert, midi_targets, parse
 from ableton2dawdreamer.runtime.render import render
 from ableton2dawdreamer.runtime.sfizz import controller_events, midi_schedule, project_component
@@ -22,6 +23,7 @@ from ableton2dawdreamer.runtime.sfizz_state import (MULTI_CLASS_ID, STATE_FORMAT
 from ableton2dawdreamer.runtime.sfz_files import sfz_dependencies, validate_scala
 from ableton2dawdreamer.sfizz_live import extract_sfizz_component
 from tests import FIXTURES
+from tests.live_set_xml import clip_envelope
 from tests.test_conversion import read_live_set, write_live_set
 
 
@@ -243,7 +245,9 @@ class SfizzFileTests(unittest.TestCase):
 class SfizzMidiTests(unittest.TestCase):
     def lanes(self, track, clip, kind="sfizz"):
         item = {}
-        add_controller_lanes(item, clip, midi_targets(track, {kind}), {kind})
+        clip = ArrangementClip(clip)
+        lanes = clip.sequencer_lanes(midi_targets(track, {kind}))
+        add_controller_lanes(item, clip, lanes, {kind})
         return item["midi_controllers"]
 
     def test_live_saved_bend_pressure_and_cc1_use_distinct_midi_messages(self):
@@ -268,11 +272,7 @@ class SfizzMidiTests(unittest.TestCase):
         envelopes = clip.find("Envelopes/Envelopes")
         for target, first, second in ((500, 0, 4096), (503, 0, 127), (566, 127, 0),
                                       (506, 0, 127), (526, 0, 127), (621, 0, 127)):
-            envelope = ET.SubElement(envelopes, "ClipEnvelope")
-            ET.SubElement(ET.SubElement(envelope, "EnvelopeTarget"), "PointeeId", Value=str(target))
-            events = ET.SubElement(ET.SubElement(envelope, "Automation"), "Events")
-            for beat, level in [(0, first), (0.5, first), (0.5, second)]:
-                ET.SubElement(events, "FloatEvent", Time=str(beat), Value=str(level))
+            clip_envelope(clip, target, [(0, first), (.5, first), (.5, second)])
         lanes = self.lanes(track, clip)
         self.assertEqual(set(lanes), {"pitch_bend", "cc1", "cc4", "cc24", "cc64", "cc119"})
         self.assertEqual(lanes["cc64"][:7], [[3, 1], [3.25, 1], [3.25, 0], [3.75, 0],

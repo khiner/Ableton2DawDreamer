@@ -1,8 +1,9 @@
 """Read saved Live parameters, clip timing and envelopes."""
 
+from functools import cached_property
 import math
 
-from .runtime.parameters import DELAY_SIXTEENTHS, DIVISORS
+from .runtime.parameters import DELAY_SIXTEENTHS, DIVISORS, envelope_segments, envelope_value
 
 SYNC_BEATS = (32, 24, 16, 12, 8, 6, 4, 3, 2, 1.5, 4/3, 1.25, 1,
               .75, 2/3, .5, 1/3, .25, 1/6, .125, 1/12, .0625)
@@ -57,9 +58,48 @@ def automation_point(event, label, expected="FloatEvent"):
     return point
 
 
-def clip_bounds(clip):
-    start = number(clip, "CurrentStart", 0)
-    return start, number(clip, "CurrentEnd", start)
+class ArrangementClip:
+    """A placed event. Notes, audio and linked envelopes share its local clock."""
+
+    def __init__(self, node):
+        self.node = node
+        start = number(node, "CurrentStart", 0)
+        self.bounds = start, number(node, "CurrentEnd", start)
+
+    @cached_property
+    def loop(self):
+        return loop_settings(self.node)
+
+    @cached_property
+    def envelopes(self):
+        lanes = {}
+        for env in self.node.findall("Envelopes/Envelopes/*"):
+            target = value(env, "EnvelopeTarget/PointeeId")
+            if target in lanes:
+                raise ValueError(f"duplicate clip envelope for {target}")
+            points = [automation_point(e, target) for e in env.findall("Automation/Events/*")]
+            if any(a[0] > b[0] for a, b in zip(points, points[1:])):
+                raise ValueError(f"unordered clip envelope for {target}")
+            if not points:
+                continue
+            lane = lanes[target] = {"points": points}
+            slot = env.find("LoopSlot/Value")
+            if slot is None or not len(slot):
+                continue
+            lane.update(loop_settings(slot))
+            end = lane["loop_end"]
+            if not lane["loop"] and points[-1][0] > end:
+                # Hold a one-shot envelope at its end even as the notes loop.
+                linear = list(envelope_segments(points))
+                last = envelope_value(linear, end, left_limit=True)
+                lane["points"] = [p for p in linear if p[0] < end] + [[end, last]]
+        return lanes
+
+    def sequencer_lanes(self, targets):
+        try:
+            return {targets[key]: lane for key, lane in self.envelopes.items()}
+        except KeyError as error:
+            raise ValueError(f"unsupported clip envelope target {error.args[0]}") from None
 
 
 def loop_settings(owner):
@@ -87,29 +127,6 @@ def clip_targets(track, fields):
     """Resolve the sequencer's envelope IDs once for all clips on this track."""
     return {node.get("Id"): key for path, key in fields.items()
             if (node := track.find("DeviceChain/MainSequencer/" + path)) is not None}
-
-
-def clip_envelopes(clip, targets):
-    lanes = {}
-    for env in clip.findall("Envelopes/Envelopes/*"):
-        target = value(env, "EnvelopeTarget/PointeeId")
-        if target not in targets:
-            raise ValueError(f"unsupported clip envelope target {target}")
-        key = targets[target]
-        if key in lanes:
-            raise ValueError(f"duplicate clip envelope for {key}")
-        points = [automation_point(e, key) for e in env.findall("Automation/Events/*")]
-        if any(a[0] > b[0] for a, b in zip(points, points[1:])):
-            raise ValueError(f"unordered clip envelope for {key}")
-        slot = env.find("LoopSlot/Value")
-        independent = slot is not None and len(slot) > 0
-        if clip.tag == "MidiClip" and (independent or any(len(p) > 2 for p in points)):
-            raise ValueError(f"unsupported MIDI envelope curve or independent loop for {key}")
-        if points:
-            lanes[key] = {"points": points}
-            if independent:
-                lanes[key].update(loop_settings(slot))
-    return lanes
 
 
 def fixed_tempo(main, *, reject_changes=False):

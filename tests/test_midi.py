@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from ableton2dawdreamer.live_xml import ArrangementClip
 from ableton2dawdreamer.convert import ConversionError, clip_notes, parse
 from ableton2dawdreamer.midi_devices import TYPES, parse_midi
 from ableton2dawdreamer.runtime.midi import apply_midi
@@ -141,7 +142,7 @@ class MidiTests(unittest.TestCase):
         clip = read(FIXTURES / "devices" / "Random.als").find(".//ArrangerAutomation/Events/MidiClip")
         for key, val in [("Loop/LoopOn", "true"), ("Loop/LoopEnd", 1), ("CurrentEnd", 5)]:
             clip.find(key).set("Value", str(val))
-        notes = apply_midi(clip_notes(clip), [probe("Random")], 120)
+        notes = apply_midi(clip_notes(ArrangementClip(clip)), [probe("Random")], 120)
         self.assertEqual(notes, [(69, 100, 1, 0.5), (71, 100, 2, 0.5),
                                  (73, 100, 3, 0.5), (69, 100, 4, 0.5)])
 

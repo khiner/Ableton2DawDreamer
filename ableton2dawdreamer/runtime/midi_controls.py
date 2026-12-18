@@ -2,7 +2,7 @@
 from itertools import pairwise
 import math
 
-from .parameters import DELAY_SIXTEENTHS, ModulationLane, cubic, envelope_value, logarithmic
+from .parameters import DELAY_SIXTEENTHS, ModulationLane, envelope_segments, envelope_value, logarithmic
 
 
 CLIP_SCALES = {
@@ -90,18 +90,6 @@ def _travel(kind, key):
     return _TRAVEL.get("shift" if key.startswith("degrees.") else key.partition(".")[0])
 
 
-def _segments(points):
-    # Live restarts its linear control clock on each of 16 equal
-    # subdivisions of the Bezier parameter (not of elapsed time).
-    yield points[0][:2]
-    for (start, a, *curve), (end, b, *_) in pairwise(points):
-        if curve and end > start and a != b:
-            x1, y1, x2, y2 = curve[0]
-            for i in range(1, 16):
-                yield start + (end-start)*cubic(i/16, x1, x2), a + (b-a)*cubic(i/16, y1, y2)
-        yield end, b
-
-
 class _ControlSteps(list):
     """Sampled knob values held until the next clock update."""
 
@@ -129,7 +117,7 @@ def _sample_lane(kind, key, points, frames_per_beat):
     resolution = 128 if echo and key == "milliseconds" else 1000
     # Native discrete controls select the bin reached by the end of the frame.
     discrete = int(not echo and integral(key))
-    for (start, a), (end, b) in pairwise(_segments(points)):
+    for (start, a), (end, b) in pairwise(envelope_segments(points)):
         if a != b and end > start:
             frames = (end-start)*frames_per_beat
             # Roundoff in cubic endpoints can put an exact stride just below an integer.

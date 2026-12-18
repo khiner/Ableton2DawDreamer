@@ -148,6 +148,26 @@ def envelope_positions(frames, points, updates=None):
     return positions
 
 
+def split_loops(positions):
+    return np.split(positions, np.flatnonzero(np.diff(positions) < 0) + 1)
+
+
+def sample_lane(points, positions, frames_per_beat=1, *, discrete=False, log=False):
+    """Read an envelope at beat or frame positions, including loop wraps."""
+    times = np.array([p[0] for p in points]) * frames_per_beat
+    values = np.array([p[1] for p in points])
+    if discrete:
+        return values[np.maximum(0, times.searchsorted(positions, side="right")-1)]
+    if any(len(p) > 2 for p in points):
+        # Curve inversion needs increasing positions within each pass.
+        runs = split_loops(np.atleast_1d(positions))
+        warped = np.concatenate([envelope_positions(times, points, run) for run in runs])
+        positions = warped if np.ndim(positions) else warped[0]
+    if log:
+        return np.exp(np.interp(positions, times, np.log(values)))
+    return np.interp(positions, times, values)
+
+
 PAN_OUTPUTS = {"pan": ("ll", "rr"), "left": ("ll", "lr"), "right": ("rl", "rr")}
 
 
@@ -419,6 +439,9 @@ def instrument_automation(kind, lanes, tempo, rate, factor):
             grid = 1  # Latch the knob on the exact note frame.
         else:
             grid = math.gcd(grid, 16)
+            if key == "opTranspose":
+                # A held note accumulates phase error if a pitch step lands a block late.
+                grid = math.gcd(grid, *(math.ceil(p[0]*rate*60/tempo) for p in points))
             updates = operator_updates(key, points, rate, tempo)
             if updates is not None:
                 grid = math.gcd(grid, *updates)

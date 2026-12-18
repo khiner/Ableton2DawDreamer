@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 import gzip
 import xml.etree.ElementTree as ET
 
+from ableton2dawdreamer.live_xml import ArrangementClip
 from ableton2dawdreamer.convert import clip_notes
 from ableton2dawdreamer.live_xml import fixed_tempo, value
 from ableton2dawdreamer.midi_devices import parse_midi
@@ -24,7 +25,7 @@ def recording_pairs(channels):
 
 
 def events(track, *, include_scale=False):
-    notes = (note for clip in track.findall(CLIPS) for note in clip_notes(clip, include_scale=include_scale))
+    notes = (note for clip in track.findall(CLIPS) for note in clip_notes(ArrangementClip(clip), include_scale=include_scale))
     return sorted(notes, key=lambda note: note[2])
 
 

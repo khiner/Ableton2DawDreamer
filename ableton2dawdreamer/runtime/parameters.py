@@ -1,6 +1,7 @@
 """Live knob travel, shared by macro mapping and Arrangement interpolation."""
 
 from bisect import bisect_left, bisect_right
+from itertools import pairwise
 import math
 
 DELAY_SIXTEENTHS = (1, 2, 3, 4, 5, 6, 8, 16)
@@ -253,14 +254,54 @@ def envelope_value(points, beat, *, left_limit=False, stepped=False, log=False):
     return a + fraction*(b-a)
 
 
+def clip_segments(bounds, loop):
+    cursor, end = bounds
+    position = loop["offset"]
+    while cursor < end:
+        length = end - cursor
+        if loop["loop"]:
+            length = min(length, loop["loop_end"] - position)
+        if cursor + length <= cursor:
+            raise ValueError("clip loop cannot advance at this beat position")
+        yield cursor, position, length
+        cursor += length
+        position = loop["loop_start"]
+
+
+def envelope_segments(points):
+    # Live restarts its linear control clock on each of 16 equal
+    # subdivisions of the Bezier parameter (not of elapsed time).
+    yield points[0][:2]
+    for (start, a, *curve), (end, b, *_) in pairwise(points):
+        if curve and end > start and a != b:
+            x1, y1, x2, y2 = curve[0]
+            for i in range(1, 16):
+                yield [start + (end-start)*cubic(i/16, x1, x2), a + (b-a)*cubic(i/16, y1, y2)]
+        yield [end, b]
+
+
+def clip_points(bounds, loop, points):
+    """Draw local events in Arrangement beats, keeping both sides of each wrap."""
+    events = list(envelope_segments(points))
+    for cursor, position, length in clip_segments(bounds, loop):
+        end = position + length
+        yield [cursor, envelope_value(events, position)]
+        for beat, v in events:
+            if position < beat < end:
+                yield [cursor + (beat - position), v]
+        yield [cursor + length, envelope_value(events, end, left_limit=True)]
+
+
 def mixer_db(travel):
     return 34*(travel-1) - 144*max(0, .477-travel)**2 - 3.2*max(0, 1-travel/.045)**2
 
 
-def mixer_travel(gain):
-    if gain <= .000316228:
-        return 0.
-    return _inverse(mixer_db, 20*math.log10(gain), high=2., iterations=32)
+def fader_scale(db, high=1., iterations=36):
+    """Pair a fader's gain-to-travel mapping with its playback gain."""
+    def travel(gain):
+        return 0. if gain <= .000316228 else _inverse(db, 20*math.log10(gain), high, iterations)
+
+    return travel, lambda x: 10**(db(x)/20)
 
 
 # Utility is linear in dB above -17.5 dB. The power curve below the knee
@@ -281,6 +322,23 @@ def utility_gain(x):
     return UTILITY_KNEE*(2*x)**UTILITY_POWER if x < .5 else 10**(35*(x-1)/20)
 
 
+# Drift oscillator gain has a linear foot below 10% and quadratic travel above it.
+DRIFT_KNEE = .008
+DRIFT_MAX = 10**(6/20)
+
+
+def drift_travel(gain):
+    if gain < DRIFT_KNEE:
+        return .1*gain/DRIFT_KNEE
+    return .1 + .9*math.sqrt((gain-DRIFT_KNEE)/(DRIFT_MAX-DRIFT_KNEE))
+
+
+def drift_gain(travel):
+    if travel < .1:
+        return DRIFT_KNEE*travel/.1
+    return DRIFT_KNEE + (DRIFT_MAX-DRIFT_KNEE)*((travel-.1)/.9)**2
+
+
 def _power(low, high, exponent):
     span = high - low
     return (lambda value: (max(0., value-low)/span)**exponent,
@@ -295,7 +353,7 @@ SAMPLED_KNOBS = {
 }
 
 _XML_TAG = {"redux": "Redux2", "drift": "Drift"}
-FADER = mixer_travel, lambda x: 10**(mixer_db(x)/20)
+FADER = fader_scale(mixer_db, high=2., iterations=32)
 MAPPED_KNOBS = {
     ("MixerDevice", "level"): FADER,
     ("Compressor2", "threshold"): FADER,

@@ -4,7 +4,7 @@ from collections import defaultdict
 import json
 import re
 
-from .live_xml import number, sidechain_track, value
+from .live_xml import flag, number, sidechain_track, value
 from .runtime.macros import normalize
 from .runtime.racks import strips
 
@@ -174,19 +174,38 @@ class Mappings:
         if self.targets:
             raise ValueError("unsupported or missing Modulator target LomId " + ", ".join(self.targets))
 
-    def bind(self, fields, lanes):
+    def bind(self, fields, lanes, clips):
         lanes.modulation = defaultdict(dict)
         lanes.sources = self.sources
-        if not self.targets:
+        lanes.has_controllers = False
+        if not self.targets and not any(c.envelopes for c in clips):
             return
+        local = defaultdict(list)
+        targets = {target.get("Id"): node for node in fields
+                   if (target := node.find("ModulationTarget")) is not None}
+        for clip in clips:
+            start, end = clip.bounds
+            for target in targets.keys() & clip.envelopes.keys():
+                lane = clip.envelopes.pop(target)
+                if clip.node.tag == "AudioClip" and not flag(clip.node, "IsWarped"):
+                    continue
+                if "loop" not in lane:
+                    lane.update(clip.loop)
+                segments = local[targets[target]]
+                if segments and start < segments[-1]["end"]:
+                    raise ValueError("overlapping clip modulation envelopes")
+                segments.append(dict(start=start, end=end, **lane))
+            lanes.has_controllers |= bool(clip.envelopes)
+
         for node, (owner, key, event) in fields.items():
-            routes = self.targets.pop(value(node, "LomId", "0"), None)
-            if not routes:
+            routes = self.targets.pop(value(node, "LomId", "0"), [])
+            if not routes and node not in local:
                 continue
-            if (owner.tag == "InstrumentImpulse" or key in ("speaker", "activator", "active")
+            if ((node in local and event != "FloatEvent") or owner.tag == "InstrumentImpulse"
+                    or key in ("speaker", "activator", "active")
                     or (owner.tag in ("Delay", "FilterDelay") and key.startswith("sync_division"))):
                 raise ValueError(f"unsupported modulation of {owner.tag}/{key}")
-            if any("range" in r for r in routes) and len(routes) > 1:
+            if any("range" in r for r in routes) and (len(routes) > 1 or node in local):
                 raise ValueError(f"conflicting Remote mappings to {owner.tag}/{key}")
             if event == "BoolEvent":
                 bounds, base = [0, 1], float(value(node, "Manual") == "true")
@@ -199,5 +218,7 @@ class Mappings:
             normalize(owner.tag, key, points)
             lanes.modulation[owner][key] = dict(device=owner.tag, bounds=[p[1] for p in points],
                                                discrete=event != "FloatEvent", routes=routes)
+            if node in local:
+                lanes.modulation[owner][key]["clips"] = local[node]
             # Advertise dynamic controls before the instrument and rack parsers specialize them.
             lanes.setdefault(owner, {}).setdefault(key, [[0, base]])

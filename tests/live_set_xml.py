@@ -41,14 +41,30 @@ def insert(track, tag, settings):
     return node
 
 
-def envelope(track, device, path, target, event, points):
-    ET.SubElement(device.find(path), "AutomationTarget", Id=str(target))
-    envelopes = track.find("AutomationEnvelopes/Envelopes")
-    node = ET.SubElement(envelopes, "AutomationEnvelope", Id=str(target))
+def _events(node, target, event, points):
     field(node, "EnvelopeTarget/PointeeId", target)
     events = ET.SubElement(ET.SubElement(node, "Automation"), "Events")
     for beat, value in points:
         ET.SubElement(events, event, Time=str(beat), Value=str(value).lower())
+    return events
+
+
+def clip_envelope(clip, target, points, *, loop=None):
+    env = ET.SubElement(clip.find("Envelopes/Envelopes"), "ClipEnvelope", Id=str(target))
+    events = _events(env, target, "FloatEvent", points)
+    if loop:
+        timing = ET.SubElement(ET.SubElement(ET.SubElement(env, "LoopSlot"), "Value"), "Loop")
+        for key, v in zip(("LoopStart", "LoopEnd", "StartRelative"), loop, strict=True):
+            field(timing, key, v)
+        field(timing, "LoopOn", True)
+    return events
+
+
+def envelope(track, device, path, target, event, points):
+    ET.SubElement(device.find(path), "AutomationTarget", Id=str(target))
+    envelopes = track.find("AutomationEnvelopes/Envelopes")
+    node = ET.SubElement(envelopes, "AutomationEnvelope", Id=str(target))
+    _events(node, target, event, points)
 
 
 def saved_device(tag, settings, *, manual=False, **properties):

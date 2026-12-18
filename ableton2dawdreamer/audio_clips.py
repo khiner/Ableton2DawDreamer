@@ -2,7 +2,7 @@
 
 import math
 
-from .live_xml import clip_envelopes, flag, integer, loop_settings, number, require
+from .live_xml import flag, integer, number, require
 from .runtime import TIME_TICKS
 from .sample_assets import sample_file
 
@@ -62,10 +62,10 @@ def read_fades(clip, start, end, tempo, warped, preceding):
     return result
 
 
-def append_audio_clip(clips, clip, targets, set_path, tempo, start, end):
+def append_audio_clip(clips, event, envelopes, set_path, tempo):
+    clip, (start, end) = event.node, event.bounds
     require(clip, {"GrooveSettings/GrooveId": -1, "IsSongTempoLeader": "false", "HiQ": "true"})
     pitch = integer(clip, "PitchCoarse", 48, low=-48) + number(clip, "PitchFine", -99, 99) / 100
-    envelopes = clip_envelopes(clip, targets)
     previous = clips[-1] if clips else None
     if previous is not None:
         if start < previous["end"] - 1e-9:
@@ -73,7 +73,7 @@ def append_audio_clip(clips, clip, targets, set_path, tempo, start, end):
         if not math.isclose(previous["end"], start, rel_tol=0, abs_tol=1e-9):
             previous = None
     warped = flag(clip, "IsWarped")
-    loop = loop_settings(clip)
+    loop = event.loop
     if loop["loop"] and not warped:
         raise ValueError("AudioClip/Loop/LoopOn requires warp")
     markers = warp_markers(clip) if warped else None

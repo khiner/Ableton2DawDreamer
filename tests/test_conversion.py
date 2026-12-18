@@ -7,10 +7,11 @@ from unittest import mock
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from ableton2dawdreamer.live_xml import ArrangementClip
 from ableton2dawdreamer.convert import ConversionError, add_controller_lanes, clip_notes, convert, midi_targets, parse
 from ableton2dawdreamer.grooves import groove_pool
 from tests import FIXTURES
-from tests.live_set_xml import read as read_live_set, set_value
+from tests.live_set_xml import clip_envelope, field, read as read_live_set, set_value
 
 EXAMPLE = Path(__file__).parent.parent / "examples" / "Sine Send.als"
 
@@ -98,7 +99,7 @@ class ArrangementTests(unittest.TestCase):
         set_value(groove, "RandomAmount", 100)
 
         def notes(amount):
-            return clip_notes(clip, grooves=groove_pool(tree.find("LiveSet"), amount))
+            return clip_notes(ArrangementClip(clip), grooves=groove_pool(tree.find("LiveSet"), amount))
 
         self.assertEqual(notes(0)[:2], [(69, 100, 1.25, .25), (69, 60, 1.5, .19)])
         hits = notes(100)
@@ -122,11 +123,11 @@ class ArrangementTests(unittest.TestCase):
         ET.SubElement(other, "MidiKey", Value="70")
         ET.SubElement(other, "Notes").append(repeated)
         wrapped = [(70, 60, t, .5) for t in (2.5, 3.5, 4.5)]
-        self.assertEqual(clip_notes(clip), [(69, 100, 1.25, 3.75), *wrapped])
+        self.assertEqual(clip_notes(ArrangementClip(clip)), [(69, 100, 1.25, 3.75), *wrapped])
         pickup.set("Duration", "1.75")
-        self.assertEqual(clip_notes(clip)[0][3], 1.75)
+        self.assertEqual(clip_notes(ArrangementClip(clip))[0][3], 1.75)
         set_value(clip, "Loop/StartRelative", .75)
-        self.assertEqual(clip_notes(clip), [(70, 60, 1.75, .5), (70, 60, 2.75, .5),
+        self.assertEqual(clip_notes(ArrangementClip(clip)), [(70, 60, 1.75, .5), (70, 60, 2.75, .5),
                                            (70, 60, 3.75, .5), (70, 60, 4.75, .25)])
 
     def test_clip_seed_replays_a_take_and_rerolls_each_pass(self):
@@ -135,14 +136,61 @@ class ArrangementTests(unittest.TestCase):
         a, b = clip.findall(".//MidiNoteEvent")
         a.attrib.update(Probability=".5", VelocityDeviation="40")
         b.attrib.update(Time=".5", Probability="0")
-        notes = clip_notes(clip, seed=43)
-        self.assertEqual(notes, clip_notes(clip, seed=43))
-        self.assertNotEqual(notes, clip_notes(clip, seed=44))
+        notes = clip_notes(ArrangementClip(clip), seed=43)
+        self.assertEqual(notes, clip_notes(ArrangementClip(clip), seed=43))
+        self.assertNotEqual(notes, clip_notes(ArrangementClip(clip), seed=44))
         self.assertTrue(210 < len(notes) < 302)
         self.assertTrue(all(t.is_integer() and 100 <= v <= 127 for _, v, t, _ in notes))
         self.assertAlmostEqual(sum(n[1] for n in notes) / len(notes), 113.5, delta=2)
         a.attrib.update(Probability="1", VelocityDeviation="-120")
-        self.assertTrue(all(1 <= n[1] <= 100 for n in clip_notes(clip)))
+        self.assertTrue(all(1 <= n[1] <= 100 for n in clip_notes(ArrangementClip(clip))))
+
+    def test_group_chance_replaces_individual_draws_each_loop(self):
+        _, clip = example_midi(loop=True)
+        set_value(clip, "CurrentEnd", 257)
+        first, second = clip.findall(".//MidiNoteEvent")
+        first.set("Probability", "0")
+        second.set("Time", ".5")
+        group = ET.SubElement(clip.find("Notes/NoteProbabilityGroups"), "NoteProbabilityGroup")
+        field(group, "GroupType", 0)
+        field(group, "Probability", .5)
+        refs = ET.SubElement(group, "Notes")
+        for note in first, second:
+            ET.SubElement(refs, "NoteId", NoteId=note.get("NoteId"))
+        both = clip_notes(ArrangementClip(clip), seed=13)
+        self.assertTrue(200 < len(both) < 310)
+        self.assertEqual([n[2]+.5 for n in both[::2]], [n[2] for n in both[1::2]])
+        set_value(group, "GroupType", 1)
+        set_value(group, "Probability", 1)
+        one = clip_notes(ArrangementClip(clip), seed=13)
+        self.assertEqual(one, clip_notes(ArrangementClip(clip), seed=13))
+        self.assertEqual([int(n[2]) for n in one], list(range(1, 257)))
+        self.assertTrue(100 < sum(n[2].is_integer() for n in one) < 155)
+        set_value(group, "Probability", 0)
+        self.assertEqual(clip_notes(ArrangementClip(clip)), [])
+        refs[0].set("NoteId", "999")
+        with self.assertRaisesRegex(ValueError, "probability group member"):
+            clip_notes(ArrangementClip(clip))
+
+    def test_bend_curve_with_independent_pickup_and_wrap(self):
+        tree, clip = example_midi(loop=True)
+        target = tree.find(".//MidiTrack//ControllerTargets.0").get("Id")
+        events = clip_envelope(clip, target, [(0, 0), (.5, 0), (1.5, 4096), (2, 4096)],
+                               loop=(.5, 2, -.25))
+        events[1].set("CurveControl1Y", "0")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"bend.als"
+            write_live_set(tree, path)
+            lane = parse(path)["tracks"][0]["midi_controllers"]["pitch_bend"]
+        # The eighth subdivision has x=.5 and y=.3125. Notes loop every beat.
+        for time in (1.75, 3.25, 4.75):
+            self.assertIn([time, .15625], lane)
+        for time in (2.75, 4.25):
+            self.assertEqual([v for t, v in lane if t == time], [.5, 0])
+        set_value(clip, ".//LoopSlot/Value/Loop/LoopOn", False)
+        ET.SubElement(events, "FloatEvent", Time="3", Value="-8192")
+        held = ArrangementClip(clip).envelopes[target]["points"]
+        self.assertEqual(held[-1], [2, 4096])
 
     def test_trimmed_looped_clip_controller_at_discontinuity(self):
         track = read_live_set(FIXTURES / "instrument_probes/Operator Pitch Bend.als").find(".//MidiTrack")
@@ -156,7 +204,9 @@ class ArrangementTests(unittest.TestCase):
             ET.SubElement(events, "FloatEvent", Time=str(time), Value=str(level))
         item = {}
         kinds = {"operator_fm"}
-        add_controller_lanes(item, clip, midi_targets(track, kinds), kinds)
+        clip = ArrangementClip(clip)
+        lanes = clip.sequencer_lanes(midi_targets(track, kinds))
+        add_controller_lanes(item, clip, lanes, kinds)
         self.assertEqual(item["midi_controllers"]["pitch_bend"],
                          [[0, 0], [3, 0], [3, .25], [3.5, .5], [3.5, 0], [4.5, .5]])
 

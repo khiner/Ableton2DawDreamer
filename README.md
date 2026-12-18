@@ -70,9 +70,13 @@ To recall a saved variation, set the rack’s `variation` in `arrangement.json` 
 
 Clear solos before converting because chain solos apply only within their rack.
 
-### MIDI clip controllers
+### Clip envelopes
 
-Each track stores its clip envelopes once in `midi_controllers`. Nested rack chains share them and use their own bend ranges and modulation routes. Use straight segments or steps linked to the clip loop.
+Use steps, straight lines or curves. Envelopes can follow the clip loop or run on their own. An unlinked envelope with Loop off holds its last value.
+
+**Clip modulation** on MIDI and warped audio clips works with track volume, pan, sends and supported continuous device controls. For example, a repeating clip envelope can move EQ Eight’s frequency while Arrangement automation sweeps the same band. Between clips the control follows its underlying setting. Some knob ranges and fast transitions are approximate.
+
+**MIDI controllers** are stored once per track in `midi_controllers`. Nested rack chains share them and use their own bend ranges and modulation routes.
 
 - **Pitch bend** works with Analog, Collision, Drift, Electric, Operator, Sampler, unwarped Simpler and Tension. Simpler’s Re-Pitch markers set playback speed even during a bend.
 - **Mod wheel (CC1) and channel pressure** follow supported routes on Analog, Collision, Drift, Operator, Sampler and Tension.
@@ -111,12 +115,12 @@ Compressor, Glue Compressor, Multiband Dynamics, Gate, and Auto Filter can use a
 - Put clips in Arrangement View, use a fixed tempo, unfreeze tracks and leave crossfader assignments off. Track Delay accepts positive or negative offsets up to one second, in milliseconds or samples.
 - Route tracks to Main, nested groups, another audio track’s **Track In**, or **Sends Only**. Route returns to Main. Avoid feedback loops.
 - For internal audio routing, set the receiving track to **Monitor In** or arm it with **Auto**. Its monitored input replaces its clips. **Audio From** can tap **Pre FX**, **Post FX** or **Post Mixer**. If you also route the source’s **Audio To** to this track, both signals add. Turn monitoring off for external inputs.
-- On a MIDI track that produces audio, place MIDI effects before one supported instrument and audio effects after it. A MIDI-only track can feed Corpus or Shifter. Remove grouped note probability. Keep per-note expression only on tracks where every instrument is Sampler.
+- On a MIDI track that produces audio, place MIDI effects before one supported instrument and audio effects after it. A MIDI-only track can feed Corpus or Shifter. Keep per-note expression only on tracks where every instrument is Sampler.
 - MIDI clips use the saved Groove Pool pattern, including quantization, timing, velocity, random timing and global amount. Trims skip earlier attacks. Loop wraps cut sustained notes, except pickups that start before the loop and extend past its end.
-- Conversion writes one repeatable take into the editable notes. Note probability and velocity deviation reroll on each loop, while groove timing repeats. Pass `--seed 42` to `convert.py` or `ableton2dawdreamer export` to change the take (default `0`). Random choices can differ from Live.
+- Conversion writes one repeatable take into the editable notes. Note probability and velocity deviation reroll on each loop, while groove timing repeats. **Play All** and **Play One** use the group’s chance once per pass. A successful draw plays all members or picks one at random. Pass `--seed 42` to `convert.py` or `ableton2dawdreamer export` to change the take (default `0`). Random choices can differ from Live.
 - Keep local, nonempty mono or stereo source files available at conversion time. Arrangement audio clips, Sampler and Impulse accept WAV, AIFF, FLAC, and Ogg. Simpler and Drum Sampler accept WAV, FLAC, and Ogg. Replace factory-pack sample references with local files. For **Simpler Snap**, keep Live’s analysis sidecar beside the WAV, for example `Glass.wav.asd` beside `Glass.wav`. The converter resolves the sample end from the sidecar and bundles the WAV with the resolved bounds.
 - For Arrangement audio, keep **Hi-Q** on. Clips support trims, gain, coarse and fine pitch, default and custom fades, and crossfades between touching clips. With Warp off, transposition changes playback speed and clip envelopes stay inactive.
-- For warped clips, use **Beats** with **Preserve** set to **Transients**, **Loop Back-and-Forth**, and **Transient Envelope** at **100**. Use at least two Warp Markers in increasing beat and source-time order. Warp enables clip looping and curved gain and transposition envelopes, including independent envelope loops. Remove other clip envelopes, audio grooves, custom transient edits and tempo-leader settings.
+- For warped clips, use **Beats** with **Preserve** set to **Transients**, **Loop Back-and-Forth**, and **Transient Envelope** at **100**. Use at least two Warp Markers in increasing beat and source-time order. Warp enables clip looping and curved gain and transposition envelopes, including independent envelope loops. Remove audio grooves, custom transient edits and tempo-leader settings.
 - DawDreamer uses Rubber Band to stretch audio between Warp Markers. The renderer estimates attacks and holds the envelope pitch between them. Check pitch changes, timing and tone on sustained or densely layered audio.
 - Simpler accepts unwarped samples and **Re-Pitch** Warp with increasing markers. For warped reverse playback, use Live’s **Reverse Sample** command to create a reversed asset and save the Set with Simpler’s Reverse switch off.
 
