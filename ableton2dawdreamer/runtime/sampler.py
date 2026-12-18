@@ -10,7 +10,7 @@ import numpy as np
 import soundfile as sf
 
 from .automation import controller_curve, envelope_positions, smooth_lane
-from .operator_controllers import midi_controller_events
+from .performance import midi_controller_events
 from .instruments import sample_envelope_scale
 from .racks import zone_gain
 from .voice_schedule import mono_events

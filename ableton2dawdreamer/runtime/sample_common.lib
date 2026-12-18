@@ -48,8 +48,18 @@ lerp(amount,a,b) = a+(b-a)*amount;
 
 framesSince(reset) = (+(1)*(1-reset)) ~ _;
 playbackSpeed(hz,sliced) = select2(sliced,select2(warpSpeed>0,hz/rootHz,warpSpeed),sliceSpeed);
-playbackPosition(trigger,nominal,speed,modulated) = select2(modulated,nominal,integrated)
-with { integrated = (+(speed')*(1-trigger)) ~ _; };
+// A moving bend changes read speed, never the playback position already reached.
+playbackPosition(trigger,nominal,speed,modulated) = select2(modulated|(bendRange>0),nominal,integrated)
+with {
+    bendRange = nentry("bendRange",0,0,48,1);
+    bend = nentry("midiBend",0,-1,1,0.000001);
+    step = speed*pow(2,bendRange*max(bend,bend*8192/8191)/12);
+    // Keep the sub-frame phase small so long notes stay in tune.
+    fraction = (+(step')*(1-trigger) : ma.frac) ~ _;
+    carry = int(floor(fraction'+step'));
+    frames = (+(carry)*(1-trigger)) ~ _;
+    integrated = frames+fraction;
+};
 
 filterKeyTracking = nentry("filterKeyTracking",0,0,1,0.001);
 filterVelocity = nentry("filterVelocity",0,0,1,0.001);

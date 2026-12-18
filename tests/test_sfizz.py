@@ -14,7 +14,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 import soundfile as sf
 
-from ableton2dawdreamer.convert import ConversionError, DEVICES, add_controller_lanes, clip_controller_lanes, convert, parse
+from ableton2dawdreamer.convert import ConversionError, DEVICES, add_controller_lanes, convert, midi_targets, parse
 from ableton2dawdreamer.runtime.render import render
 from ableton2dawdreamer.runtime.sfizz import controller_events, midi_schedule, project_component
 from ableton2dawdreamer.runtime.sfizz_state import (MULTI_CLASS_ID, STATE_FORMAT, STEREO_CLASS_ID,
@@ -241,16 +241,18 @@ class SfizzFileTests(unittest.TestCase):
 
 
 class SfizzMidiTests(unittest.TestCase):
+    def lanes(self, track, clip, kind="sfizz"):
+        item = {}
+        add_controller_lanes(item, clip, midi_targets(track, {kind}), {kind})
+        return item["midi_controllers"]
+
     def test_live_saved_bend_pressure_and_cc1_use_distinct_midi_messages(self):
         tree = read_live_set(FIXTURES / "instrument_probes/Operator MIDI Envelopes.als")
         track = tree.find(".//MidiTrack")
         clip = track.find(".//MidiClip")
-        stock = clip_controller_lanes(track, clip)
-        item = {"instrument": {"kind": "sfizz"}}
-        add_controller_lanes(item, track, clip)
-        lanes = item["instrument"]["midi_controllers"]
-        self.assertEqual(lanes, {"pitch_bend": stock["opHostPitchBend"],
-                                 "channel_pressure": stock["opHostChannelPressure"], "cc1": stock["opHostModWheel"]})
+        lanes = self.lanes(track, clip)
+        self.assertEqual(lanes, self.lanes(track, clip, "operator_fm"))
+        self.assertEqual(set(lanes), {"pitch_bend", "channel_pressure", "cc1"})
         kinds = {(message[0], len(message)) for _, message in controller_events(lanes, 120, 48000)}
         self.assertEqual(kinds, {(0xe0, 3), (0xd0, 2), (0xb0, 3)})
 
@@ -271,9 +273,7 @@ class SfizzMidiTests(unittest.TestCase):
             events = ET.SubElement(ET.SubElement(envelope, "Automation"), "Events")
             for beat, level in [(0, first), (0.5, first), (0.5, second)]:
                 ET.SubElement(events, "FloatEvent", Time=str(beat), Value=str(level))
-        item = {"instrument": {"kind": "sfizz"}}
-        add_controller_lanes(item, track, clip)
-        lanes = item["instrument"]["midi_controllers"]
+        lanes = self.lanes(track, clip)
         self.assertEqual(set(lanes), {"pitch_bend", "cc1", "cc4", "cc24", "cc64", "cc119"})
         self.assertEqual(lanes["cc64"][:7], [[3, 1], [3.25, 1], [3.25, 0], [3.75, 0],
                                               [3.75, 1], [4.25, 1], [4.25, 0]])
@@ -288,7 +288,7 @@ class SfizzMidiTests(unittest.TestCase):
         for reserved in (622, 630):
             target.set("Value", str(reserved))
             with self.assertRaisesRegex(ValueError, "unsupported clip envelope target"):
-                add_controller_lanes(item, track, clip)
+                self.lanes(track, clip)
         for label in ("cc120", "cc127", "cc131"):
             with self.assertRaisesRegex(ValueError, f"unsupported sfizz MIDI controller {label}"):
                 controller_events({label: [[0, 1]]}, 120, 48000)
@@ -310,7 +310,7 @@ class SfizzMidiTests(unittest.TestCase):
         from tests.test_mix_stems import fx, strip
 
         track = dict(strip("key"), notes=[[69, 100, 0, .39]], midi=[],
-                     instrument={"kind": "sfizz", "midi_controllers": {"cc64": [[0, 1]]}})
+                     instrument={"kind": "sfizz"}, midi_controllers={"cc64": [[0, 1]]})
         gate = fx("gate", lookahead_ms=10, threshold=.44, attack=.01, release=.1, hold=1)
         song = dict(tempo=120, end=.4, tracks=[track], returns=[], main=strip("Main", effects=[gate]))
 
@@ -412,7 +412,7 @@ class SfizzNativeTests(unittest.TestCase):
             track, = song["tracks"]
             track["midi"] = []
             track["notes"] = [[69, 95, 0.08, 0.14, 42], [69, 110, 0.61, 0.09, 60]]
-            track["instrument"]["midi_controllers"] = {
+            track["midi_controllers"] = {
                 "cc64": [[0.02, 1], [0.49, 1], [0.49, 0]],
                 lane: [[0.08, 1], [0.55, 1], [0.55, 0]],
                 "pitch_bend": [[0.02, 0], [0.28, 0], [0.28, 0.5]],

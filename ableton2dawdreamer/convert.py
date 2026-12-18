@@ -19,16 +19,15 @@ import xml.etree.ElementTree as ET
 
 from . import analog, instruments, macros, midi_devices, modulators, physical, racks, resonators, sampler, tension
 from .runtime.racks import instruments as rack_instruments, post_fx, strips as rack_strips
-from .audio_clips import append_audio_clip
+from .audio_clips import AUDIO_ENVELOPES, append_audio_clip
 from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, automation_fields as effect_fields, parse_effect
 from .fx_delaylimit import delay_automation
 from .grooves import groove_pool
-from .live_xml import (automation_point, clip_bounds, clip_envelopes, enabled_notes, fixed_tempo, integer, loop_settings,
-                       midi_sidechain, number, sidechain_track, value)
+from .live_xml import (automation_point, clip_bounds, clip_envelopes, clip_targets, enabled_notes, fixed_tempo, integer,
+                       loop_settings, midi_sidechain, number, sidechain_track, value)
 from .runtime.instruments import validate_instrument_notes
-from .runtime.midi import CLIP_CONTROLLERS, PITCH_BEND, UnboundedNoteEcho, retrigger
+from .runtime.midi import UnboundedNoteEcho, retrigger
 from .runtime.parameters import EXTERNAL_BYPASS, OPERATOR_KNOBS, TENSION_KNOBS, envelope_value
-from .runtime.physical import STRIKE_CONTROLLERS
 from .runtime.routing import routing_plan
 from .instruments import ELECTRIC_KNOBS, parse_instrument
 from .operator_oscillators import parse_operator_fm
@@ -39,8 +38,6 @@ from .sample_assets import SAMPLE_EXTENSIONS, sample_info
 DEVICES = "DeviceChain/DeviceChain/Devices/"
 MIXER = "DeviceChain/Mixer"
 SEND_HOLDERS = MIXER + "/Sends/TrackSendHolder"
-SAMPLE_CONTROLLERS = {PITCH_BEND: "pitch_bend", "opHostChannelPressure": "channel_pressure",
-                      "opHostModWheel": "cc1"}
 
 
 def clip_scale(clip, *, field="IsInKey"):
@@ -90,111 +87,50 @@ def clip_segments(bounds, loop):
         position = loop["loop_start"]
 
 
-def clip_controller_lanes(track, clip, *, sfizz=False, sampler=False, expression=False):
-    indexes = {index: label for label, (index, *_) in CLIP_CONTROLLERS.items()}
-    if expression:
-        indexes.update({13: "cc11", 66: "cc64", 76: "cc74"})
-    if sampler:
-        indexes[6] = "cc4"
-    if sfizz:
-        # Live reserves slots 0 and 1 for bend and pressure; CCn is slot n + 2.
-        indexes.update((cc + 2, f"cc{cc}") for cc in range(120))
-    fields = {f"MidiControllers/ControllerTargets.{i}": label for i, label in indexes.items()}
-    result = {}
-    lanes = clip_envelopes(track, clip, fields)
+def midi_targets(track, kinds, strips=()):
+    # Slots 0 and 1 are pitch bend and pressure. CCn is slot n + 2.
+    ccs = {1, 64}
+    if "sampler" in kinds:
+        ccs.add(4)
+    if any(mod["name"] == "Expression Control" for strip in strips for mod in strip.get("modulators", ())):
+        ccs.update((11, 74))
+    slots = {0: "pitch_bend", 1: "channel_pressure"}
+    slots.update((cc + 2, f"cc{cc}") for cc in (range(120) if "sfizz" in kinds else ccs))
+    return clip_targets(track, {f"MidiControllers/ControllerTargets.{i}": key for i, key in slots.items()})
+
+
+def add_controller_lanes(item, clip, targets, kinds, *, midi_key_source=False):
+    """Merge clip envelopes in Arrangement order, holding each value across gaps."""
+    sfizz = "sfizz" in kinds
+    if sfizz and any(value(clip, field, "-1") != "-1"
+                     for field in ("BankSelectCoarse", "BankSelectFine", "ProgramChange")):
+        raise ValueError("sfizz clip MIDI bank and program changes are unsupported")
+    lanes = clip_envelopes(clip, targets)
     if not lanes:
-        return result
-    bounds = clip_bounds(clip)
-    loop = loop_settings(clip)
+        return
+    if not kinds and not (midi_key_source and lanes.keys() <= {"pitch_bend"}):
+        raise ValueError("clip MIDI controllers require a supported instrument")
+    bounds, loop = clip_bounds(clip), loop_settings(clip)
     for label, lane in lanes.items():
-        low, high, scale = (-8192, 8191, 8192) if label == PITCH_BEND else (0, 127, 127)
+        low, high, scale = (-8192, 8191, 8192) if label == "pitch_bend" else (0, 127, 127)
         events = lane["points"]
         for event in events:
             if not low <= event[1] <= high:
                 raise ValueError(f"invalid clip envelope point for {label}")
             event[1] /= scale
-        points = []
+        start = bounds[0]
+        points = item.setdefault("midi_controllers", {}).setdefault(label, [])
+        if points and start < points[-1][0]:
+            raise ValueError("overlapping controller clips")
+        if not points and start > 0 and not sfizz:
+            points.append([0, 0])
+        if points and start > points[-1][0]:
+            points.append([start, points[-1][1]])
         for cursor, position, length in clip_segments(bounds, loop):
             end = position + length
             points.append([cursor, envelope_value(events, position)])
             points.extend([cursor + beat - position, v] for beat, v in events if position < beat < end)
             points.append([cursor + length, envelope_value(events, end, left_limit=True)])
-        if points:
-            result[label] = points
-    return result
-
-
-def _append_controller_lane(lanes, key, points, *, zero_at_start=True):
-    lane = lanes.setdefault(key, [])
-    start = points[0][0]
-    if lane and start < lane[-1][0]:
-        raise ValueError("overlapping controller clips")
-    if zero_at_start and not lane and start > 0:
-        lane.append([0, 0])
-    if lane and start > lane[-1][0]:
-        lane.append([start, lane[-1][1]])
-    lane.extend(points)
-
-
-def add_controller_lanes(item, track, clip, *, midi_key_source=False):
-    # Controller messages reach each instrument, independently of note zones.
-    patches = list(rack_instruments(rack_strips(item)))
-    kinds = {patch["kind"] for patch in patches}
-    if "sfizz" in kinds and any(value(clip, field, "-1") != "-1"
-                                for field in ("BankSelectCoarse", "BankSelectFine", "ProgramChange")):
-        raise ValueError("sfizz clip MIDI bank and program changes are unsupported")
-    expression = any(mod["name"] == "Expression Control" for strip in rack_strips(item)
-                     for mod in strip.get("modulators", ()))
-    lanes = clip_controller_lanes(track, clip, sfizz=kinds == {"sfizz"}, sampler="sampler" in kinds,
-                                  expression=expression)
-    if expression:
-        for key, points in lanes.items():
-            controller = "cc1" if key == "opHostModWheel" else key
-            _append_controller_lane(item.setdefault("expression_controls", {}), controller, points)
-        if kinds != {"sfizz"}:
-            lanes = {k: lane for k, lane in lanes.items() if k in CLIP_CONTROLLERS or k == "cc4"}
-    if midi_key_source and PITCH_BEND in lanes:
-        _append_controller_lane(item.setdefault("midi_controllers", {}), "bend", lanes[PITCH_BEND])
-    if not lanes:
-        return
-    if not patches and not (midi_key_source and lanes.keys() <= {PITCH_BEND}):
-        raise ValueError("clip MIDI controllers require a supported instrument")
-    for patch in patches:
-        if expression and patch["kind"] not in ("sampler", "sfizz", "operator_fm", "drift", *STRIKE_CONTROLLERS):
-            continue
-        bind_controller_lanes(patch, lanes)
-
-
-def bind_controller_lanes(instrument, lanes):
-    kind = instrument["kind"]
-    if kind in ("sampler", "sfizz"):
-        controllers = instrument.setdefault("midi_controllers", {})
-        for key, points in lanes.items():
-            _append_controller_lane(controllers, SAMPLE_CONTROLLERS.get(key, key), points,
-                                    zero_at_start=kind == "sampler")
-        return
-    if "cc4" in lanes:
-        raise ValueError(f"unsupported clip MIDI CC4 for {kind}")
-    if kind not in ("operator_fm", "drift") and kind not in STRIKE_CONTROLLERS:
-        raise ValueError(f"unsupported clip MIDI controllers for {kind}")
-    controls = instrument["controls"]
-    for key, points in lanes.items():
-        _, source, drift_source = CLIP_CONTROLLERS[key]
-        if kind == "drift":
-            if drift_source is None:
-                raise ValueError("Drift clip pitch bend")
-            if drift_source not in instrument.get("controller_sources", ()):
-                continue
-            key = "driftHost" + source
-        else:
-            if kind in STRIKE_CONTROLLERS:
-                prefix, bend = key.removeprefix("opHost") + "Target", "bendRange"
-            else:
-                prefix, bend = "opMatrix" + source, "opBendRange"
-            routed = any(v for k, v in controls.items() if k.startswith(prefix))
-            if not routed and not (key == PITCH_BEND and controls.get(bend)):
-                continue
-        _append_controller_lane(instrument.setdefault("automation", {}), key, points)
 
 
 def note_expression(clip):
@@ -746,11 +682,13 @@ def parse(path, *, asset_root=None, seed=0):
                 song["main"] = item
             else:
                 song["returns"].append(item)
+            has_envelopes = any(c.find("Envelopes/Envelopes/*") is not None for c in clips)
             read_devices(track, item, path, tempo, errors, lanes, global_groove=global_groove,
                          midi_key_source=midi_key_source, asset_root=asset_root,
-                         clip_envelopes=is_midi and any(c.find("Envelopes/Envelopes/*") is not None for c in clips))
+                         clip_envelopes=is_midi and has_envelopes)
             # Saved sidechain routes identify a track number without its type.
-            effects = [fx for strip in rack_strips(item) for fx in strip["effects"]]
+            strips = list(rack_strips(item))
+            effects = [fx for strip in strips for fx in strip["effects"]]
             for source in [incoming, *(fx["sidechain"] for fx in effects if "sidechain" in fx)]:
                 if source:
                     source["track"] = audio_track_ids.get(source["track"], source["track"])
@@ -766,20 +704,23 @@ def parse(path, *, asset_root=None, seed=0):
                 continue
             include_scale = is_midi and any(
                 device["enabled"] and (device.get("use_current_scale") or "use_current_scale" in device.get("automation", {}))
-                for strip in rack_strips(item) for device in strip.get("midi", ())
+                for strip in strips for device in strip.get("midi", ())
             )
-            expression = is_midi and {p["kind"] for p in rack_instruments(rack_strips(item))} == {"sampler"}
+            kinds = {p["kind"] for p in rack_instruments(strips)}
+            targets = {}
+            if has_envelopes:
+                targets = midi_targets(track, kinds, strips) if is_midi else clip_targets(track, AUDIO_ENVELOPES)
             # Keep equal-start MIDI clips in Arrangement order.
             order = (lambda c: clips[c][0]) if is_midi else clips.__getitem__
             for clip in sorted(clips, key=order):
                 try:
                     if is_midi:
-                        add_controller_lanes(item, track, clip, midi_key_source=midi_key_source)
+                        add_controller_lanes(item, clip, targets, kinds, midi_key_source=midi_key_source)
                         clip_seed = f"{seed}:{item['id']}:{clip.get('Id')}:{clips[clip][0]}"
-                        item["notes"].extend(clip_notes(clip, include_scale=include_scale, allow_expression=expression,
-                                                       grooves=grooves, seed=clip_seed))
+                        item["notes"].extend(clip_notes(clip, include_scale=include_scale, grooves=grooves,
+                                                       allow_expression=kinds == {"sampler"}, seed=clip_seed))
                     else:
-                        append_audio_clip(item["audio_clips"], track, clip, path, tempo, *clips[clip])
+                        append_audio_clip(item["audio_clips"], clip, targets, path, tempo, *clips[clip])
                 except (ValueError, OSError) as error:
                     errors.append(_clip_error(name, clip, error))
             if is_midi:

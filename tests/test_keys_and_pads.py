@@ -6,7 +6,6 @@ import unittest
 import numpy as np
 import soundfile as sf
 
-from ableton2dawdreamer.convert import bind_controller_lanes
 from ableton2dawdreamer.instruments import ELECTRIC_KNOBS
 from ableton2dawdreamer.runtime.impulse import filter_audio, playback, strike
 from ableton2dawdreamer.runtime.render import render
@@ -83,7 +82,7 @@ class DeviceTests(unittest.TestCase):
         track["notes"] = [(69, 90, 0, 2), (69, 90, 1, 1)]
         patch = track["instrument"]
         patch["automation"].clear()
-        bind_controller_lanes(patch, {"opHostPitchBend": [[0, 1], [2, 1]]})
+        track["midi_controllers"] = {"pitch_bend": [[0, 1], [2, 1]]}
         bent = self.audio(song, 48000, tail=.1)
         for section in np.split(bent[:48000, 0], 2):
             self.assertAlmostEqual(np.argmax(abs(np.fft.rfft(section)))*2, 880, delta=2)

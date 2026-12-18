@@ -55,7 +55,7 @@ osc(i,key,t,trigger,mod) = p.oscillator(i)*(wave+p.sub(i)*sub) with {
     depth = p.OscillatorEnvAmount(i);
     sweep = ma.signum(depth)*.125*pow(576,abs(depth))*max(0,1-t/p.pitchTime(i));
     l = p.OscillatorLFOModPitch(i);
-    note = (key-60)*p.keyTrack(i)+p.pitch(i)+sweep+48*bipolar(l)*mod;
+    note = (key-60)*p.keyTrack(i)+p.pitch(i)+p.midiPressure*p.ChannelPressureTarget(i)+sweep+48*bipolar(l)*mod;
     f = min(.47*ma.SR,tuned(note));
     offset = phaseOffset(p.wave(i),note,f);
     step = min(.47,f*p.multiplier(i)/ma.SR);
@@ -107,10 +107,11 @@ layer(f,v,g,prior,u) = par(i,2,stereo(i+1)) :> _,_ with {
     semitonesFromStart = 12*log(max(1,start)/max(1,f))/log(2);
     random = ba.sAndH(trigger,no.noise);
     vib = sin(2*ma.PI*age*p.vibratoHz*vibratoError(random)) *
-        p.vibrato*rise(age,p.vibratoDelay,p.vibratoFade);
+        (p.vibrato + p.midiWheel*p.ModWheelTarget)*rise(age,p.vibratoDelay,p.vibratoFade);
     key = 69+semitones(f);
     tracking = (key+p.tune-60)/12;
     note = 69+(key-69)*p.tracking + p.tune + glide + vib +
+           p.bend +
            random*p.pitchError + ba.selectn(4,u,(0,1,-1,2))*p.spread;
     mod(i) = lfoSwitch(p.lfo(i),i,age,trigger);
     env(i) = envelope(i,g,v);

@@ -55,8 +55,8 @@ class DriftMeasurements(unittest.TestCase):
         source = FIXTURES / "instrument_probes" / f"{name} GUI Saved.als"
         tracks = parse(source)["tracks"]
         self.assertAlmostEqual(tracks[1]["instrument"]["poly_voice_depth"], .73)
-        self.assertEqual(set(tracks[-1]["instrument"]["automation"]),
-                         {"driftHostWheel", "driftHostPressure"})
+        self.assertEqual(set(tracks[-1]["midi_controllers"]),
+                         {"cc1", "channel_pressure"})
         with TemporaryDirectory() as folder:
             root = Path(folder)
             project = root / "drift"

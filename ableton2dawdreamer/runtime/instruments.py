@@ -8,7 +8,8 @@ from ctypes import c_float
 
 from . import ROOT, dsp_file, operator_source, physical, racks, voice_schedule
 from .automation import control_values
-from .midi import CLIP_CONTROLLERS, UnboundedNoteEcho
+from .midi import UnboundedNoteEcho
+from .performance import HOST_CONTROLS
 
 
 def piecewise(value, points, outputs):
@@ -142,15 +143,16 @@ def instrument_tail(device, root, lowest_pitch=0, *, notes=None, sample_rate=Non
             elif key.startswith(("keyDecay", "velDecay", "drumModAmount")) or (key.startswith("opEnv") and "Level" in key):
                 controls[key] = max(values, key=abs)
     if device["kind"] == "tension":
-        return physical.tension_tail(controls, device.get("automation", {}))
+        return physical.tension_tail(controls, lanes)
     if device["kind"] == "electric":
-        return physical.electric_tail(controls, device.get("automation", {}), lowest_pitch)
+        return physical.electric_tail(controls, lanes, lowest_pitch)
     if device["kind"] == "collision":
         return physical.collision_tail(controls)
     if device["kind"] == "operator_fm":
         matrix_time = abs(controls.get("opMatrixKeyTime", 0)) + abs(controls.get("opMatrixVelocityTime", 0))
-        for lane, (_, source, _) in CLIP_CONTROLLERS.items():
-            points = device.get("automation", {}).get(lane, ())
+        for lane in HOST_CONTROLS.values():
+            source = lane.removeprefix("midi")
+            points = lanes.get(lane, ())
             amount = controls.get(f"opMatrix{source}Time", 0)
             values = [0, *(value for _, value in points)]
             if source == "Pressure":
@@ -226,6 +228,8 @@ def instrument_tail(device, root, lowest_pitch=0, *, notes=None, sample_rate=Non
         elif effect in (2, 3, 6, 8, 9):
             duration = envelope
         duration = min(duration, envelope)
+    if "midiBend" in lanes:
+        duration *= 2 ** (controls["bendRange"] / 12)
     # A replacement trigger can wait behind the preceding hit's 1 ms fade.
     return duration / device.get("warp_speed", 1) + filter_tail + 0.001
 
@@ -432,6 +436,8 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
     if drift_mode or (kind == "drift" and device.get("mono_schedule")):
         params.pop("polyPhaseReset", None)
     if "sample" in device:
+        if "midiBend" not in device.get("automation", {}):
+            params.pop("bendRange", None)
         import numpy as np
         import soundfile as sf
 

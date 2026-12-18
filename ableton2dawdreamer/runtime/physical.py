@@ -3,10 +3,10 @@ import math
 
 from . import noise_stream, patch_source
 from .parameters import knob
-from .midi import CLIP_CONTROLLERS, PITCH_BEND
+from .performance import HOST_CONTROLS
 
-STRIKE_CONTROLLERS = {"collision": CLIP_CONTROLLERS, "electric": (PITCH_BEND,), "tension": CLIP_CONTROLLERS}
-SYNTHS = {"analog", *STRIKE_CONTROLLERS}
+STRIKE_SYNTHS = {"collision", "electric", "tension"}
+SYNTHS = {"analog", *STRIKE_SYNTHS}
 
 
 def modes(shape, quality, aspect_ratio):
@@ -55,7 +55,7 @@ def corpus_source(controls, lanes, midi):
 def instrument_source(device, rate, name):
     """Specialize the patch and connect either native MIDI or scheduled voice inputs."""
     kind = device["kind"]
-    controls = device["controls"] | dict.fromkeys(STRIKE_CONTROLLERS.get(kind, ()), 0)
+    controls = device["controls"] | dict.fromkeys(HOST_CONTROLS.values(), 0)
     lanes = device.get("automation") or ()
     glide = float(device.get("poly_glide", 0))
     extra = ()
@@ -69,7 +69,7 @@ def instrument_source(device, rate, name):
         for stage in ("oscillator", "amplifier"):
             for i in (1, 2):
                 controls[f"{stage}Enabled{i}"] = int(controls[f"{stage}{i}"] > 0)
-    program = patch_source(kind, controls, lanes, extra)
+    program = patch_source(kind, controls, lanes, (*extra, "bend = midiBend*bendRange;"))
     if device.get("explicit_voice"):
         entry = "process(f,v,g,a,prior) = synth(f,v,g,prior)" if glide else "process(f,v,g,a) = voice(f,v,g)"
         return program + entry + " : *(a),*(a);"
@@ -172,7 +172,7 @@ def tension_tail(c, lanes):
             # Modulation can reach the bottom of the cutoff range. Include
             # the slow real pole of an overdamped section as well.
             moving = any(k.startswith("filterQFactor") for k in lanes) or any(c["filterQFactor"+m+"Mod"] for m in ("Kbd", "LFO", "Env"))
-            q = 120 if moving or "opHostChannelPressure" in lanes else .1 * 1200**knob(c["filterQFactor"])
+            q = 120 if moving or "midiPressure" in lanes else .1 * 1200**knob(c["filterQFactor"])
             if mode in (1, 7):
                 q = math.sqrt(q)
             release += (24 if mode % 2 else 18) * max(5, q) / (math.pi * TENSION_FILTER_FLOOR)
@@ -186,7 +186,7 @@ def tension_tail(c, lanes):
 def electric_tail(controls, lanes, lowest_pitch):
     """Allow the slowest fork at full downward bend 20 e-folds after key-up."""
     release = 1 if "forkReleaseTime" in lanes else controls["forkReleaseTime"]
-    bend = controls["bendRange"] if PITCH_BEND in lanes else 0
+    bend = controls["bendRange"] if "midiBend" in lanes else 0
     key = lowest_pitch - bend - .6 + controls["transpose"]
     ratio = max(.125, 2**((key-60)/12))
     return .25 + 20*(32**(release-.5) / (46*ratio))

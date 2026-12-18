@@ -1,4 +1,5 @@
 """Instrument, Drum and Audio Effect Rack routing and automation."""
+from copy import deepcopy
 import json
 import math
 from pathlib import Path
@@ -36,16 +37,18 @@ def isolated_analog(**settings):
     return tree
 
 
-def render_analog(tree, note, seconds):
+def render_tree(tree, note=None, seconds=None):
     with tempfile.TemporaryDirectory() as folder:
-        path = Path(folder) / "analog.als"
+        path = Path(folder) / "rack.als"
         write_live_set(tree, path)
         song = parse(path)
-        song["tracks"][0]["notes"] = [note]
+        if note is not None:
+            song["tracks"][0]["notes"] = [note]
         output = path.with_suffix(".wav")
         for rate in (44100, 48000):
-            render(song, output, rate, frames=seconds*rate)
-            yield rate, sf.read(output)[0]
+            options = {"frames": seconds*rate} if seconds is not None else {"tail": 0}
+            render(song, output, rate, **options)
+            yield rate, sf.read(output)[0], song["tracks"][0]
 
 
 class Racks(unittest.TestCase):
@@ -95,6 +98,36 @@ class Racks(unittest.TestCase):
             lanes = mono_control_buffer(notes, 120, 48000, settings, 0)
             np.testing.assert_allclose(69+12*np.log2(lanes[0, [24000, 38400]]/440), keys, atol=.001)
 
+    def test_track_pedal_and_bend_reach_both_rack_chains(self):
+        tree = read(FIXTURES / "instrument_probes/Operator Pitch Bend.als")
+        track = tree.find(".//MidiTrack")
+        rack = read(SET).find(".//InstrumentGroupDevice")
+        synth, layer = rack.find("Branches")
+        # Keep the first chain's octave-up MIDI effect before Analog.
+        synth.find(".//MidiToAudioDeviceChain/Devices")[1:] = [
+            isolated_analog(OscillatorWaveShape=0, FilterToggle=False, LFOToggle=False).find(".//UltraAnalog")]
+        drift = read(FIXTURES / "devices/Drift.als").find(".//Drift")
+        set_value(drift, "Global_PitchBendRange", 7)
+        for edge in ("Max", "CrossfadeMax"):
+            set_value(layer, "ZoneSettings/KeyRange/" + edge, 127)
+        layer.find(".//MidiToAudioDeviceChain/Devices")[:] = [drift]
+        track.find("DeviceChain/DeviceChain/Devices")[:] = [rack]
+        track.find(".//MidiNoteEvent").set("Duration", ".75")
+        envelopes = track.find(".//MidiClip/Envelopes/Envelopes")
+        pedal = deepcopy(envelopes[0])
+        pedal.set("Id", "1")
+        set_value(pedal, "EnvelopeTarget/PointeeId", track.find(".//ControllerTargets.66").get("Id"))
+        for point, value in zip(pedal.find("Automation/Events"), (127, 127, 127, 127, 127, 0, 0, 0), strict=True):
+            point.set("Value", str(value))
+        envelopes.append(pedal)
+        for rate, audio, routed in render_tree(tree):
+            self.assertEqual(set(routed["midi_controllers"]), {"pitch_bend", "cc64"})
+            # Both notes released at beat .75, bent at 1, lifted at 2.
+            peak = abs(np.fft.rfft(audio[rate*3//5:rate*9//10, 0], n=rate))
+            for hz in (659, 988):
+                self.assertGreater(peak[hz-1:hz+2].max(), 50)
+            self.assertLess(abs(audio[rate*7//4:, 0]).max(), .001)
+
     def test_nested_operator_keeps_clip_bend(self):
         source = FIXTURES / "instrument_probes/Operator Pitch Bend.als"
         tree = read(source)
@@ -104,23 +137,16 @@ class Racks(unittest.TestCase):
             rack.find("Branches")[:] = [rack.find("Branches/InstrumentBranch")]
             rack.find(".//MidiToAudioDeviceChain/Devices")[:] = [devices[0]]
             devices[0] = rack
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "nested.als"
-            write_live_set(tree, path)
-            nested = parse(path)
-            for rate in (44100, 48000):
-                output = path.with_suffix(".wav")
-                render(nested, output, rate, tail=0)
-                reference = sf.read(FIXTURES / "audio" / str(rate) / "Operator Pitch Bend.aif")[0]
-                audio = sf.read(output)[0]
-                self.assertLess(np.linalg.norm(audio-reference)/np.linalg.norm(reference), .002)
+        for rate, audio, _ in render_tree(tree):
+            reference = sf.read(FIXTURES / "audio" / str(rate) / "Operator Pitch Bend.aif")[0]
+            self.assertLess(np.linalg.norm(audio-reference)/np.linalg.norm(reference), .002)
 
     def test_analog_retrigger_phase_and_tremolo(self):
         tree = isolated_analog(OscillatorWaveShape=0, FilterToggle=False, LFOToggle=True,
                                LFOGateReset=True, LFOSpeed=.5, AmplifierLFOAmpMod=1)
         # Complex A4 amplitude measured in Live 12.4.17, 125 ms into the note.
         expected = {44100: .02951-.04935j, 48000: -.01372-.05859j}
-        for rate, stereo in render_analog(tree, (69, 100, 12.25, 3), seconds=8):
+        for rate, stereo, _ in render_tree(tree, (69, 100, 12.25, 3), seconds=8):
             audio = stereo[:, 0]
             start = round(6.25*rate)
             carrier = 2*np.fft.rfft(audio[start:start+rate])[440]/rate
@@ -130,7 +156,7 @@ class Racks(unittest.TestCase):
     def test_analog_steep_bandpass(self):
         tree = isolated_analog(FilterType=3, FilterQFactor=.6, FilterCutoffFrequency=.5,
                                FilterEnvCutoffMod=0, FilterDrive=0)
-        for rate, audio in render_analog(tree, (36, 100, .25, 1.25), seconds=2):
+        for rate, audio, _ in render_tree(tree, (36, 100, .25, 1.25), seconds=2):
             self.assertAlmostEqual(10*math.log10(np.mean(audio**2)), -25.28, delta=.3)
 
     def test_analog_dual_path_sync_and_release(self):

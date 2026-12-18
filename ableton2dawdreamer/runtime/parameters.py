@@ -113,8 +113,8 @@ ANALOG_SCALES = {
     "oscillator": (lambda x: .01*300**knob(x), 3),
     "amplifier": (lambda x: .01*200**knob(x), 2),
     "noiseColor": (lambda x: 20*1000**x, 20000),
-    "vibrato": (lambda x: 2*x**5, 2),
-    "vibratoHz": (lambda x: .1+10*x, 10.1),
+    "vibrato": (lambda x: .0024*(2/.0024)**knob(x) if x else 0, 2),
+    "vibratoHz": (lambda x: .25+9.75*knob(x), 10),
     "pitchTime": (lambda x: .01*1024**knob(x), 10.24),
     "lfoHz": (lambda x: .05*334**knob(x), 16.7),
     **dict.fromkeys(("cutoff", "resonance", "sustain"), (knob, 1)),
@@ -125,6 +125,8 @@ ANALOG_SCALES["noiseLevel"] = ANALOG_SCALES["oscillator"]
 
 
 def patch_bounds(kind, name):
+    if name == "midiBend":
+        return -1, 1
     if kind == "analog":
         if name in ANALOG_SCALES:
             return 0, ANALOG_SCALES[name][1]
@@ -140,7 +142,7 @@ def patch_bounds(kind, name):
     magnitude = {"fine": 100, "transpose": 48, "tuning": 2}.get(name)
     if magnitude:
         return -magnitude, magnitude
-    signed = name in {"opHostPitchBend", "detune", "spin", "pan", "material", "brightness", "stretch", "pitchEnv"}
+    signed = name in {"detune", "spin", "pan", "material", "brightness", "stretch", "pitchEnv"}
     return (-1 if signed or name.endswith("Mod") else 0), 1
 
 

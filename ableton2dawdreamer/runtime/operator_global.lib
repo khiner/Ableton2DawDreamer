@@ -5,7 +5,7 @@ osc = library("operator_oscillators.lib");
 tone = nentry("opTone", 0.4920634627, 0, 1, 0.00001);
 interpolation = nentry("opInterpolation", 1, 0, 1, 1);
 antiAlias = checkbox("opAntiAlias");
-pitchBend = nentry("opHostPitchBend", 0, -1, 1, 0.000001);
+pitchBend = nentry("midiBend", 0, -1, 1, 0.000001);
 bendRange = nentry("opBendRange", 0, 0, 24, 0.00001);
 transpose = nentry("opTranspose", 0, -48, 48, 0.00001);
 pan = nentry("opPan", 0, -1, 1, 0.00001);
@@ -272,8 +272,8 @@ spread = nentry("opSpread",0,0,1,0.00001);
 // Two complete voice graphs preserve the ratios inside each FM stack.
 spreadRatio(side) = pow(2, side*spread/60);
 
-pressure = nentry("opHostChannelPressure",0,0,1,0.000001);
-wheel = nentry("opHostModWheel",0,0,1,0.000001);
+pressure = nentry("midiPressure",0,0,1,0.000001);
+wheel = nentry("midiWheel",0,0,1,0.000001);
 matrixPan(freq,gain) = panelBipolar(1,freq,gain,bipolar(wheel));
 panelBipolar(i,freq,gain,wheelSource) = panel(i,*,0,bipolar(pressure),pitchBend,wheelSource,
     bipolar(matrixKey(freq)),bipolar(matrixVelocity(gain)));

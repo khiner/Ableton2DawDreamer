@@ -38,9 +38,9 @@ Portable export writes the arrangement and asset references without copying samp
 | Racks | Instrument Rack, Drum Rack, Audio Effect Rack |
 | Audio effects | Utility, EQ Eight, EQ Three, Channel EQ, Auto Filter, Auto Pan-Tremolo, Delay, Filter Delay, Echo, Grain Delay, Chorus-Ensemble, Phaser-Flanger, Shifter, Reverb, Resonators, Corpus, Compressor, Glue Compressor, Multiband Dynamics, Gate, Limiter, Redux, Saturator, Overdrive, Pedal, Amp, Cabinet, Drum Buss, Dynamic Tube, Erosion |
 
-Device support depends on the saved controls. Turn off **Legacy Mode** in Operator and enable **Flat Response** in EQ Three. The converter supports the stock Max for Live Note Echo patch verified in Live 12.4.16, with **Sync** on or off. Turn off its MPE switch. Operator, Collision and Tension support clip pitch bend, channel pressure, and CC1 on supported routes. Drift supports clip channel pressure and CC1 on supported routes.
+Device support depends on the saved controls. Turn off **Legacy Mode** in Operator and enable **Flat Response** in EQ Three. The converter supports the stock Max for Live Note Echo patch verified in Live 12.4.16, with **Sync** on or off. Turn off its MPE switch.
 
-**Analog** models both oscillator, filter and amplifier paths, hard sync, sub-oscillators, noise, envelopes, LFOs, unison, mono note priority and glide. You can automate oscillator levels, filter controls, envelopes and free-running LFOs. Clip controllers are unsupported. Check levels on patches with strong resonance or fast pitch sweeps. Oscillator phase, formants and random modulation can differ from Live.
+**Analog** models both oscillator, filter and amplifier paths, hard sync, sub-oscillators, noise, envelopes, LFOs, unison, mono note priority and glide. You can automate oscillator levels, filter controls, envelopes and free-running LFOs. The mod wheel controls vibrato. Channel pressure supports pitch on either oscillator. Check levels on patches with strong resonance or fast pitch sweeps. Oscillator phase, formants and random modulation can differ from Live.
 
 **Collision and Corpus** share seven resonator models (Beam, Marimba, String, Membrane, Plate, Pipe and Tube). Collision combines mallet and noise excitation with two resonators in series or parallel. Corpus processes incoming audio and can follow MIDI pitch and gate. Attack and decay can differ from Live. Leave headroom when stacking resonators or playing dense chords.
 
@@ -68,7 +68,15 @@ Free-running oscillators start at their saved phase. Random shapes repeat with t
 
 To recall a saved variation, set the rack’s `variation` in `arrangement.json` to its name or one-based index. Excluded knobs keep their settings. Saved MIDI CC assignments are retained as metadata.
 
-Clip controllers pass through nested racks when every instrument in the rack supports the controller. For example, Operator and Drift can share a mod wheel envelope, but Drift does not accept pitch bend. Clear solos before converting because chain solos apply only within their rack.
+Clear solos before converting because chain solos apply only within their rack.
+
+### MIDI clip controllers
+
+Each track stores its clip envelopes once in `midi_controllers`. Nested rack chains share them and use their own bend ranges and modulation routes. Use straight segments or steps linked to the clip loop.
+
+- **Pitch bend** works with Analog, Collision, Drift, Electric, Operator, Sampler, unwarped Simpler and Tension. Simpler’s Re-Pitch markers set playback speed even during a bend.
+- **Mod wheel (CC1) and channel pressure** follow supported routes on Analog, Collision, Drift, Operator, Sampler and Tension.
+- **Sustain (CC64)** holds released keys at values 64–127 after MIDI effects. A new strike takes over the same key. A pedal still down at the end releases there. Trigger samples play through, and sfizz handles the pedal itself.
 
 ### Arrangement automation
 

@@ -83,15 +83,15 @@ def enabled_notes(clip):
                 yield pitch, note
 
 
-def clip_envelopes(track, clip, fields):
-    """Resolve clip-local envelopes against the owning sequencer's target IDs."""
-    envelopes = clip.findall("Envelopes/Envelopes/*")
-    if not envelopes:
-        return {}
-    targets = {node.get("Id"): key for path, key in fields.items()
-               if (node := track.find("DeviceChain/MainSequencer/" + path)) is not None}
+def clip_targets(track, fields):
+    """Resolve the sequencer's envelope IDs once for all clips on this track."""
+    return {node.get("Id"): key for path, key in fields.items()
+            if (node := track.find("DeviceChain/MainSequencer/" + path)) is not None}
+
+
+def clip_envelopes(clip, targets):
     lanes = {}
-    for env in envelopes:
+    for env in clip.findall("Envelopes/Envelopes/*"):
         target = value(env, "EnvelopeTarget/PointeeId")
         if target not in targets:
             raise ValueError(f"unsupported clip envelope target {target}")

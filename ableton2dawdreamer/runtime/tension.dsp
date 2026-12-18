@@ -2,7 +2,7 @@ import("keyboard.lib");
 
 seconds(x) = .005*pow(3000,knob(x));
 signedKnob(x) = ma.signum(x)*knob(abs(x));
-pressure(target) = p.opHostChannelPressure*sum(i,2,
+pressure(target) = p.midiPressure*sum(i,2,
     (p.ChannelPressureTarget(i+1)==target)*p.ChannelPressureRange(i+1));
 // Allow half a float32 step at the upper end of the 128-position dial.
 // Otherwise constant folding can drop a saved setting by one detent.
@@ -148,21 +148,20 @@ voice(f,v,g) = output <: _,_ with {
     lead = (p.vibratoFadeIn==0)*ba.sAndH(hit,tickStart(0));
     vibPhase = (age+(lead-1)/ma.SR)*vibRate;
     vibrato = p.useVibrato*fade(.05,100,p.vibratoDelay,p.vibratoFadeIn)
-        *lfoSine(vibPhase)*(vibDepth+p.opHostModWheel*p.ModWheelTarget);
+        *lfoSine(vibPhase)*(vibDepth+p.midiWheel*p.ModWheelTarget);
     // Keyboard Error detunes upward by up to 24 cents at full depth.
     scatter = .24*p.pitchError*abs(signedDraw(noteDraw));
     pitch = stretchedKey+9+p.tune+scatter;
-    bendPitch = p.opHostPitchBend*p.bendRange;
     target = pitch*started;
     moving = p.slideTime>0;
-    octaves = (select2(moving,pitch,slide(target,hit,attack*p.legato,age))+bendPitch)/12;
+    octaves = (select2(moving,pitch,slide(target,hit,attack*p.legato,age))+p.bend)/12;
     pitchRatio = octaveRatio(octaves);
     scale = octaveRatio(.1*octaves);
     bounded(r) = min(.47*ma.SR,middleC*r);
     hz = bounded(pitchRatio);
     // Keep the fixed part of the waveguide short enough for the higher
     // endpoint. The bridge supplies the remaining travel during a slide.
-    destination = select2(moving,hz,bounded(octaveRatio((target+bendPitch)/12)));
+    destination = select2(moving,hz,bounded(octaveRatio((target+p.bend)/12)));
     anchorHz = select2(moving,hz,max(destination,ba.sAndH(hit,hz)));
 
     // Map the exciter controls to ratios about the physical midpoint.

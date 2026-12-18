@@ -5,8 +5,7 @@ import math
 
 import numpy as np
 
-from . import TIME_TICKS, parameters
-from .midi import CLIP_CONTROLLERS
+from . import TIME_TICKS, parameters, performance
 from .parameters import ModulationLane
 from .racks import selector_levels
 
@@ -278,9 +277,9 @@ def filter_delay_time_curve(frames, values, positions, rate, *, sync_offset=Fals
 
 # Specialization removes disabled voices, unused modulation and MIDI-overridden tuning.
 PRUNABLE_CONTROLS = {
-    "operator_fm": CLIP_CONTROLLERS.keys() | set(parameters.OPERATOR_KNOBS.values()) | {"opLfoRate"},
-    "tension": CLIP_CONTROLLERS.keys() | set(parameters.TENSION_KNOBS.values()),
-    "collision": CLIP_CONTROLLERS.keys() | {"malletVolume", "malletStiffness", "noiseVolume", "volume1", "volume2", "level"},
+    "operator_fm": set(parameters.OPERATOR_KNOBS.values()) | {"opLfoRate"},
+    "tension": set(parameters.TENSION_KNOBS.values()),
+    "collision": {"malletVolume", "malletStiffness", "noiseVolume", "volume1", "volume2", "level"},
     "corpus": {"frequency"},
     **dict.fromkeys(("eq8", "eq8_os"), {"scale"} | {
         f"{bank}{parameter}{index}" for bank in ("", "b") for index in range(1, 9)
@@ -310,10 +309,10 @@ def _update_grid(frames, values, strides):
     return np.unique(np.concatenate(([0], frames, *ticks)))
 
 
-def controller_curve(events, slew_frames=0, *, initial=0., immediate=False):
+def controller_curve(events, slew_frames=0, *, initial=0., immediate=False, length=None):
     frames, levels = events
     if not slew_frames:
-        durations = np.diff(frames, append=frames[-1]+1)
+        durations = np.diff(frames, append=length if length is not None else frames[-1]+1)
         durations[0] += frames[0]
         return np.repeat(levels, durations)
     return _ramp_curve(frames, frames + slew_frames, levels, initial, immediate)
@@ -357,7 +356,7 @@ def chain_slew(curve, frames, rate, *, level=False):
     return delayed
 
 
-def _utility_pan(automation, frames_per_beat, processor, params):
+def _utility_pan(automation, frames_per_beat):
     """Ramp the combined left and right gains between modulation updates."""
     beats, balance = np.asarray(automation["balance"]).T
     level = automation.get("level")
@@ -373,9 +372,7 @@ def _utility_pan(automation, frames_per_beat, processor, params):
     angle = (balance+1)*(np.pi/4)
     left = np.interp(positions, frames, gain*np.cos(angle))
     right = np.interp(positions, frames, gain*np.sin(angle))
-    for key, curve in ((label, np.hypot(left, right)), ("balance", np.arctan2(right, left)*(4/np.pi)-1)):
-        if not processor.set_automation(params[key]["name"], curve.astype(np.float32)):
-            raise ValueError(f"failed to automate Utility {key}")
+    return {label: np.hypot(left, right), "balance": np.arctan2(right, left)*(4/np.pi)-1}
 
 
 MASTER_LEVEL = {"analog": "level", "electric": "volume", "tension": "bodyLevel", "collision": "level"}
@@ -408,8 +405,28 @@ def physical_master(kind, points, rate, tempo, first_note):
     return dial(gains) if kind == "tension" else np.sqrt(gains)
 
 
+def instrument_automation(kind, lanes, tempo, rate, factor):
+    """Align Faust blocks to MIDI events and knob updates before oversampling."""
+    grid = 0
+    prepared = lanes.copy()
+    for key, points in lanes.items():
+        if key in performance.ROUTES:
+            frames, values = performance.midi_controller_events(points, rate, tempo, pitch_bend=key == "midiBend")
+            slew = round(.020 * rate) if (kind, key) == ("drift", "midiPressure") else 0
+            grid = 1 if slew else math.gcd(grid, *frames)
+            prepared[key] = controller_curve((frames * factor, values), slew * factor)
+        elif (kind, key) in parameters.SAMPLED_KNOBS:
+            grid = 1  # Latch the knob on the exact note frame.
+        else:
+            grid = math.gcd(grid, 16)
+            updates = operator_updates(key, points, rate, tempo)
+            if updates is not None:
+                grid = math.gcd(grid, *updates)
+    return performance.controller_block(grid), prepared
+
+
 def automate(processor, name, kind, params, automation, *, tempo, rate, sample_rate,
-             bend=None, drift_controllers=None, first_note=0., frame_offset=0, output_offset=0, specialized=()):
+             first_note=0., frame_offset=0, output_offset=0, specialized=()):
     if not automation:
         return
     operator = kind == "operator_fm"
@@ -418,27 +435,24 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
     family = kind.removesuffix("_sidechain").removesuffix("_hq").removesuffix("_multi")
     if family == "sample_gate":
         family = "simpler"
-    modulated_pan = kind == "utility" and isinstance(automation.get("balance"), ModulationLane)
-    if modulated_pan:
-        _utility_pan(automation, 60*sample_rate/tempo, processor, params)
+
+    def bind(label, curve):
+        if not processor.set_automation(params[label]["name"], curve.astype(np.float32, copy=False)):
+            raise ValueError(f"{name}: failed to automate {label}")
+
+    if kind == "utility" and isinstance(automation.get("balance"), ModulationLane):
+        automation = automation | _utility_pan(automation, 60*sample_rate/tempo)
     for key, points in automation.items():
-        if modulated_pan and key in ("level", "balance") and isinstance(points, ModulationLane):
-            continue
         param = params.get(key)
         pan = (chain or kind == "mixer") and key in PAN_OUTPUTS
+        # MIDI, clocks and combined gains already have one sample per frame.
+        sampled = isinstance(points, np.ndarray) and points.ndim == 1
         if param is None and not pan:
-            if key in specialized or key in PRUNABLE_CONTROLS.get(kind, ()):
+            if (sampled and key in performance.ROUTES) or key in specialized or key in PRUNABLE_CONTROLS.get(kind, ()):
                 continue
             raise ValueError(f"{name}: unknown {kind} automation control {key}")
-        events = drift_controllers.get(key) if drift_controllers else None
-        pitch_bend = events is None and key == "opHostPitchBend" and bend is not None
-        if pitch_bend:
-            events = bend[0] * (sample_rate // rate), bend[1]
-        if events is not None:
-            slew = round(.020 * sample_rate) if key == "driftHostPressure" else 0
-            if not processor.set_automation(param["name"], controller_curve(events, slew)):
-                failure = "could not schedule pitch bend" if pitch_bend else f"failed to automate {key}"
-                raise ValueError(f"{name}: {failure}")
+        if sampled:
+            bind(key, points)
             continue
         beats, values = np.asarray([p[:2] for p in points], dtype=np.float64).T
         low, high = (-1, 1) if pan else (param["min"], param["max"])
@@ -450,9 +464,7 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
                 or values.min() < low or values.max() > high):
             raise ValueError(f"{name}: invalid automation for {key}")
         if MASTER_LEVEL.get(kind) == key:
-            curve = physical_master(kind, points, sample_rate, tempo, first_note)
-            if not processor.set_automation(param["name"], curve.astype(np.float32, copy=False)):
-                raise ValueError(f"{name}: failed to automate {key}")
+            bind(key, physical_master(kind, points, sample_rate, tempo, first_note))
             continue
         updates = operator_updates(key, points, rate, tempo) if operator else None
         if (kind, key) == ("redux", "hz"):
@@ -488,10 +500,7 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
         if pan:
             gains = pan_curve(key, frames, values, points, sample_rate, tempo)
             for label, lane in zip(PAN_OUTPUTS[key], gains):
-                if chain:
-                    lane = chain_slew(lane, frames, sample_rate)
-                if not processor.set_automation(params[label]["name"], lane):
-                    raise ValueError(f"{name}: failed to automate {key}")
+                bind(label, chain_slew(lane, frames, sample_rate) if chain else lane)
             continue
         positions = envelope_positions(frames, points, updates)
         oscillator_level = operator and key.startswith("opLevel")
@@ -550,10 +559,8 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
                 if boundary == frame//16*16:
                     phase[boundary:boundary+16] = frame % 16
             step_label = f"hz_step_frame_{key[3:]}" if key.startswith("hz_") else key + "_step_frame"
-            if not processor.set_automation(params[step_label]["name"], phase):
-                raise ValueError(f"{name}: failed to schedule step for {key}")
-        if not processor.set_automation(param["name"], curve.astype(np.float32, copy=False)):
-            raise ValueError(f"{name}: failed to automate {key}")
+            bind(step_label, phase)
+        bind(key, curve)
 
 
 def control_updates(lane, rate, tempo, *, stepped=False):

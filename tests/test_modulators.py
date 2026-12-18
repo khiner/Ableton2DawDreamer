@@ -211,7 +211,7 @@ class Modulators(unittest.TestCase):
         ET.SubElement(points, "FloatEvent", Time="0", Value="0")
         ET.SubElement(points, "FloatEvent", Time="1", Value="127")
         project, song = self.project(tree)
-        self.assertIn("cc11", song["tracks"][0]["expression_controls"])
+        self.assertIn("cc11", song["tracks"][0]["midi_controllers"])
         self.check_pan(project, [.55, .65, 1.6], [.109, .307, 1])
 
         # Two shorter keys retrigger while the first sustains through beat one.

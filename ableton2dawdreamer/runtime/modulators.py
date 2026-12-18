@@ -6,13 +6,13 @@ import numpy as np
 
 from . import macros, parameters, racks
 from .automation import ModulationLane, envelope_positions, send_db
-from .midi import apply_midi, PITCH_BEND
+from .midi import apply_midi
 
 
 DIVISIONS = (1/16, 1/12, 1/8, 1/6, .25, 1/3, .5, 2/3, .75, 1, 1.25, 4/3, 1.5,
              2, 3, 4, 6, 8, 12, 16, 24, 32, 64, 128)
 ENV_DIVISIONS = (1/12, 1/8, 1/6, .25, 1/3, .5, 2/3, 1, 4/3, 2, 4, 8, 12, 16, 24, 32)
-CONTROLLERS = {1: "cc1", 2: PITCH_BEND, 3: "opHostChannelPressure",
+CONTROLLERS = {1: "cc1", 2: "pitch_bend", 3: "channel_pressure",
                5: "cc11", 8: "cc74", 9: "cc64"}
 
 
@@ -465,7 +465,7 @@ def prepare(song, rate, frames, capture):
                 if source["name"] == "Envelope Follower":
                     followers[key] = source
                 else:
-                    signals[key] = _generate(source, notes.get(key), track.get("expression_controls", {}),
+                    signals[key] = _generate(source, notes.get(key), track.get("midi_controllers", {}),
                                              beats, clock, rate, None)
     pending = []
     for strip in racks.strips(*tracks):

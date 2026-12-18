@@ -12,12 +12,12 @@ import numpy as np
 import soundfile as sf
 
 from . import (ROOT, audio_clips, cabinet, dsp_file, eq8_source, impulse, instruments, macros, midi_sidechain, modulators,
-               noise_stream, operator_controllers, operator_oversample, physical, racks, sampler, sfizz, voice_schedule)
+               noise_stream, operator_oversample, performance, physical, racks, sampler, sfizz, voice_schedule)
 from . import mix_stems as stem_export
-from .parameters import EXTERNAL_BYPASS, SAMPLED_KNOBS
+from .parameters import EXTERNAL_BYPASS
 from .automation import (
     LATENCY_ALIGNED_AUTOMATION, activator_curve, automate, control_values, controller_curve, effect_automation_block,
-    mixer_controls, mixer_has_gain, operator_updates, selector_curves,
+    instrument_automation, mixer_controls, mixer_has_gain, selector_curves,
 )
 from .cli import add_render_options, load_json, render_options, render_settings
 from .midi import UnboundedNoteEcho, apply_midi
@@ -346,12 +346,12 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     music_end = arrangement_end * seconds_per_beat
     children = {}
 
-    def schedule(track, notes, echo_end):
+    def schedule(track, notes, echo_end, lanes, pedal):
         key, patch = track["id"], track["instrument"]
         if "chains" in patch:
             routed = list(racks.branches(patch, notes, tempo, arrangement_end, echo_end, rate=rate))
             children[key] = routed
-            return [part for chain, selected, _ in routed for part in schedule(chain, selected, echo_end)]
+            return [part for chain, selected, _ in routed for part in schedule(chain, selected, echo_end, lanes, pedal)]
         if "sample_layers" in patch and patch["kind"] != "sampler":
             layers = ((f"{key}-layer-{i}", layer, active) for i, layer in enumerate(patch["sample_layers"])
                       if (active := instruments.layer_notes(layer, notes)))
@@ -361,6 +361,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         for name, part, active in layers:
             if part is not patch and "automation" in patch:
                 part = dict(part, automation=patch["automation"])
+            part, active = performance.apply(part, active, lanes, pedal, per_beat)
             instruments.validate_instrument_notes(part, active, tempo)
             end = max((n[2] + n[3] for n in active), default=0) * seconds_per_beat
             parts.append((name, part, active, end))
@@ -374,20 +375,22 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         patch = track.get("instrument")
         enabled = patch is None or patch.get("enabled", True)
         post_fx = (key, "PostFxOut")
+        lanes = track.get("midi_controllers", {})
+        pedal = performance.pedal_releases(lanes.get("cc64"), rate, tempo, arrangement_end)
         notes = []
         echo_end = None
         while True:
             try:
                 if enabled or post_fx in routed_midi:
                     notes = racks.post_fx(track, track["notes"], tempo, arrangement_end, echo_end, rate=rate)
-                parts = schedule(track, notes if enabled else [], echo_end) if patch else []
+                parts = schedule(track, notes if enabled else [], echo_end, lanes, pedal) if patch else []
                 break
             except UnboundedNoteEcho as error:
                 if estimate_tail or echo_end is not None:
                     raise UnboundedNoteEcho(f"{track['name']}: {error}") from None
                 echo_end = arrangement_end + tail / seconds_per_beat if tail is not None else frames / (rate * seconds_per_beat)
         schedules[key] = parts
-        bend = track.get("midi_controllers", {}).get("bend")
+        bend = lanes.get("pitch_bend")
         if (key, "PreFxOut") in routed_midi:
             midi_taps[key, "PreFxOut"] = apply_midi(track["notes"], [], tempo), bend
         if post_fx in routed_midi:
@@ -433,32 +436,28 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         latency_bound += sum(max(0, -delay_frames(t, rate)) for t in (*tracks, *returns, main_strip))
         render_limit = (output_frames + latency_bound + 128) / rate
 
-    def instrument_source(track_name, part, release, host, nodes, sample_rate, bend=None, drift_controllers=None):
+    def instrument_source(track_name, part, release, host, nodes, sample_rate, lanes):
         key, instrument, notes, note_end = part
         kind = instrument["kind"]
         first_note = min((n[2] for n in notes), default=0.)
-        if kind in physical.STRIKE_CONTROLLERS:
+        if kind in physical.STRIKE_SYNTHS:
             notes = physical.strike_notes(notes, sample_rate, tempo, instrument)
         if kind in physical.SYNTHS and not instrument.get("mono_schedule"):
             # Never allocate more independent synth voices than note attacks.
             instrument = dict(instrument, voices=min(instrument["voices"], max(1, len(notes))))
         controls = instrument["controls"]
-        lanes = instrument.get("automation", {})
-        clock = None
         if kind == "drift" and notes and (controls.get("driftDepth") or controls.get("lfoShape") in (5, 6)):
-            clock = np.arange(math.ceil((note_end + release)*sample_rate) + 1, dtype=np.float32)/sample_rate
+            count = math.ceil((note_end + release)*sample_rate) + 1
+            lanes = lanes | {"driftClock": np.arange(count, dtype=np.float32)/sample_rate}
 
         def voice(name, **options):
             patch = dict(instrument, **options) if options else instrument
             processor = instruments.make_instrument(host, name, patch, root, sample_rate, neutral_unrouted_hosts=True)
-            if lanes or clock is not None:
+            if lanes:
                 params = {p["label"]: p for p in processor.get_parameters_description()}
                 automate(processor, track_name, kind, params, lanes,
-                         tempo=tempo, rate=rate, sample_rate=sample_rate, bend=bend,
-                         drift_controllers=drift_controllers, first_note=first_note,
+                         tempo=tempo, rate=rate, sample_rate=sample_rate, first_note=first_note,
                          specialized=controls if kind in physical.SYNTHS or kind == "operator_fm" else ())
-                if clock is not None and not processor.set_automation(params["driftClock"]["name"], clock):
-                    raise ValueError(f"{track_name}: could not schedule Drift note variation")
             return processor
 
         def connect_voice(processor, buffer=None, suffix="_controls"):
@@ -568,30 +567,14 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         end = note_end + release
         oversampled = instrument["kind"] == "operator_fm" and instrument["controls"].get("opAntiAlias")
         automation = instrument.get("automation", {})
-        pitch_lane = automation.get("opHostPitchBend")
-        device_lanes = any(not key.startswith("opHost") for key in automation)
-        if oversampled or pitch_lane is not None or device_lanes:
+        if oversampled or automation:
             factor = operator_oversample.FACTOR if oversampled else 1
-            bend = operator_controllers.bend_events(pitch_lane, rate, tempo) if pitch_lane is not None else None
-            block = operator_controllers.controller_block(bend[0]) if bend is not None else 128
-            if device_lanes:
-                block = math.gcd(block, 16)
-            drift_controllers = {}
-            for lane_name, points in automation.items():
-                updates = operator_updates(lane_name, points, rate, tempo)
-                if (instrument["kind"], lane_name) in SAMPLED_KNOBS:
-                    block = 1  # Latch the current value on the exact note frame.
-                elif updates is not None:
-                    block = math.gcd(block, *updates)
-                elif instrument["kind"] == "drift" and lane_name in ("driftHostWheel", "driftHostPressure"):
-                    events = operator_controllers.midi_controller_events(points, rate, tempo)
-                    drift_controllers[lane_name] = events
-                    block = 1 if lane_name == "driftHostPressure" else math.gcd(block, *events[0])
+            block, lanes = instrument_automation(instrument["kind"], automation, tempo, rate, factor)
             internal_rate = factor * rate
             internal = daw.RenderEngine(internal_rate, factor * block)
             internal.set_bpm(tempo)
             graph_nodes = []
-            instrument_source(track_name, part, release, internal, graph_nodes, internal_rate, bend, drift_controllers)
+            instrument_source(track_name, part, release, internal, graph_nodes, internal_rate, lanes)
             base_frames = max(1, math.ceil((note_end + release)*rate)) + 128
             if render_limit is not None:
                 base_frames = min(base_frames, math.ceil(render_limit * rate))
@@ -606,7 +589,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             if audio.shape != (2, base_frames) or not np.isfinite(audio).all():
                 raise ValueError(f"{track_name}: invalid isolated instrument audio")
             return playback(key, np.ascontiguousarray(audio, dtype=np.float32), end)
-        return Signal(instrument_source(track_name, part, release, engine, graph, rate), end)
+        return Signal(instrument_source(track_name, part, release, engine, graph, rate, automation), end)
 
     def choked(key, signal, notes, cuts):
         # Cut even a one-shot sample which ignores MIDI note-off. Open again

@@ -7,7 +7,7 @@ from unittest import mock
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from ableton2dawdreamer.convert import ConversionError, clip_controller_lanes, clip_notes, convert, parse
+from ableton2dawdreamer.convert import ConversionError, add_controller_lanes, clip_notes, convert, midi_targets, parse
 from ableton2dawdreamer.grooves import groove_pool
 from tests import FIXTURES
 from tests.live_set_xml import read as read_live_set, set_value
@@ -154,8 +154,11 @@ class ArrangementTests(unittest.TestCase):
         events.clear()
         for time, level in ((0, 0), (1, 4096), (1, -8192)):
             ET.SubElement(events, "FloatEvent", Time=str(time), Value=str(level))
-        self.assertEqual(clip_controller_lanes(track, clip)["opHostPitchBend"],
-                         [[3, .25], [3.5, .5], [3.5, 0], [4.5, .5]])
+        item = {}
+        kinds = {"operator_fm"}
+        add_controller_lanes(item, clip, midi_targets(track, kinds), kinds)
+        self.assertEqual(item["midi_controllers"]["pitch_bend"],
+                         [[0, 0], [3, 0], [3, .25], [3.5, .5], [3.5, 0], [4.5, .5]])
 
     def test_reject_invalid_detector_graph_before_publishing(self):
         fixture = FIXTURES / "sets/Compressor Track Sidechain.als"

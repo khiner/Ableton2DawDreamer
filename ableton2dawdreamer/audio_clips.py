@@ -62,10 +62,10 @@ def read_fades(clip, start, end, tempo, warped, preceding):
     return result
 
 
-def append_audio_clip(clips, track, clip, set_path, tempo, start, end):
+def append_audio_clip(clips, clip, targets, set_path, tempo, start, end):
     require(clip, {"GrooveSettings/GrooveId": -1, "IsSongTempoLeader": "false", "HiQ": "true"})
     pitch = integer(clip, "PitchCoarse", 48, low=-48) + number(clip, "PitchFine", -99, 99) / 100
-    envelopes = clip_envelopes(track, clip, AUDIO_ENVELOPES)
+    envelopes = clip_envelopes(clip, targets)
     previous = clips[-1] if clips else None
     if previous is not None:
         if start < previous["end"] - 1e-9:

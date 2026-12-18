@@ -14,9 +14,9 @@ voice(freq,gain,gate) = excite <: channel(1),channel(-1) : par(i,2,*(level(p.lev
     strength(x) = ba.db2linear(60*(model.knob(unit(x))-.504));
 
     routing(i,t) = sum(j,2,p.amount(i,j+1)*(p.target(i,j+1)==t))/5;
-    host(t) = p.opHostPitchBend*p.PitchBendAmount(1)*(p.PitchBendTarget(1)==t)/5 +
-        sum(j,2,(p.opHostModWheel*p.ModWheelAmount(j+1)*(p.ModWheelTarget(j+1)==t)
-            +p.opHostChannelPressure*p.ChannelPressureAmount(j+1)*(p.ChannelPressureTarget(j+1)==t))/5);
+    host(t) = p.midiBend*p.PitchBendAmount(1)*(p.PitchBendTarget(1)==t)/5 +
+        sum(j,2,(p.midiWheel*p.ModWheelAmount(j+1)*(p.ModWheelTarget(j+1)==t)
+            +p.midiPressure*p.ChannelPressureAmount(j+1)*(p.ChannelPressureTarget(j+1)==t))/5);
     osc(i) = unit(p.depth(i)+velocity*p.velDepth(i)+host(15+i))*
              model.lfo(p.wave(i),speed,p.phase(i)/360,t) with {
         speed = p.speed(i)*model.ratio(key*p.keyRate(i)/5+48*host(13+i));
@@ -50,7 +50,7 @@ voice(freq,gain,gate) = excite <: channel(1),channel(-1) : par(i,2,*(level(p.lev
         target = 4+5*(i-1);
         pan = signed(p.pan(i)+key*p.keyPan(i)/635+modulate(target+2));
         pitch = (p.pitchEnv(i)+velocity*p.velStartTranspose(i))*exp(0-age/(.001*pow(10000,p.pitchTime(i))));
-        tracking = key*p.tuning(i)+p.bendRange*p.opHostPitchBend;
+        tracking = key*p.tuning(i)+p.bend;
         hz = model.frequency(tracking+p.transpose(i)+.01*p.fine(i)+48*pitch+12*modulate(target));
         duration = unit(scaled(p.decay(i),p.keyDecay(i),p.velDecay(i)));
         decay = model.loss(duration*(1-(1-gate)*p.release(i)));

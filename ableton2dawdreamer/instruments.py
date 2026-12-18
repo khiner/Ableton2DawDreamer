@@ -13,6 +13,7 @@ from .live_xml import SYNC_BEATS, flag, integer, number, require, value
 from .operator_envelopes import LEVEL_STAGES, OPERATOR_SYNC_BEATS, SILENT_LEVEL, stage_controls, synced_seconds
 from .operator_global import require_modern_operator
 from .operator_oscillators import operator_polyphony, parse_operator_fm
+from .runtime.performance import DRIFT_SOURCES
 from .sample_assets import sample_file
 from . import sampler
 
@@ -140,6 +141,7 @@ def drift(d, tempo=120, automation=()):
     highpass = number(d, "Filter_HiPassFrequency", 9.99, 20480)
     wave = integer(d, "Oscillator1_Type", 6)
     controls = envelope(1)
+    controls["bendRange"] = number(d, "Global_PitchBendRange", 0, 48)
     transpose = number(d, "Global_Transpose", -48, 48)
     volume = number(d, "Global_Volume", 0)
     if {"level", "level2", "noiseLevel", "master"} & set(automation):
@@ -237,7 +239,7 @@ def drift(d, tempo=120, automation=()):
     device = dict(kind="drift", voices=voices, controls=controls)
     if poly_depth:
         device["poly_voice_depth"] = poly_depth
-    if controller_sources := sorted(modulation_sources & {5, 6}):
+    if controller_sources := sorted(modulation_sources & DRIFT_SOURCES.keys()):
         device["controller_sources"] = controller_sources
     if mode := integer(d, "Global_VoiceMode", 3):
         name, count = (("mono", 1), ("stereo", voices // 2), ("unison", voices // 4))[mode - 1]
@@ -431,7 +433,8 @@ def simpler_settings(d, tempo, automation=()):
     )
     mode = integer(d, "Globals/PlaybackMode", 2)
     slice_playback = integer(d, "SimplerSlicing/PlaybackMode", 2) if mode == 2 else None
-    controls = dict(level=10 ** (number(d, "VolumeAndPan/Volume", -120, 36) / 20),
+    controls = dict(bendRange=integer(d, "Globals/PitchBendRange", 48),
+                    level=10 ** (number(d, "VolumeAndPan/Volume", -120, 36) / 20),
                     sensitivity=number(d, "VolumeAndPan/VolumeVelScale", 0, 1))
     if "volume_db" in automation:
         controls["level"] = 1  # Layer gain remains independent of the device fader.
@@ -560,6 +563,8 @@ def sample_layer(part, set_path, tempo, shared, *, snap=False, classic=None, sli
     layer["transpose"] += shared["transpose"]
     reverse = shared.get("reverse", False)
     if flag(warp, "IsWarped"):
+        # Re-Pitch markers determine the entire playback rate, including under bend.
+        controls.pop("bendRange")
         if reverse:
             raise ValueError("Simpler Warp with Player/Reverse requires a Live-resaved Reverse Sample asset")
         if number(warp, "WarpMode") != 3:

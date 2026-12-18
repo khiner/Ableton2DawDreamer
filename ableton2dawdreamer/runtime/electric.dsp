@@ -17,7 +17,7 @@ voice(freq, gain, gate) = out <: _,_ with {
     octave = key/12 - floor(key/12);
     tuning = .12*octave*octave*octave*(1-octave);
     pitch = key + tuning + p.keyboardFineTune-.5 + .071*(1-2*p.keyboardStretch)
-            + p.opHostPitchBend*p.bendRange;
+            + p.bend;
     hz = min(.48*ma.SR,261.625565*pow(2,pitch/12));
     ratio = max(.125,hz/261.625565);
     keyboard = min(1,max(-1,key/48));

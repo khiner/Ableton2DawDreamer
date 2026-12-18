@@ -5,7 +5,8 @@ from itertools import groupby, pairwise
 
 import numpy as np
 
-from .operator_controllers import bend_events
+from .automation import controller_curve
+from .performance import midi_controller_events
 from .voice_schedule import mono_events
 
 
@@ -13,9 +14,8 @@ def tuning(kind, midi, notes, bend, rate, tempo):
     """Corpus follows held notes. Shifter glides to the most recent attack."""
     def apply_bend(pitches):
         if bend and midi["bend_range"]:
-            changes, levels = bend_events(bend, rate, tempo)
-            durations = np.diff(changes, append=len(pitches))
-            pitches[changes[0]:] += midi["bend_range"] * np.repeat(levels, durations)
+            events = midi_controller_events(bend, rate, tempo, pitch_bend=True)
+            pitches += midi["bend_range"] * controller_curve(events, length=len(pitches))
 
     last_bend = bend[-1][0] if bend else 0
     if kind == "corpus":

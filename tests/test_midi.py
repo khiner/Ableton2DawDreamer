@@ -7,6 +7,7 @@ import unittest
 from ableton2dawdreamer.convert import ConversionError, clip_notes, parse
 from ableton2dawdreamer.midi_devices import TYPES, parse_midi
 from ableton2dawdreamer.runtime.midi import apply_midi
+from ableton2dawdreamer.runtime.performance import pedal_releases, sustain
 from tests import FIXTURES
 from tests.live_set_xml import read, save
 from tests.measure_midi import midi, seeded
@@ -22,6 +23,20 @@ def probe(name, **settings):
 
 
 class MidiTests(unittest.TestCase):
+    def test_pedal_threshold_restrike_and_key_up_order(self):
+        # Live processes a key-up at beat 1 before the simultaneous pedal press.
+        points = [(0, 63/127), (1, 63/127), (1, 64/127), (3, 1), (3, 0), (4, 0), (4, 1)]
+        notes = [(60, 90, 0, 1), (64, 70, 0, 1.5, 22), (62, 80, 1, .5),
+                 (64, 80, 2, .5), (60, 90, 4, .25)]
+        for rate in (44100, 48000):
+            edges = pedal_releases(points, rate, 120, 5)
+            held = sustain(notes, edges, rate/2)
+            self.assertEqual([n[3] for n in held], [1, 2, 2, 1, 1])
+            self.assertEqual(held[1][4], 22)
+            # A descending 96 BPM sweep releases below 64, on the next MIDI update.
+            ramp = pedal_releases([(0, 0), (.4, 1), (2.842, 0)], rate, 96, 4)
+            self.assertEqual(ramp[-1], {44100: 44425, 48000: 48400}[rate])
+
     def test_live_post_fx_corpus(self):
         recordings = (
             ("Recorded 120", 11, {}),

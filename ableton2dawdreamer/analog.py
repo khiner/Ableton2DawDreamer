@@ -104,6 +104,8 @@ def analog(device, tempo):
     patch = keyboard(device, "analog")
     controls = patch["controls"]
     controls.update(
+        bendRange=12 * unit(device, "PitchBendRange"),
+        ModWheelTarget=flag(device, "VibratoToggle") * scaled(device, "VibratoModWheel", "vibrato"),
         level=scaled(device, "Volume", "level"),
         noiseLevel=flag(device, "NoiseToggle") * scaled(device, "NoiseLevel", "noiseLevel"),
         noiseColor=scaled(device, "NoiseColor", "noiseColor"), noiseBalance=unit(device, "NoiseBalance"),
@@ -111,6 +113,8 @@ def analog(device, tempo):
         vibratoHz=scaled(device, "VibratoSpeed", "vibratoHz"), vibratoError=unit(device, "VibratoError"),
         vibratoFade=scaled(device, "VibratoFadeIn", "vibratoFade"), vibratoDelay=scaled(device, "VibratoDelay", "vibratoDelay"),
     )
+    pressure = [(integer(device, f"ChannelPressureTarget{i}", 46), number(device, f"ChannelPressureAmount{i}", -1, 1))
+                for i in (1, 2)]
     for i in (1, 2):
         path = device.find(f"SignalChain{i}")
         if path is None:
@@ -122,6 +126,7 @@ def analog(device, tempo):
         sync = integer(path, "OscillatorMode", 1)
         amount = knob(path, "OscillatorSubAmount")
         settings = dict(
+            ChannelPressureTarget=12 * sum(amount for target, amount in pressure if target == (7, 27)[i-1]),
             wave=wave, multiplier=20**amount if sync and wave in (1, 2) else 1,
             pitch=12*integer(path, "OscillatorOct", 3, low=-3) + integer(path, "OscillatorSemi", 12, low=-12)
                   + 3*fine*abs(fine),

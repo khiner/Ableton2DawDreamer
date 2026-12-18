@@ -4,9 +4,9 @@ from operator import itemgetter
 from typing import NamedTuple
 
 from .parameters import envelope_value
-from .physical import STRIKE_CONTROLLERS, SYNTHS
+from .physical import STRIKE_SYNTHS, SYNTHS
 
-ALLOCATED = {"operator", "operator_fm", *STRIKE_CONTROLLERS}
+ALLOCATED = {"operator", "operator_fm", *STRIKE_SYNTHS}
 FIXED_VOICES = {"operator_fm", *SYNTHS}
 
 

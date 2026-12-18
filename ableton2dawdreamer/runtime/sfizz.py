@@ -9,7 +9,7 @@ import plistlib
 import struct
 import tempfile
 
-from .operator_controllers import controller_block, controller_points
+from .performance import controller_block, controller_points
 from .sfizz_state import MAX_COMPONENT_BYTES, RELEASE, STATE_FORMAT, parse_component, repath_component, vst3_preset
 from .sfz_files import resolve_binding, sfz_dependencies
 
@@ -60,24 +60,21 @@ def controller_events(lanes, tempo, rate):
         bend = label == "pitch_bend"
         if not bend and label not in _CONTROLLER_PREFIXES:
             raise ValueError(f"unsupported sfizz MIDI controller {label}")
-        low, steps = (-1, 8192) if bend else (0, 127)
-        if (not points or any(not math.isfinite(t) or t < 0 or not low <= v <= 1 for t, v in points)
-                or any(left[0] > right[0] for left, right in zip(points, points[1:]))):
-            raise ValueError(f"invalid sfizz MIDI controller lane {label}")
-        beats, levels = zip(*points)
-        knots = [int(round(beat * scale, 8)) for beat in beats]
-        values = {frame: round(value * steps) for frame, value in controller_points(knots, levels)}
+        # Keep the saved plug-in state until the first message. Collapse tied
+        # knots before removing repeats at MIDI wire precision.
+        samples = controller_points(points, rate, tempo, pitch_bend=bend, midi=True)
+        levels = {frame: round(value * (8192 if bend else 127)) for frame, value in samples}
         previous = None
-        for frame, level in values.items():
+        for frame, level in levels.items():
             if level == previous:
                 continue
+            previous = level
             if bend:
                 value = min(level + 8192, 16383)
                 message = bytes((0xe0, value & 127, value >> 7))
             else:
                 message = _CONTROLLER_PREFIXES[label] + bytes((level,))
             events.append((frame, message))
-            previous = level
     return sorted(events, key=lambda event: event[0])
 
 
@@ -183,7 +180,7 @@ def render_performance(daw, name, patch, root, notes, tempo, rate, seconds, sfiz
     # Keep the 512-frame Live render geometry for sampled attacks. JUCE
     # delivers VST3 controller changes at block starts, so controller-bearing
     # tracks still need blocks aligned to their event grid.
-    block = controller_block(frame for frame, _ in controllers) if controllers else 512
+    block = controller_block(math.gcd(*(frame for frame, _ in controllers))) if controllers else 512
     engine = daw.RenderEngine(rate, block)
     engine.set_bpm(tempo)
     processor = make_instrument(engine, name, patch, root, notes, tempo, rate, block, sfizz_plugin,

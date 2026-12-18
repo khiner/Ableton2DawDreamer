@@ -19,7 +19,7 @@ class GlobalEnvelopeTests(unittest.TestCase):
         track, = song["tracks"]
         track["notes"] = [(69, 100, 0, 1)]
         instrument = track["instrument"]
-        instrument.pop("automation")
+        track.pop("midi_controllers")
         instrument["controls"]["opRelease0"] = .2
         instrument["release_seconds"] = .2
         with TemporaryDirectory() as folder:

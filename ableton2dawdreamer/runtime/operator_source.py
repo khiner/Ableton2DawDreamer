@@ -8,7 +8,7 @@ PANEL_SUFFIXES = ("Volume", "Pan", "Tone", "Time")
 
 WAVEFORMS = re.compile(r"(?ms)^// BEGIN WAVEFORMS\n.*?^// END WAVEFORMS$")
 ROUTES = re.compile(r"(?ms)^// BEGIN ROUTES\n.*?^// END ROUTES$")
-CONTROL = re.compile(r'(nentry|checkbox)\("(?P<label>op[A-Za-z0-9]+)(%i)?"(?:,([^)]*))?\)')
+CONTROL = re.compile(r'(nentry|checkbox)\("(?P<label>(?:op|midi)[A-Za-z0-9]+)(%i)?"(?:,([^)]*))?\)')
 MATRIX_TARGET = re.compile(r"opMatrix\w+Dest(\d+)")
 
 
@@ -136,7 +136,7 @@ def specialize_globals(source, params, automation=(), *, neutral_unrouted_hosts=
 
     def constant(match):
         label = match["label"]
-        if label.startswith("opHost"):
+        if label.startswith("midi"):
             if not neutral_unrouted_hosts or label in automated:
                 return match[0]
             params.pop(label, None)
