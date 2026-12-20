@@ -12,7 +12,7 @@ import soundfile as sf
 from .automation import controller_curve, sample_lane, smooth_lane
 from .performance import midi_controller_events
 from .instruments import sample_envelope_scale
-from .racks import zone_gain
+from .zones import zone_gain
 from .voice_schedule import mono_events
 
 

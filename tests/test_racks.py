@@ -1,4 +1,4 @@
-"""Instrument, Drum and Audio Effect Rack routing and automation."""
+"""Rack routing and automation."""
 from copy import deepcopy
 import json
 import math
@@ -15,10 +15,11 @@ from ableton2dawdreamer.portable import encode_assets, resolve_assets
 from ableton2dawdreamer.runtime.automation import activator_curve, selector_curves
 from ableton2dawdreamer.runtime.instruments import mono_control_buffer
 from ableton2dawdreamer.runtime.macros import mapped, prepare
+from ableton2dawdreamer.runtime.midi import apply_midi
 from ableton2dawdreamer.runtime.racks import branches, selector_gain
 from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
-from tests.live_set_xml import envelope, field, rack, read, set_value, signal_set
+from tests.live_set_xml import envelope, field, rack, read, saved_device, set_value, signal_set
 from tests.test_device_routing import moved_project
 from tests.test_conversion import write_live_set
 from tests.test_render import render_cli
@@ -207,6 +208,50 @@ def make_set(group):
 
 
 class RackAutomation(unittest.TestCase):
+    def test_nested_midi_effects_and_parallel_dry_chain(self):
+        def midi_rack(*devices):
+            group = saved_device("MidiEffectGroupDevice", dict(On=True, ChainSelector=0))
+            for i, device in enumerate(devices):
+                branch = saved_device("MidiEffectBranch", {"MixerDevice/Speaker": True})
+                branch.set("Id", str(i))
+                for zone in ("ZoneSettings/KeyRange", "ZoneSettings/VelocityRange", "BranchSelectorRange"):
+                    for key in ("Min", "CrossfadeMin", "CrossfadeMax", "Max"):
+                        field(branch, zone+"/"+key, 127 if key.endswith("Max") else 0)
+                if device is not None:
+                    field(branch, "DeviceChain/MidiToMidiDeviceChain/Devices", "").append(device)
+                field(group, "Branches", "").append(branch)
+            return group
+
+        tree = read(FIXTURES / "devices/Pitch.als")
+        track = tree.find("LiveSet/Tracks/MidiTrack")
+        devices = track.find("DeviceChain/DeviceChain/Devices")
+        outer = midi_rack(midi_rack(devices[0]), None)
+        devices[0] = outer
+        wet = outer.find("Branches")[0]
+        set_value(wet, "ZoneSettings/KeyRange/CrossfadeMin", 79)
+        set_value(wet, "ZoneSettings/VelocityRange/Min", 80)
+        set_value(wet, "ZoneSettings/VelocityRange/CrossfadeMin", 80)
+        field(outer, "MacroControls.0/Manual", 0)
+        bind(outer, "ChainSelector", 0, 0, 127)
+        for key in ("CrossfadeMax", "Max"):
+            set_value(wet, "BranchSelectorRange/"+key, 63)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        project, song = moved_project(folder, tree)
+
+        def notes():
+            t = prepare(song)["tracks"][0]
+            return apply_midi(t["notes"], t["midi"], song["tempo"], include_release_velocity=True)
+
+        expected = [(81, 88, 1, .5, 127), (69, 100, 1, .5, 127), (69, 60, 3, .5, 127)]
+        self.assertEqual(notes(), expected)
+        song["tracks"][0]["midi"][0]["macros"]["1"]["value"] = 127
+        self.assertEqual(notes(), expected[1:])
+        for rate in (44100, 48000):
+            render_cli(project, folder / "out.wav", rate, "--tail", "0")
+            audio = sf.read(folder / "out.wav")[0][:, 0]
+            spectrum = abs(np.fft.rfft(audio[rate//2:3*rate//4]))
+            self.assertGreater(min(spectrum[110], spectrum[220]), 1)
+
     def test_moved_nested_macro_fans_out_and_inverts(self):
         utility = read(FIXTURES / "devices/Utility.als").find(".//StereoGain")
         inner = rack((1, [utility]))

@@ -7,7 +7,7 @@ import numpy as np
 import soundfile as sf
 
 from ableton2dawdreamer.convert import ConversionError, parse
-from ableton2dawdreamer.runtime.routing import MidiRouting
+from ableton2dawdreamer.runtime.routing import MidiRouting, routing_plan, solo_mix
 from tests import FIXTURES
 from tests.live_set_xml import clip_envelope, read, save, set_value, signal_set
 from tests.test_device_routing import moved_project
@@ -43,6 +43,22 @@ class MidiTracks(unittest.TestCase):
         save(self.tree, path)
         song = parse(path)
         return MidiRouting(song["tracks"], song["tempo"], song["end"], 48000)
+
+    def test_solo_follows_only_midi_to_and_isolates_the_sender(self):
+        self.track(1, source="Track.2/PostFxOut")
+        source = self.track(2, target=4, shift=12, voice=False)
+        self.track(3, target=4, shift=-12, voice=False)
+        sink = self.track(4)
+        for selected, keys in [(source, {81}), (sink, {57, 81})]:
+            for track in self.tracks:
+                set_value(track, "DeviceChain/Mixer/SoloSink", track is selected)
+            save(self.tree, self.root / "solo.als")
+            song = parse(self.root / "solo.als")
+            midi = MidiRouting(song["tracks"], song["tempo"], song["end"], 48000, solo=song["solo"])
+            self.assertEqual({n[0] for n in midi.post_fx("MidiTrack4")[0]}, keys)
+            muted = solo_mix(song, routing_plan(song), midi.solo)
+            self.assertIn("MidiTrack1", muted)
+            self.assertNotIn("MidiTrack4", muted)
 
     def test_moved_project_fanout_and_relay(self):
         # One source drives three equivalent voices. Read receivers first.

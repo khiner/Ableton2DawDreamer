@@ -35,7 +35,7 @@ Portable export writes the arrangement and asset references without copying samp
 | MIDI effects | Pitch, Velocity, Scale, Chord, Note Length, Random, Arpeggiator, Note Echo |
 | Modulators | LFO, Shaper, Envelope Follower, Expression Control, Envelope MIDI, Shaper MIDI |
 | Instruments | Analog, Collision, Electric, Tension, Operator, Drift, Simpler, Sampler, Drum Sampler, Impulse, [stereo sfizz VST3](#sfizz) |
-| Racks | Instrument Rack, Drum Rack, Audio Effect Rack |
+| Racks | MIDI Effect Rack, Instrument Rack, Drum Rack, Audio Effect Rack |
 | Audio effects | Utility, EQ Eight, EQ Three, Channel EQ, Auto Filter, Auto Pan-Tremolo, Delay, Filter Delay, Echo, Grain Delay, Chorus-Ensemble, Phaser-Flanger, Shifter, Reverb, Resonators, Corpus, Compressor, Glue Compressor, Multiband Dynamics, Gate, Limiter, Redux, Saturator, Overdrive, Pedal, Amp, Cabinet, Drum Buss, Dynamic Tube, Erosion |
 
 Device support depends on the saved controls. Turn off **Legacy Mode** in Operator and enable **Flat Response** in EQ Three. The converter supports the stock Max for Live Note Echo patch verified in Live 12.4.16, with **Sync** on or off. Turn off its MPE switch.
@@ -54,9 +54,11 @@ Device support depends on the saved controls. Turn off **Legacy Mode** in Operat
 
 **Audio Effect Rack** runs parallel chains on tracks, returns and Main. You can nest racks. Empty chains pass dry audio.
 
+**MIDI Effect Rack** routes each note through matching parallel chains before the instrument. Key, velocity and Chain Selector fades scale the note's velocity. Chains can contain MIDI effects or nested MIDI racks. An empty chain passes notes through. Selector, Chain Activator and rack On/Off changes apply to new notes.
+
 **Instrument Rack** supports parallel chains and key and velocity zones with fades. **Drum Rack** supports pad receive and play notes, All Notes, choke groups and internal returns. Chains can contain supported MIDI effects, an instrument or nested rack, and audio effects.
 
-You can automate chain level, pan and **Chain Activator**. In Instrument and Audio Effect Racks, the **Chain Selector** also supports automation and zone crossfades. A hard switch lets held notes and effect tails finish. Use the activator to mute a chain's output. Fast volume and pan sweeps can still differ slightly from Live.
+On chains that output audio, you can automate level, pan and **Chain Activator**. In Instrument and Audio Effect Racks, the **Chain Selector** also supports automation and zone crossfades. A hard switch lets held notes and effect tails finish. Use the activator to mute a chain's output. Fast volume and pan sweeps can still differ slightly from Live.
 
 **Modulators** can target rack macros and supported automation controls across tracks. **Remote** sets the target within its mapped range. **Mod** adds to the saved value or automation. Place Expression Control, Envelope MIDI and Shaper MIDI before the instrument. Place LFO, Shaper and Envelope Follower in the audio chain.
 
@@ -68,7 +70,7 @@ Free-running oscillators start at their saved phase. Random shapes repeat with t
 
 To recall a saved variation, set the rack’s `variation` in `arrangement.json` to its name or one-based index. Excluded knobs keep their settings. Saved MIDI CC assignments are retained as metadata.
 
-Clear solos before converting because chain solos apply only within their rack.
+Chain solos apply only within their rack.
 
 ### Clip envelopes
 
@@ -86,6 +88,7 @@ Use steps, straight lines or curves. Envelopes can follow the clip loop or run o
 
 The converter follows Track Activator switches and straight or curved envelopes for mixer level, stereo and split pan, and pre- and post-fader sends. All listed audio effects support device On/Off and parameter automation. Switches and menus change in steps.
 
+- **Crossfader** supports all seven curves, position automation and A/B assignment changes on tracks, groups and returns. Post-fader sends follow the crossfader. Pre-fader sends bypass it.
 - **EQ Eight** supports band On/Off, type, frequency, gain and Q in the active channel banks, plus Scale and output gain. Turn off Adaptive Q when automating band gain.
 - **Auto Filter** supports cutoff, resonance, drive, envelope and LFO controls. **Reverb** supports decay, pre-delay, room size and modulation. **Delay** supports free time, synced divisions and offsets.
 - All ten built-in instruments support parameter automation. For example, **Operator** can automate oscillator levels, tuning, feedback, envelope stages, filter controls, free LFO rate and Spread.
@@ -97,7 +100,7 @@ Coverage varies by patch. Keep routing, oversampling, lookahead, synth algorithm
 
 ### Sidechains and effects
 
-Compressor, Glue Compressor, Multiband Dynamics, Gate, and Auto Filter can use another audio or MIDI track’s **Post FX** or **Post Mixer** audio as a sidechain. Corpus and Shifter accept MIDI from **Pre FX** or **Post FX** on a MIDI track.
+Compressor, Glue Compressor, Multiband Dynamics, Gate, and Auto Filter can use another track's **Pre FX**, **Post FX** or **Post Mixer** audio as a sidechain. Corpus and Shifter accept MIDI from **Pre FX** or **Post FX** on a MIDI track.
 
 - **Glue Compressor** supports threshold, ratio, attack, release including Auto, range, makeup, Dry/Wet, Soft Clip, and sidechain EQ. Listen and Oversampling use their saved settings.
 - **Multiband Dynamics** supports both crossovers, above and below thresholds and ratios, per-band gain and timing, Peak/RMS detection, Soft Knee, Amount, Time, and external sidechains. Split switches, Solo and Listen use their saved settings.
@@ -112,7 +115,8 @@ Compressor, Glue Compressor, Multiband Dynamics, Gate, and Auto Filter can use a
 
 ## Prepare a Live Set
 
-- Put clips in Arrangement View, use a fixed tempo and leave crossfader assignments off. Track Delay accepts positive or negative offsets up to one second, in milliseconds or samples.
+- Put clips in Arrangement View and use a fixed tempo. Track Delay accepts positive or negative offsets up to one second, in milliseconds or samples.
+- Saved solos follow **Audio To** and **MIDI To**. Soloing a source leaves independent **Audio From** and **MIDI From** listeners silent. **Solo in Place** keeps sends from soloed tracks audible. Soloing a group or return preserves its inputs. Sidechain sources keep feeding their detectors.
 - **Frozen tracks** play Live’s saved audio, including effect tails. Freeze tracks with unsupported instruments or plug-ins and save the Set. Keep the files in `Samples/Processed/Freeze` available at conversion time. The mixer and sends remain editable. To edit the original notes or devices, unfreeze the track in Live before conversion.
 - Route tracks to Main, nested groups, another audio track’s **Track In**, or **Sends Only**. Returns can feed Main, other returns or both. Pre-fader and post-fader sends support automation. Avoid feedback loops, including self-sends.
 - For internal audio routing, set the receiving track to **Monitor In** or arm it with **Auto**. Its monitored input replaces its clips. **Audio From** can tap **Pre FX**, **Post FX** or **Post Mixer**. If you also route the source’s **Audio To** to this track, both signals add. Turn monitoring off for external inputs.

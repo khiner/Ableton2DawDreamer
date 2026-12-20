@@ -1,10 +1,11 @@
-"""Import Live's instrument and audio racks and their local return mixers."""
+"""Import Live's instrument, MIDI and audio racks and their local return mixers."""
 from .live_xml import flag, integer, number, value
 from .sample_assets import sample_file
 
 
 RACKS = {"InstrumentGroupDevice": "instrument_rack", "DrumGroupDevice": "drum_rack",
-         "AudioEffectGroupDevice": "audio_rack"}
+         "AudioEffectGroupDevice": "audio_rack", "MidiEffectGroupDevice": "midi_rack"}
+MIDI_DEVICES = "DeviceChain/MidiToMidiDeviceChain/Devices/"
 BRANCH_DEVICES = "DeviceChain/MidiToAudioDeviceChain/Devices/"
 AUDIO_DEVICES = "DeviceChain/AudioToAudioDeviceChain/Devices/"
 
@@ -18,11 +19,16 @@ def zone(branch, path):
 
 def read_rack(device, parent, lanes, read_chain, enabled):
     kind = RACKS[device.tag]
-    rack = dict(kind=kind, chains=[], returns=[])
+    midi_only = kind == "midi_rack"
+    rack = dict(type=kind, chains=[]) if midi_only else dict(kind=kind, chains=[], returns=[])
     if not enabled:
         return rack
     audio = kind == "audio_rack"
-    owner = f'{parent["id"]}-effect-{len(parent["effects"])}' if audio else parent["id"]
+    owner = parent["id"]
+    if midi_only:
+        owner += f'-midi-{len(parent["midi"])}'
+    elif audio:
+        owner += f'-effect-{len(parent["effects"])}'
     if group := lanes.groups.get(device):
         rack.update(rack_id=owner, **group)
     if kind != "drum_rack":
@@ -35,8 +41,8 @@ def read_rack(device, parent, lanes, read_chain, enabled):
             rack["selector_lane"] = selector
     branches = device.findall("Branches/*")
     returns = device.findall("ReturnBranches/*")
-    if audio and returns:
-        raise ValueError("unexpected Audio Effect Rack returns")
+    if (audio or midi_only) and returns:
+        raise ValueError("unexpected effect rack returns")
     solo = any(value(b, "SoloActivatedInSessionMixer", "false") == "true" for b in branches)
     for role, group in (("chain", branches), ("return", returns)):
         midi = role == "chain" and not audio
@@ -53,8 +59,9 @@ def read_rack(device, parent, lanes, read_chain, enabled):
                 continue
             if value(mixer, "RoutingHelper/TargetEnum", "0") != "0":
                 raise ValueError(f"{name}: unsupported rack output routing")
-            item = dict(id=f"{owner}-{role}-{i}", name=name, effects=[], level=number(mixer, "Volume", 0, 64),
-                        pan=number(mixer, "Panorama", -1, 1))
+            item = dict(id=f"{owner}-{role}-{i}", name=name, effects=[])
+            if not midi_only:
+                item.update(level=number(mixer, "Volume", 0, 64), pan=number(mixer, "Panorama", -1, 1))
             if links := lanes.links.get(mixer):
                 item["macro_links"] = links
             if muted:
@@ -68,9 +75,11 @@ def read_rack(device, parent, lanes, read_chain, enabled):
                     else:
                         item.setdefault("automation", {})[key] = points
             if midi:
-                if branch.find(BRANCH_DEVICES + "*") is None:
+                if not midi_only and branch.find(BRANCH_DEVICES + "*") is None:
                     continue
-                item.update(midi=[], sends={})
+                item["midi"] = []
+                if not midi_only:
+                    item["sends"] = {}
                 if kind == "drum_rack":
                     # Live numbers the receive menu from the top, with All Notes at zero.
                     receive = integer(branch, "BranchInfo/ReceivingNote", 128)
@@ -87,8 +96,9 @@ def read_rack(device, parent, lanes, read_chain, enabled):
                         item["sends"][f"{parent['id']}-return-{index}"] = gain
             if role == "chain" and kind != "drum_rack":
                 item["selector"] = zone(branch, "BranchSelectorRange")
-            read_chain(branch, item)
-            if not midi or "instrument" in item:
+            path = MIDI_DEVICES if midi_only else BRANCH_DEVICES if midi else AUDIO_DEVICES
+            read_chain(branch, item, path)
+            if midi_only or not midi or "instrument" in item:
                 rack[role + "s"].append(item)
     return rack
 

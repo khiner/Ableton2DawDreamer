@@ -4,7 +4,7 @@ from graphlib import CycleError, TopologicalSorter
 from typing import NamedTuple
 
 from . import racks
-from .midi import UnboundedNoteEcho, retrigger
+from .midi import UnboundedNoteEcho, post_fx, retrigger
 from .parameters import envelope_value
 from .performance import controller_points
 
@@ -27,11 +27,12 @@ def processing_order(dependencies, buses=None):
 class MidiRouting:
     """Resolve monitor inputs before synthesis. Fan-out shares each track's MIDI effects."""
 
-    def __init__(self, tracks, tempo, end, rate, limit=None):
+    def __init__(self, tracks, tempo, end, rate, limit=None, *, solo=()):
         self.tempo, self.end, self.rate, self.limit = tempo, end, rate, limit
         self.tracks = {t["id"]: t for t in tracks if "notes" in t}
         self.inputs, self.outputs = {}, {}
         self.bounded = set()
+        self.solo = set(solo)
         dependencies = {key: [s["track"] for s in t.get("midi_inputs", ())]
                         for key, t in self.tracks.items()}
         for key in processing_order(dependencies):
@@ -40,6 +41,12 @@ class MidiRouting:
             track = self.tracks[key]
             notes, lanes = track["notes"], track.get("midi_controllers", {})
             if sources := track.get("midi_inputs"):
+                # Solo follows MIDI To, but a separate MIDI From listener stays silent.
+                if self.solo and key not in self.solo:
+                    selected = [s for s in sources if s["tap"] == "TrackOut" and s["track"] in self.solo]
+                    if selected:
+                        self.solo.add(key)
+                        sources = selected
                 parts, controls = zip((notes, lanes), *(self.tap(s) for s in sources))
                 notes = sorted((n for part in parts for n in part), key=lambda n: n[2])
                 if sum(bool(part) for part in parts) > 1:
@@ -62,7 +69,7 @@ class MidiRouting:
     def post_fx(self, key):
         if key not in self.outputs:
             notes, lanes = self.inputs[key]
-            events = self.with_echo_limit(self.tracks[key], racks.post_fx, notes, self.tempo, self.end, rate=self.rate)
+            events = self.with_echo_limit(self.tracks[key], post_fx, notes, self.tempo, self.end, rate=self.rate)
             self.outputs[key] = events, lanes
         return self.outputs[key]
 
@@ -174,6 +181,8 @@ def routing_plan(song):
                 if source not in by_id:
                     raise ValueError(f'{track["name"]}: missing {label} source {source}')
                 if field == "sidechain" and track["id"] in dependencies:
+                    if source == track["id"] and effect[field]["tap"] == "PreFxOut":
+                        continue  # The strip input already exists before the first insert.
                     dependencies[track["id"]].add(source)
     plan = [(by_id[key], buses.get(key)) for key in processing_order(dependencies, buses)]
 
@@ -181,3 +190,37 @@ def routing_plan(song):
     # A fully silent Main still needs its upstream graph for diagnostic taps.
     plan.append((main, direct or [Route(t, gain=0) for t in tracks]))
     return plan
+
+
+def solo_mix(song, plan, solos):
+    """Separate bus inputs needed for processing from strips heard in the mix."""
+    if not solos:
+        return set()
+    returns = {t["id"] for t in song["returns"]}
+    channels = plan[:-1]
+    required, audible = set(solos), set(solos)
+    # A soloed return or Audio From listener needs its inputs without their dry mix.
+    for track, routes in reversed(channels):
+        key = track["id"]
+        if key in required:
+            required.update(r.track["id"] for r in routes or ())
+        if key in audible:
+            audible.update(r.track["id"] for r in routes or () if r.track.get("output") == key)
+    # Follow Audio To and sends downstream. Independent monitoring taps stay isolated.
+    for track, routes in channels:
+        key = track["id"]
+        if key in returns:
+            if song.get("solo_in_place", True) and any(r.track["id"] in audible for r in routes):
+                audible.add(key)
+        elif key in audible and track.get("output"):
+            audible.add(track["output"])
+    # Keep detector taps available, including the inputs of an inaudible group.
+    for track, routes in plan:
+        key = track["id"]
+        if track is not song["main"] and key not in required and key not in audible:
+            continue
+        allowed = required if key in required else audible
+        for i, route in enumerate(routes or ()):
+            if route.track["id"] not in allowed:
+                routes[i] = Route(route.track, route.tap, 0)
+    return {t["id"] for t, _ in channels} - audible

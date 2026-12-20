@@ -1,17 +1,18 @@
 """Walk rack mixers and route notes to instrument chains."""
 from bisect import bisect_right
-import math
 
-from .midi import apply_midi, format_notes
-from .parameters import envelope_value
+from .midi import format_notes, post_fx
+from .zones import route, selector_gain
 
 
 def strips(*tracks, audio_only=False):
     """Walk mixers in signal order. Parallel audio chains share the parent input."""
     for track in tracks:
         yield track
-        if not audio_only and (rack := track.get("instrument")) and "chains" in rack:
-            yield from strips(*rack["chains"], *rack.get("returns", ()))
+        if not audio_only:
+            for rack in [*track.get("midi", ()), track.get("instrument", {})]:
+                if "chains" in rack:
+                    yield from strips(*rack["chains"], *rack.get("returns", ()))
         for effect in track.get("effects", ()):
             if effect.get("enabled", True) and "chains" in effect:
                 yield from strips(*effect["chains"], audio_only=True)
@@ -25,62 +26,11 @@ def instruments(mixers):
             yield patch
 
 
-def post_fx(track, notes, tempo, end_beat, echo_end=None, *, rate=48000):
-    """Keep scale and release metadata until the final chain's MIDI effects."""
-    return apply_midi(notes, track["midi"], tempo, rate=rate, end_beat=end_beat,
-                      echo_end_beat=echo_end, keep_context=True)
-
-
 def instrument_notes(patch, notes):
     if "chains" in patch:
         return notes
     kind = patch["kind"]
     return format_notes(notes, include_release_velocity=kind in ("sfizz", "sampler"), include_expression=kind == "sampler")
-
-
-def zone_gain(zone, position, *, selector=False):
-    lo, left, right, hi = zone
-    if not selector and not lo <= position <= hi:
-        return 0
-    # Live includes the edge note in the fade, even at the quiet end.
-    return min(1, (position-lo+1)/(left-lo+1), (hi-position+1)/(hi-right+1))
-
-
-def selector_gain(rack, chain):
-    if "selector" not in chain or "selector_lane" in rack:
-        return 1
-    return math.prod(selector_levels(rack, chain["selector"], rack["selector"]))
-
-
-def selector_levels(rack, zone, position):
-    """Route the input over the zone. Only a fade edge also attenuates tails."""
-    if rack.get("quantize_selector"):
-        position = math.floor(position + .5)
-    lo, left, right, hi = zone
-    entry = min(1, hi + 1 - position) if lo <= position < hi + 1 else 0
-    if not entry:
-        spill = left == lo if position < lo else right == hi
-        return 0, float(spill)
-    amount = zone_gain(zone, position, selector=True)
-    return entry, math.sin(math.pi/2 * amount)
-
-
-def route(rack, chain, notes):
-    if "receive" in chain:
-        key = chain["receive"]
-        if key is None:  # All Notes passes through the original pitch.
-            return notes
-        return [(chain["play"], *note[1:]) for note in notes if note[0] == key]
-    result = []
-    lane = rack.get("selector_lane")
-    for pitch, velocity, start, *rest in notes:
-        # A hard switch only affects admission at note-on.
-        if lane and not selector_levels(rack, chain["selector"], envelope_value(lane, start))[0]:
-            continue
-        gain = zone_gain(chain["keys"], pitch) * zone_gain(chain["velocities"], velocity)
-        if gain:
-            result.append((pitch, max(1, gain * velocity), start, *rest))
-    return result
 
 
 def branches(rack, notes, tempo, end_beat, echo_end, *, rate=48000):

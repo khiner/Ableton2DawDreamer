@@ -146,7 +146,7 @@ def prepare(song):
         return [*song["tracks"], *song["returns"], song["main"]]
 
     if any("chains" in device for strip in strips()
-           for device in [strip.get("instrument", {}), *strip["effects"]]):
+           for device in [*strip.get("midi", ()), strip.get("instrument", {}), *strip["effects"]]):
         song = deepcopy(song)
         for strip in strips():
             visit(strip, {})

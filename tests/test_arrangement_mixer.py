@@ -10,7 +10,8 @@ import soundfile as sf
 
 from ableton2dawdreamer.convert import ConversionError, convert, parse
 from ableton2dawdreamer.runtime.render import render
-from tests.live_set_xml import envelope, field, save, set_value, signal_set
+from tests import FIXTURES
+from tests.live_set_xml import envelope, field, read, save, set_value, signal_set
 from tests.test_render import render_cli
 
 MIXER = "DeviceChain/Mixer/"
@@ -43,12 +44,82 @@ class ArrangementMixer(unittest.TestCase):
         render(parse(self.path), output, rate)
         return sf.read(output, dtype="float32")[0]
 
-    def automate(self, control, initial, *points):
-        event = "BoolEvent" if control == "Speaker" else "FloatEvent"
+    def automate(self, control, initial, *points, track=None):
+        track = self.source if track is None else track
+        event = {"Speaker": "BoolEvent", "CrossFadeState": "EnumEvent"}.get(control, "FloatEvent")
         path = MIXER + control
-        target = self.source.find(path + "/AutomationTarget")
-        self.source.find(path).remove(target)
-        envelope(self.source, self.source, path, target.get("Id"), event, [(-63072000, initial), *points])
+        target = track.find(path + "/AutomationTarget")
+        track.find(path).remove(target)
+        envelope(track, track, path, target.get("Id"), event, [(-63072000, initial), *points])
+
+    def test_crossfader_travel_and_assignment(self):
+        live = self.tree.find("LiveSet")
+        self.automate("CrossFade", -1, (0, -1), (.5, .5), (2, .5), track=live.find("MainTrack"))
+        self.automate("CrossFadeState", 0, (0, 0), (1, 2), (1.5, 1))
+        # Live's A and B outputs at +0.5, in saved curve order.
+        levels = [(.223238, .791321), (.278848, .846931), (.363508, .931591), (.677282, 1),
+                  (.994978, 1), (1, 1), (.141291, 1)]
+        for rate in (44100, 48000):
+            sf.write(self.wave, np.full((5*rate//4, 2), .25), rate, subtype="FLOAT")
+            for curve, (a, b) in enumerate(levels):
+                set_value(live, "CrossfadeCurve", curve)
+                audio = self.audio(rate)[:, 0]
+                np.testing.assert_allclose(4*audio[[rate//2, 3*rate//4, rate]], [a, b, 1], atol=.0001)
+                if curve == 2:
+                    self.assertAlmostEqual(4*audio[round(5*rate/24)], 2**-.5, delta=.002)
+
+    def test_solo_group_child_and_return(self):
+        set_value(self.tree.find("LiveSet"), "SoloInPlace", True)
+        group = self.bus("Group", 101)
+        ret = self.bus("Return", 102)
+        set_value(self.source, OUTPUT, "AudioOut/GroupTrack")
+        set_value(self.source, "TrackGroupId", 101)
+        holder = ET.SubElement(self.source.find(MIXER+"Sends"), "TrackSendHolder", Id="0")
+        field(holder, "Send/Manual", .5)
+        sibling = deepcopy(self.source)
+        sibling.set("Id", "103")
+        self.tracks.append(sibling)
+        sf.write(self.wave, np.full((60000, 2), .25), 48000, subtype="FLOAT")
+        for solo, level in [(group, .75), (ret, .25), (self.source, .375)]:
+            for track in self.tracks:
+                set_value(track, MIXER+"SoloSink", track is solo)
+            np.testing.assert_array_equal(self.audio(48000), level)
+        set_value(self.source, MIXER+"Speaker", False)
+        set_value(self.tree.find("LiveSet"), "SoloInPlace", False)
+        np.testing.assert_array_equal(self.audio(48000), .25)
+
+    def test_solo_distinguishes_audio_to_from_a_monitor_tap(self):
+        listener = self.bus("Audio", 101)
+        set_value(listener, MIXER+"Volume", .5)
+        sf.write(self.wave, np.full((60000, 2), .5), 48000, subtype="FLOAT")
+        for solo, target, source, level in [
+            (self.source, "Main", "Track.100/PostFxOut", .5),
+            (listener, "Main", "Track.100/PostFxOut", .25),
+            (self.source, "Track.101/TrackIn", "None", .25),
+        ]:
+            for track in self.tracks:
+                set_value(track, MIXER+"SoloSink", track is solo)
+            set_value(self.source, OUTPUT, "AudioOut/"+target)
+            set_value(listener, "DeviceChain/AudioInputRouting/Target", "AudioIn/"+source)
+            np.testing.assert_array_equal(self.audio(48000), level)
+
+    def test_solo_preserves_pre_fx_detector(self):
+        self.tree = read(FIXTURES / "sets/Arrangement Audio MIDI Holdout.als")
+        assets = FIXTURES / "sets/Arrangement Audio Assets"
+        (self.root / assets.name).symlink_to(assets.resolve(), target_is_directory=True)
+        trigger = self.tree.find("LiveSet/Tracks/AudioTrack")
+        utility = read(FIXTURES / "devices/Utility.als").find(".//StereoGain")
+        set_value(utility, "Gain", .02)
+        trigger.find("DeviceChain/DeviceChain/Devices").append(utility)
+        target = ".//Compressor2/SideChain/RoutedInput/Routable/Target"
+        ducked = self.tree.find("LiveSet/Tracks/MidiTrack")
+        for tap, solo, rms in [("PostFxOut", False, .128263), ("PreFxOut", False, .078308),
+                               ("PreFxOut", True, .078300)]:
+            set_value(ducked, MIXER+"SoloSink", solo)
+            set_value(ducked, target, "AudioIn/Track.100/"+tap)
+            for rate in (44100, 48000):
+                audio = self.audio(rate)[:5*rate//2]
+                self.assertAlmostEqual(np.sqrt(np.mean(audio**2)), rms, delta=.00001)
 
     def test_native_rate_unity_and_sum_through_nested_groups(self):
         inner = self.bus("Group", 101)

@@ -7,6 +7,7 @@ from random import Random
 
 from .midi_controls import clocked, settings_at
 from .parameters import envelope_value
+from .zones import route
 
 
 _onset = itemgetter(2)
@@ -564,6 +565,12 @@ def _note_length(notes, patch, tempo, end_beat):
     return retrigger(sorted(output, key=_onset))
 
 
+def post_fx(track, notes, tempo, end_beat, echo_end=None, *, rate=48000):
+    """Keep scale and release metadata until the final chain's MIDI effects."""
+    return apply_midi(notes, track["midi"], tempo, rate=rate, end_beat=end_beat,
+                      echo_end_beat=echo_end, keep_context=True)
+
+
 def apply_midi(notes, devices, tempo, *, rate=48000, quantize_velocity=True, include_release_velocity=False,
                end_beat=None, echo_end_beat=None, keep_context=False, include_expression=False):
     """Process one track. Round once for MIDI 1 scheduling; use raw values for Live comparisons."""
@@ -589,7 +596,14 @@ def apply_midi(notes, devices, tempo, *, rate=48000, quantize_velocity=True, inc
             for note in notes:
                 (wet if envelope_value(switches, note[2], stepped=True) else dry).append(note)
             notes = wet
-        if kind == "arpeggiator":
+        if kind == "midi_rack":
+            events = []
+            for chain in device["chains"]:
+                selected = route(device, chain, notes)
+                if selected:
+                    events.extend(post_fx(chain, selected, tempo, end_beat, echo_end_beat, rate=rate))
+            notes = retrigger(sorted(events, key=_onset)) if len(device["chains"]) > 1 else events
+        elif kind == "arpeggiator":
             notes = _arpeggiate(notes, device, tempo, end_beat, rate)
         elif kind == "note_echo":
             notes = _note_echo(notes, device, tempo, echo_end_beat)

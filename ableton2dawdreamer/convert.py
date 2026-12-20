@@ -252,7 +252,8 @@ AUTOMATION_FIELDS = {
     "Collision": physical.COLLISION,
     "TrackSendHolder": {"Send": "level"},
     "MixerDevice": {"Volume": "level", "Panorama": "pan", "Speaker": ("activator", "BoolEvent")},
-    "Mixer": {"Volume": "level", "Pan": "pan", "Speaker": ("speaker", "BoolEvent"),
+    "Mixer": {"CrossFade": "crossfade", "CrossFadeState": ("assignment", "EnumEvent"),
+              "Volume": "level", "Pan": "pan", "Speaker": ("speaker", "BoolEvent"),
               "SplitStereoPanL": "left", "SplitStereoPanR": "right"},
 }
 INSTRUMENT_FIELDS = {
@@ -341,6 +342,10 @@ def automation(track, mappings=None, clips=()):
         owner, control, expected = targets[target]
         label = f"{owner.tag}/{control}"
         points = [automation_point(event, label, expected) for event in events]
+        if control == "assignment" and any(p[1] not in (0, 1, 2) for p in points):
+            raise ValueError("invalid crossfader assignment")
+        if control == "crossfade" and any(abs(p[1]) > 1 for p in points):
+            raise ValueError("invalid crossfader position")
         if owner.tag == "FilterDelay" and control.partition("_")[0] == "milliseconds":
             for _, setting, *_ in points:
                 if not 1 <= setting <= 999:
@@ -405,15 +410,24 @@ def read_mixer(track, name, lanes):
     if mixer is None:
         raise ValueError("missing mixer")
     split = integer(mixer, "PanMode", 1)
-    if value(mixer, "CrossFadeState", "1") != "1":
-        raise ValueError("crossfader assignment")
     level = number(mixer, "Volume", 0, 64)
     item = dict(name=name, id=track.tag + track.get("Id", ""), effects=[], level=level,
                 pan=number(mixer, "Pan", -1, 1))
     if split:
         item["split_pan"] = [number(mixer, "SplitStereoPan"+side, -1, 1) for side in "LR"]
     controls = lanes.get(mixer, {}).copy()
-    if "speaker" in controls:
+    if track.tag in ("MainTrack", "MasterTrack"):
+        if "crossfade" in controls:
+            item["crossfade"] = controls.pop("crossfade")
+        elif mixer.find("CrossFade") is not None and (position := number(mixer, "CrossFade", -1, 1)):
+            item["crossfade"] = [[0, position]]
+    elif "assignment" in controls:
+        item["assignment"] = controls.pop("assignment")
+    elif value(mixer, "CrossFadeState", "1") != "1":
+        item["assignment"] = [[0, integer(mixer, "CrossFadeState", 2)]]
+    if value(mixer, "SoloSink", "false") == "true":
+        controls.pop("speaker", None)
+    elif "speaker" in controls:
         item["speaker"] = controls.pop("speaker")
     elif value(mixer, "Speaker") == "false":
         item["level"] = 0
@@ -439,8 +453,7 @@ def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, gl
     name = item["name"]
     is_midi = "midi" in item
 
-    def read_chain(branch, chain):
-        devices = racks.BRANCH_DEVICES if "midi" in chain else racks.AUDIO_DEVICES
+    def read_chain(branch, chain, devices):
         read_devices(branch, chain, path, tempo, errors, lanes, devices=devices, global_groove=global_groove,
                      asset_root=asset_root)
 
@@ -465,7 +478,10 @@ def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, gl
                 if audio == before_instrument:
                     raise ValueError(f"unsupported {device.tag} device order")
                 parsed = racks.read_rack(device, item, lanes, read_chain, enabled)
-                device_lanes = None  # The selector controls the rack's branches.
+                if device.tag == "MidiEffectGroupDevice":
+                    destination = "midi"
+                # The rack owns its selector and macro lanes.
+                device_lanes = {"active": device_lanes["active"]} if device_lanes and "active" in device_lanes else None
             elif (parsed := parse_effect(device, tempo, automation=device_lanes)) is not None:
                 if before_instrument:
                     raise ValueError("audio effect before instrument")
@@ -487,6 +503,8 @@ def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, gl
                     raise ValueError(f"unsupported {device.tag} or device order")
             if device.tag == "StereoGain" and device_lanes and "bass_mono" in device_lanes:
                 parsed["controls"]["bass_hz"] = number(device, "BassMonoFrequency", 50, 500)
+            if devices == racks.MIDI_DEVICES and destination != "midi":
+                raise ValueError("expected MIDI effects in a MIDI rack")
             if destination == "instrument":
                 item["instrument"] = parsed
             else:
@@ -503,7 +521,7 @@ def read_devices(track, item, path, tempo, errors, lanes, *, devices=DEVICES, gl
         except (KeyError, ValueError, OSError) as error:
             if enabled:
                 errors.append(f"{name}, {device.tag} [{device.get('Id')}] ({label}): {error}")
-    if is_midi and "instrument" not in item and not midi_key_source:
+    if is_midi and devices != racks.MIDI_DEVICES and "instrument" not in item and not midi_key_source:
         errors.append(f"{name}: missing supported instrument")
 
 
@@ -677,7 +695,8 @@ def parse(path, *, asset_root=None, seed=0):
             if is_midi and inputs and modes[track] == "0":
                 clips.clear()  # Only armed Auto MIDI layers the input with local clips.
             # Only a saved mute requires reading activator automation before pruning empty tracks.
-            muted = value(track, MIXER + "/Speaker", "true") == "false"
+            muted = (value(track, MIXER + "/Speaker", "true") == "false"
+                     and value(track, MIXER + "/SoloSink", "false") != "true")
             lanes = automation(track, mappings, clips) if muted else None
             if muted and "speaker" in lanes.get(track.find(MIXER), {}):
                 muted = False
@@ -791,6 +810,11 @@ def parse(path, *, asset_root=None, seed=0):
             errors.append(f"{name}: {error}")
     # Restore Live's summation and stem order after following the send graph.
     song["returns"] = [returns[key] for key in return_ids if key in returns]
+    if any(t.get("assignment") for t in [*song["tracks"], *song["returns"]]):
+        song["crossfade_curve"] = integer(live, "CrossfadeCurve", 6)
+    if solos := [t.tag + t.get("Id") for t in tracks if value(t, MIXER + "/SoloSink", "false") == "true"]:
+        song["solo"] = solos
+        song["solo_in_place"] = value(live, "SoloInPlace", "true") == "true"
     if not has_arrangement_clip:
         errors.append("no Arrangement audio or MIDI clips")
     if errors:
@@ -800,7 +824,7 @@ def parse(path, *, asset_root=None, seed=0):
             mappings.check(song)
         routing_plan(song)
         end = song["end"]
-        routing = MidiRouting(song["tracks"], tempo, end, 48000, end)
+        routing = MidiRouting(song["tracks"], tempo, end, 48000, end, solo=song.get("solo", ()))
         for item in song["tracks"]:
             instrument = item.get("instrument")
             if instrument and instrument["enabled"]:

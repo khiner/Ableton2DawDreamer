@@ -17,11 +17,11 @@ from . import mix_stems as stem_export
 from .parameters import EXTERNAL_BYPASS
 from .automation import (
     LATENCY_ALIGNED_AUTOMATION, activator_curve, automate, control_values, controller_curve, effect_automation_block,
-    instrument_automation, mixer_controls, mixer_has_gain, selector_curves,
+    crossfader, instrument_automation, mixer_controls, mixer_has_gain, selector_curves,
 )
 from .cli import add_render_options, load_json, render_options, render_settings
 from .resonators_source import tuned_source
-from .routing import MidiRouting, enabled_inserts, routing_plan
+from .routing import MidiRouting, enabled_inserts, routing_plan, solo_mix
 from .tails import effect_latency, effect_tail
 
 
@@ -236,9 +236,20 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         held_controls.append((control.processor, data))
         return control
 
-    def gate_signal(name, source, gain, stages=None, *, hold=True):
-        data = np.stack((gain, gain))
-        control = (held_control if hold else playback)(name + "-gain", data)
+    cross_controls = {}
+
+    def gate_signal(name, source, gain, stages=None, *, hold=True, side=None):
+        if hold and gain.size == 1:
+            if gain[0] == 1:
+                return source
+            return dsp(name, "send", [source], {"level": float(gain[0])}, shared=stages)
+        if side in cross_controls:
+            control = cross_controls[side]
+        else:
+            data = np.stack((gain, gain))
+            control = (held_control if hold else playback)(name + "-gain", data)
+            if side is not None:
+                cross_controls[side] = control
         return dsp(name, "activator", [source, control], {}, shared=stages,
                    dsp_source="process(l,r,a,b) = l*a,r*b;")
 
@@ -323,6 +334,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         controls = mixer_controls(track["pan"], track["level"], track.get("split_pan"))
         kind = "chain_mixer" if rack else "mixer"
         mixer = dsp(key + "-mixer", kind, [source], controls, track.get("automation"), shared=shared)
+        if assignment := track.get("assignment"):
+            side = assignment[0][1] if len(assignment) == 1 else None
+            mixer = gate_signal(key + "-crossfade", mixer, cross_gain(assignment), shared, side=side)
         taps[key, "PostFader"] = mixer
         if points := track.get("speaker"):
             mixer = activate(key, mixer, points, shared)
@@ -346,7 +360,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     limit = None
     if not estimate_tail:
         limit = arrangement_end + tail / seconds_per_beat if tail is not None else frames / per_beat
-    midi_routes = MidiRouting(tracks, tempo, arrangement_end, rate, limit)
+    midi_routes = MidiRouting(tracks, tempo, arrangement_end, rate, limit, solo=song.get("solo", ()))
     children = {}
 
     def schedule(track, notes, lanes, pedal, echo_end=None):
@@ -382,6 +396,8 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         if key not in midi_routes.bounded:
             music_end = max(music_end, max((part[3] for part in parts), default=0))
     plan = routing_plan(song)
+    muted = solo_mix(song, plan, midi_routes.solo)
+    cross_gain = crossfader(song, rate) if "crossfade_curve" in song else None
     # Start local clocks at the first scheduled input. Only Erosion restarts
     # at each gap, since a delay can still be playing the preceding clip.
     clocked = {"echo", "grain_delay", "multiband", "multiband_sc", "erosion"}
@@ -702,7 +718,10 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         stem_dir = Path(stems)
         stem_dir.mkdir(parents=True, exist_ok=True)
         for track_id, mixer in recorded.items():
-            write(stem_dir / (track_id + ".wav"), mixer.processor.get_audio(), mixer.latency)
+            samples = mixer.processor.get_audio()
+            if track_id in muted:
+                samples = np.zeros_like(samples)
+            write(stem_dir / (track_id + ".wav"), samples, mixer.latency)
     if bus_paths:
         exporter = stem_export.Attribution(track_ids, rate, host_block, tempo, frames + master.latency, effect_factory)
         parts = exporter.split(bus_paths)

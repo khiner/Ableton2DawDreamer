@@ -7,7 +7,7 @@ import numpy as np
 
 from . import TIME_TICKS, parameters, performance
 from .parameters import ModulationLane
-from .racks import selector_levels
+from .zones import selector_levels
 
 
 LATENCY_ALIGNED_AUTOMATION = parameters.EXTERNAL_BYPASS | {
@@ -94,6 +94,58 @@ def smooth_lane(curve, width):
 def send_db(travel):
     db = 40 * (travel - 1) - 200 * np.maximum(0, .405 - travel) ** 2
     return np.maximum(db, -70 + 1e-5 * travel)
+
+
+def crossfade_taper(curve):
+    """Live interpolates the two opposing gains on a 1/64 travel grid."""
+    position = np.linspace(-1, 1, 129)
+    if curve == 6:
+        db = [parameters.mixer_db(1-max(x, 0)) for x in position]
+        gain = 10**(np.array(db)/20)
+    else:
+        # Equal power, unity through center, or a narrow cut near the end.
+        if curve == 5:
+            travel = (position-.9)/.06
+        else:
+            travel, knee = ((position-.47)/.47, .5) if curve == 4 else (position/.95, .55)
+            t = np.clip((travel-knee)/(1-knee), 0, 1)
+            travel += (1-travel)*t*t*(3-2*t)
+        if curve < 3:
+            travel = (travel+1)/2
+        angle = np.pi/2 * np.clip(travel, 0, 1)
+        gain = np.cos(angle)
+        if curve < 2:
+            # Attenuate the common center of the equal-power pair.
+            gain -= (2**-.5 - .5, .125)[curve] * np.sin(2*angle)
+    gain[gain < .00031623] = 0
+    gain[-1] = 0
+    return lambda x: np.array([np.interp(side, position, gain) for side in (x, -x)])
+
+
+def crossfader(song, rate):
+    """Share the two crossfader gains across tracks, groups and returns."""
+    points = song["main"].get("crossfade", [[0, 0]])
+    taper = crossfade_taper(song["crossfade_curve"])
+    if len(points) == 1:
+        a, b = taper(np.array([points[0][1]]))
+    else:
+        beats, values = np.array([p[:2] for p in points]).T
+        frames = beats * (60 * rate / song["tempo"])
+        a, b = stereo_curve(taper, frames, values, points, rate, song["tempo"])
+
+    def gain(assignment):
+        if len(assignment) == 1:
+            return (a, np.ones(1), b)[int(assignment[0][1])]
+        width = round(rate * .002)
+        events, values = control_updates(assignment, rate, song["tempo"], stepped=True)
+        result = np.ones(max(a.size, events[-1]+width+1), dtype=np.float32)
+        for state, side in ((0, a), (2, b)):
+            active = (values == state).astype(float)
+            weight = controller_curve((events, active), width, initial=active[0], immediate=True)
+            result += np.pad(weight, (0, result.size-weight.size), mode="edge") * (
+                np.pad(side, (0, result.size-side.size), mode="edge") - 1)
+        return result
+    return gain
 
 
 def mixer_level_curve(frames, values, positions, send, smooth_rate=None, chain=False):
@@ -188,8 +240,8 @@ def mixer_controls(pan, level=1, split=None):
     return matrix
 
 
-def pan_curve(key, frames, values, points, rate, tempo):
-    """Interpolate channel gains between pan updates, including 4 ms rounded corners."""
+def stereo_curve(taper, frames, values, points, rate, tempo):
+    """Interpolate channel gains between pan or crossfader updates, including 4 ms rounded corners."""
     times, first, counts = np.unique(frames, return_index=True, return_counts=True)
     incoming, outgoing = values[first], values[first + counts - 1]
     slopes = np.r_[0, (incoming[1:] - outgoing[:-1]) / np.diff(times), 0]
@@ -226,7 +278,7 @@ def pan_curve(key, frames, values, points, rate, tempo):
     x = np.minimum(ticks / (2*half), 1)
     length = math.ceil(times[-1]) + span + 1
     gains = np.empty((2, length), dtype=np.float32)
-    gains[:, :starts[0]] = pan_gains(key, values[0])[:, None]
+    gains[:, :starts[0]] = taper(values[0])[:, None]
 
     def draw(start, stop, updates, levels):
         window = np.arange(start, stop)
@@ -236,7 +288,7 @@ def pan_curve(key, frames, values, points, rate, tempo):
     for j, (start, stop) in enumerate(pairwise(np.append(starts, length-1))):
         if not isolated[j]:
             # Closely spaced events leave no room for a full transition.
-            gains[:, start:stop+1] = pan_gains(key, sample(np.arange(start, stop+1)))
+            gains[:, start:stop+1] = taper(sample(np.arange(start, stop+1)))
             continue
         before, after = slopes[j:j+2]
         left = sample(start + (offsets[j-1] if j else 0))
@@ -260,23 +312,23 @@ def pan_curve(key, frames, values, points, rate, tempo):
 
         end = start + updates[-1]
         knots[-1] = sample(end + offsets[j])
-        corners = pan_gains(key, knots)
+        corners = taper(knots)
         if j:
             corners[:, 0] = gains[:, start]
         draw(start, end, start + updates, corners)
 
-        # Straight ramps update every 1/64 of pan travel, at least 256
+        # Straight ramps update every 1/64 of travel, at least 256
         # frames apart. The next corner can interrupt the final interval.
         if not after:
             gains[:, end:stop+1] = corners[:, -1, None]
         elif curved or not isolated[j+1]:
-            gains[:, end:stop+1] = pan_gains(key, sample(np.arange(end, stop+1) + offsets[j]))
+            gains[:, end:stop+1] = taper(sample(np.arange(end, stop+1) + offsets[j]))
         else:
             stride = max(256, int(min(length, 1 / (64 * abs(after)))))
             steps = np.arange(end, stop+1, stride)
             last = min(steps[-1] + stride, times[j+1] - offsets[j])
             steps = np.append(steps, last)
-            draw(end, stop+1, steps, pan_gains(key, knots[-1] + after*(steps-end)))
+            draw(end, stop+1, steps, taper(knots[-1] + after*(steps-end)))
     return gains
 
 
@@ -521,7 +573,7 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
                     boundary = frame // 16 * 16
                     frames[i:i+2] = np.clip(boundary, frames[max(0, i-1)], frames[min(len(frames)-1, i+2)])
         if pan:
-            gains = pan_curve(key, frames, values, points, sample_rate, tempo)
+            gains = stereo_curve(lambda x: pan_gains(key, x), frames, values, points, sample_rate, tempo)
             for label, lane in zip(PAN_OUTPUTS[key], gains):
                 bind(label, chain_slew(lane, frames, sample_rate) if chain else lane)
             continue

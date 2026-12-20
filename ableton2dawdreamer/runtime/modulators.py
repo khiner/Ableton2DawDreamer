@@ -6,8 +6,9 @@ import numpy as np
 
 from . import macros, parameters, racks
 from .automation import ModulationLane, sample_lane, send_db
-from .midi import apply_midi
+from .midi import apply_midi, post_fx
 from .routing import MidiRouting
+from .zones import route, selector_gain
 
 
 DIVISIONS = (1/16, 1/12, 1/8, 1/6, .25, 1/3, .5, 2/3, .75, 1, 1.25, 4/3, 1.5,
@@ -286,11 +287,19 @@ def _source_notes(track, notes, tempo, end, rate):
         if source["name"] in ("Expression Control", "Shaper MIDI", "Envelope MIDI"):
             yield source["id"], apply_midi(notes, track["midi"][:source["index"]], tempo, end_beat=end,
                                           echo_end_beat=end, rate=rate, quantize_velocity=False)
+    for i, device in enumerate(track.get("midi", ())):
+        if device.get("type") == "midi_rack" and device.get("enabled", True):
+            incoming = apply_midi(notes, track["midi"][:i], tempo, rate=rate, end_beat=end,
+                                  echo_end_beat=end, keep_context=True)
+            if switches := device.get("automation", {}).get("active"):
+                incoming = [n for n in incoming if parameters.envelope_value(switches, n[2], stepped=True)]
+            for chain in device["chains"]:
+                yield from _source_notes(chain, route(device, chain, incoming), tempo, end, rate)
     patch = track.get("instrument", {})
     if "chains" in patch:
-        selected = racks.post_fx(track, notes, tempo, end, end, rate=rate)
+        selected = post_fx(track, notes, tempo, end, end, rate=rate)
         for chain in patch["chains"]:
-            routed = racks.route(patch, chain, selected) if racks.selector_gain(patch, chain) else []
+            routed = route(patch, chain, selected) if selector_gain(patch, chain) else []
             yield from _source_notes(chain, routed, tempo, end, rate)
 
 
@@ -499,7 +508,7 @@ def prepare(song, rate, frames, capture):
     clock = 60/tempo
     # Max control messages are interpolated on the host's 1 ms grid.
     beats = np.arange(0, frames+int(rate*.001), int(rate*.001))/(rate*clock)
-    midi = MidiRouting(song["tracks"], tempo, end, rate, end)
+    midi = MidiRouting(song["tracks"], tempo, end, rate, end, solo=song.get("solo", ()))
     signals, followers = {}, {}
     for track in tracks:
         sources = [source for strip in racks.strips(track) for source in strip.get("modulators", ())]

@@ -13,6 +13,8 @@ MACROS = tuple(f"MacroControls.{i}" for i in range(16))
 
 def fields(tag):
     controls = {name: name for name in MACROS}
+    if tag == "MidiEffectGroupDevice":
+        controls["On"] = ("active", "BoolEvent")
     if tag != "DrumGroupDevice":
         controls["ChainSelector"] = "selector"
     return controls
@@ -55,8 +57,9 @@ def _variations(rack, knobs):
 def resolve(rack, fields, lanes):
     """Keep editable links alongside the initial expansion consumed by device parsers."""
     sources = lanes.pop(rack, {})
-    if selector := sources.pop("selector", None):
-        lanes[rack] = {"selector": selector}
+    for key in ("selector", "active"):
+        if points := sources.pop(key, None):
+            lanes.setdefault(rack, {})[key] = points
     knobs = {str(i+1): _knob(rack, i, sources.get(name), lanes.links[rack].pop(name, None))
              for i, name in enumerate(MACROS) if rack.find(name) is not None}
     if knobs:

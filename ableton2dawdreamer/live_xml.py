@@ -208,7 +208,7 @@ def midi_sidechain(dev):
 
 def sidechain_source(device):
     route = value(device, "SideChain/RoutedInput/Routable/Target")
-    source = sidechain_track(route, "AudioIn", "PostFxOut", "PostMixerOut", "TrackOut")
+    source = sidechain_track(route, "AudioIn", "PreFxOut", "PostFxOut", "PostMixerOut", "TrackOut")
     if source is None:
         raise ValueError(f"{device.tag}: unsupported sidechain input {route}")
     return source
