@@ -2,12 +2,33 @@
 
 import math
 
-from .live_xml import flag, integer, number, require
+from .live_xml import ArrangementClip, flag, integer, number, require
 from .runtime import TIME_TICKS
 from .sample_assets import sample_file
 
 
 AUDIO_ENVELOPES = {"VolumeModulationTarget": "gain", "TranspositionModulationTarget": "pitch"}
+
+
+def freeze_clips(events, path, tempo):
+    """Live splits a post-insert recording at clip boundaries and effect tails."""
+    clips = []
+    for event in sorted(map(ArrangementClip, events), key=lambda e: e.bounds):
+        append_audio_clip(clips, event, {}, path, tempo)
+    if not clips:
+        raise ValueError("missing Arrangement freeze audio")
+    # At the recorded tempo these markers are a change of origin. Read the
+    # recording directly, preserving fractional frame offsets across splits.
+    for clip in clips:
+        markers = clip.get("warp_markers")
+        if not markers or clip["loop"] or clip.get("transpose"):
+            continue
+        beat, seconds = markers[0]
+        if all(abs((b - beat) * 60 / tempo - (s - seconds)) < 1e-9 for b, s in markers[1:]):
+            for key in ("offset", "loop_start", "loop_end"):
+                clip[key] = seconds + (clip[key] - beat) * 60 / tempo
+            del clip["warp_markers"]
+    return clips
 
 
 def warp_markers(clip):

@@ -7,6 +7,7 @@ import numpy as np
 from . import macros, parameters, racks
 from .automation import ModulationLane, sample_lane, send_db
 from .midi import apply_midi
+from .routing import MidiRouting
 
 
 DIVISIONS = (1/16, 1/12, 1/8, 1/6, .25, 1/3, .5, 2/3, .75, 1, 1.25, 4/3, 1.5,
@@ -230,6 +231,7 @@ def _expression(c, slot, notes, controllers, beats, clock, rng):
     if source in CONTROLLERS:
         points = controllers.get(CONTROLLERS[source], [[0, 0]])
         x = sample_lane(points, beats)
+        x[beats < points[0][0]] = 0
         if source == 2:
             x = .5*(1+x)
     else:
@@ -497,12 +499,14 @@ def prepare(song, rate, frames, capture):
     clock = 60/tempo
     # Max control messages are interpolated on the host's 1 ms grid.
     beats = np.arange(0, frames+int(rate*.001), int(rate*.001))/(rate*clock)
+    midi = MidiRouting(song["tracks"], tempo, end, rate, end)
     signals, followers = {}, {}
     for track in tracks:
         sources = [source for strip in racks.strips(track) for source in strip.get("modulators", ())]
         if not sources:
             continue
-        notes = dict(_source_notes(track, track.get("notes", []), tempo, end, rate))
+        incoming, controllers = midi.inputs.get(track["id"], ([], {}))
+        notes = dict(_source_notes(track, incoming, tempo, end, rate))
         for source in sources:
             key = source["id"]
             for label, points in source.get("automation", {}).items():
@@ -510,8 +514,7 @@ def prepare(song, rate, frames, capture):
             if source["name"] == "Envelope Follower":
                 followers[key] = source
             else:
-                signals[key] = _generate(source, notes.get(key), track.get("midi_controllers", {}),
-                                         beats, clock, rate, None)
+                signals[key] = _generate(source, notes.get(key), controllers, beats, clock, rate, None)
     pending = []
     for strip in racks.strips(*tracks):
         for key, link, lanes, label in _targets(strip):

@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
-from collections import defaultdict
+from collections import defaultdict, deque
 from itertools import count
 import gzip
 import hashlib
@@ -18,17 +18,17 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from . import analog, instruments, macros, midi_devices, modulators, physical, racks, resonators, sampler, tension
-from .runtime.racks import instruments as rack_instruments, post_fx, strips as rack_strips
-from .audio_clips import AUDIO_ENVELOPES, append_audio_clip
+from .runtime.racks import instruments as rack_instruments, strips as rack_strips
+from .audio_clips import AUDIO_ENVELOPES, append_audio_clip, freeze_clips
 from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, automation_fields as effect_fields, parse_effect
 from .fx_delaylimit import delay_automation
 from .grooves import groove_pool
 from .live_xml import (ArrangementClip, automation_point, clip_targets, enabled_notes, fixed_tempo, integer,
                        midi_sidechain, number, sidechain_track, value)
 from .runtime.instruments import validate_instrument_notes
-from .runtime.midi import UnboundedNoteEcho, retrigger
+from .runtime.midi import retrigger
 from .runtime.parameters import EXTERNAL_BYPASS, OPERATOR_KNOBS, TENSION_KNOBS, clip_points, clip_segments
-from .runtime.routing import routing_plan
+from .runtime.routing import MidiRouting, routing_plan
 from .instruments import ELECTRIC_KNOBS, parse_instrument
 from .operator_oscillators import parse_operator_fm
 from .midi_devices import CLIP_SCALES, is_stock_note_echo, parse_midi
@@ -73,7 +73,7 @@ def bind_resonator_scales(effects, live, clips):
                 effect.setdefault("automation", {})[control] = points
 
 
-def midi_targets(track, kinds, strips=()):
+def midi_targets(track, kinds, strips=(), *, routed=False):
     # Slots 0 and 1 are pitch bend and pressure. CCn is slot n + 2.
     ccs = {1, 64}
     if "sampler" in kinds:
@@ -81,7 +81,7 @@ def midi_targets(track, kinds, strips=()):
     if any(mod["name"] == "Expression Control" for strip in strips for mod in strip.get("modulators", ())):
         ccs.update((11, 74))
     slots = {0: "pitch_bend", 1: "channel_pressure"}
-    slots.update((cc + 2, f"cc{cc}") for cc in (range(120) if "sfizz" in kinds else ccs))
+    slots.update((cc + 2, f"cc{cc}") for cc in (range(120) if routed or "sfizz" in kinds else ccs))
     return clip_targets(track, {f"MidiControllers/ControllerTargets.{i}": key for i, key in slots.items()})
 
 
@@ -93,10 +93,12 @@ def add_controller_lanes(item, clip, lanes, kinds, *, midi_key_source=False):
         raise ValueError("sfizz clip MIDI bank and program changes are unsupported")
     if not lanes:
         return
-    if not kinds and not (midi_key_source and lanes.keys() <= {"pitch_bend"}):
+    if not kinds and not midi_key_source:
         raise ValueError("clip MIDI controllers require a supported instrument")
     controllers = item.setdefault("midi_controllers", {})
     start = clip.bounds[0]
+    # A fabricated zero can overwrite another sender or a plug-in's initial state.
+    initialize = start and not (sfizz or midi_key_source or item.get("midi_inputs"))
     for label, lane in lanes.items():
         low, high, scale = (-8192, 8191, 8192) if label == "pitch_bend" else (0, 127, 127)
         events = []
@@ -104,7 +106,7 @@ def add_controller_lanes(item, clip, lanes, kinds, *, midi_key_source=False):
             if not low <= v <= high:
                 raise ValueError(f"invalid clip envelope point for {label}")
             events.append([beat, v / scale, *curve])
-        points = controllers.setdefault(label, [] if sfizz or not start else [[0, 0]])
+        points = controllers.setdefault(label, [[0, 0]] if initialize else [])
         if points and start < points[-1][0]:
             raise ValueError("overlapping controller clips")
         if points and start > points[-1][0]:
@@ -274,8 +276,16 @@ def automation_fields(device):
     return AUTOMATION_FIELDS.get(device.tag, {})
 
 
+def frozen(track):
+    return value(track, "Freeze", "false") == "true"
+
+
+def active_devices(track):
+    return () if frozen(track) else track.findall(DEVICES + "*")
+
+
 def device_owners(track):
-    for device in track.findall(DEVICES + "*"):
+    for device in active_devices(track):
         yield device
         if device.tag in racks.RACKS:
             yield from device.iterfind(".//Devices/*")
@@ -305,11 +315,15 @@ def automation(track, mappings=None, clips=()):
             target = parameter.find("AutomationTarget")
             if target is not None:
                 targets[target.get("Id")] = fields[parameter]
+    # A freeze prints the device chain. Only mixer automation remains live.
+    mixer_targets = {n.get("Id") for n in track.iterfind(MIXER + "//AutomationTarget")} if frozen(track) else None
     for envelope in track.findall("AutomationEnvelopes/Envelopes/AutomationEnvelope"):
         events = envelope.findall("Automation/Events/*")
         if not any(float(event.attrib["Time"]) >= 0 for event in events):
             continue
         target = value(envelope, "EnvelopeTarget/PointeeId")
+        if mixer_targets is not None and target not in mixer_targets:
+            continue
         if target not in targets:
             # Look up the XML path only on failure. Target IDs alone are opaque in Live.
             node = next((n for n in track.iter("AutomationTarget") if n.get("Id") == target), None)
@@ -343,7 +357,7 @@ def automation(track, mappings=None, clips=()):
     # Device controls must be marked dynamic before parsing the rack and voices.
     # Sequencer targets depend on those voices, so resolve the remainder afterwards.
     mappings.bind(fields, lanes, clips)
-    for device in track.findall(DEVICES + "*"):
+    for device in active_devices(track):
         if device.tag in racks.RACKS:
             macros.resolve(device, fields, lanes)
     for device, controls in lanes.items():
@@ -352,17 +366,15 @@ def automation(track, mappings=None, clips=()):
     return lanes
 
 
-def read_sends(track, returns, lanes, pre, item, errors):
+def read_sends(track, return_ids, lanes, pre, item):
     """Read each return slot once, including its optional gain envelope."""
-    active = set()
+    active = []
     seen = set()
     for holder in track.findall(SEND_HOLDERS):
         slot = int(holder.attrib["Id"])
-        if not 0 <= slot < len(returns):
+        if not 0 <= slot < len(return_ids):
             raise ValueError(f"unknown return slot {slot}")
-        ret = returns[slot]
-        return_id = ret.attrib["Id"]
-        key = "ReturnTrack" + return_id
+        key = return_ids[slot]
         if key in seen:
             raise ValueError(f"duplicate send slot {slot}")
         seen.add(key)
@@ -384,9 +396,7 @@ def read_sends(track, returns, lanes, pre, item, errors):
             item["sends"][key] = gain
         if str(slot) in pre:
             item.setdefault("pre_sends", []).append(key)
-        if track.tag == "ReturnTrack":
-            errors.append(f"{item['name']}: unsupported send to {value(ret, 'Name/EffectiveName')}")
-        active.add(return_id)
+        active.append(key)
     return active
 
 
@@ -395,8 +405,6 @@ def read_mixer(track, name, lanes):
     if mixer is None:
         raise ValueError("missing mixer")
     split = integer(mixer, "PanMode", 1)
-    if value(track, "Freeze", "false") == "true":
-        raise ValueError("frozen track")
     if value(mixer, "CrossFadeState", "1") != "1":
         raise ValueError("crossfader assignment")
     level = number(mixer, "Volume", 0, 64)
@@ -539,10 +547,50 @@ def output_target(track):
     raise ValueError(f"output routing {route}")
 
 
-def monitoring(track):
-    mode = value(track, "DeviceChain/MainSequencer/MonitoringEnum", "1")
-    armed = value(track, "DeviceChain/MainSequencer/Recorder/IsArmed", "false") == "true"
-    return mode == "0" or (mode == "1" and armed)
+def monitor_mode(track):
+    if track.tag in ("AudioTrack", "MidiTrack") and not frozen(track):
+        mode = value(track, "DeviceChain/MainSequencer/MonitoringEnum", "1")
+        armed = value(track, "DeviceChain/MainSequencer/Recorder/IsArmed", "false") == "true"
+        if mode == "0" or mode == "1" and armed:
+            return mode
+
+
+def track_inputs(tracks, detector_ids):
+    """Resolve MIDI To and monitored inputs in source order before pruning silent tracks."""
+    targets = {f"MidiOut/Track.{t.get('Id')}/TrackIn": t for t in tracks if t.tag == "MidiTrack"}
+    modes = {t: monitor_mode(t) for t in tracks}
+    inputs, unsupported, senders = defaultdict(list), {}, set()
+    taps = {"Midi": ("PreFxOut", "PostFxOut"), "Audio": ("PreFxOut", "PostFxOut", "TrackOut", "PostMixerOut")}
+    for track, mode in modes.items():
+        if mode is not None:
+            kind = track.tag.removesuffix("Track")
+            route = value(track, f"DeviceChain/{kind}InputRouting/Target", kind + "In/None")
+            # Keep the referenced strip even if this receiver is muted and its tap unused.
+            if kind == "Audio" and route.startswith("AudioIn/Track."):
+                detector_ids.add(route.split("/")[1].removeprefix("Track."))
+            if source := sidechain_track(route, kind + "In", *taps[kind]):
+                inputs[track].append(source)
+                if kind == "Midi":
+                    senders.add(source["track"])
+            elif route != kind + "In/None":
+                unsupported[track] = route
+        if track.tag != "MidiTrack":
+            continue
+        route = value(track, "DeviceChain/MidiOutputRouting/Target", "")
+        if route.startswith("MidiOut/Track."):
+            if route not in targets:
+                name = value(track, "Name/EffectiveName", track.get("Id"))
+                raise ConversionError(f"{name}: unsupported MIDI output {route}")
+            key = "MidiTrack" + track.get("Id")
+            senders.add(key)
+            receiver = targets[route]
+            if modes[receiver] is not None:
+                inputs[receiver].append({"track": key, "tap": "TrackOut"})
+    # MIDI To also works with the receiver set to All Ins.
+    for receiver in inputs:
+        if unsupported.get(receiver) == "MidiIn/External.All/-1":
+            del unsupported[receiver]
+    return modes, inputs, unsupported, senders
 
 
 def parse(path, *, asset_root=None, seed=0):
@@ -578,34 +626,39 @@ def parse(path, *, asset_root=None, seed=0):
         if tap := modulator.get("sidechain"):
             detector_ids.add(tap["track"].removeprefix("MidiTrack"))
             tap["track"] = audio_track_ids.get(tap["track"], tap["track"])
+    modes, sources, unsupported, midi_senders = track_inputs(tracks, detector_ids)
     destinations = set()
-    collect_sidechains(main, detector_ids, midi_key_sources)
-    for track in tracks:
+    for track in [*tracks, main]:
         collect_sidechains(track, detector_ids, midi_key_sources)
         target = value(track, "DeviceChain/AudioOutputRouting/Target", "")
-        if target.startswith("AudioOut/Track."):
-            destinations.add(target.split("/")[1].partition(".")[2])
-        if track.tag == "AudioTrack" and monitoring(track):
-            source = value(track, "DeviceChain/AudioInputRouting/Target", "")
-            if source.startswith("AudioIn/Track."):
-                detector_ids.add(source.split("/")[1].partition(".")[2])
-    returns = [t for t in tracks if t.tag == "ReturnTrack"]
-    song = {"tempo": tempo, "end": 0, "tracks": [], "returns": []}
+        if track is not main and target.startswith("AudioOut/Track."):
+            destinations.add(target.split("/")[1].removeprefix("Track."))
+    unvisited = {"ReturnTrack" + t.attrib["Id"]: t for t in tracks if t.tag == "ReturnTrack"}
+    return_ids = list(unvisited)
+    song = {"tempo": tempo, "end": 0, "tracks": []}
+    returns = {}
     tuning_system = live.find("TuningSystems/TuningSystem")
     tuning = None
     errors = []
-    active_returns = set()
     if len(track_names) != len(tracks):
         errors.append("duplicate track ID")
     has_arrangement_clip = False
     pre = {elem.get("Id") for elem in live.findall("SendsPre/*") if elem.get("Value") == "true"}
-    for track in [*(t for t in tracks if t.tag != "ReturnTrack"), *returns, main]:
+    # Enqueue reachable returns once, even when a send points to an earlier slot.
+    pending = deque(t for t in [*tracks, main] if t.tag != "ReturnTrack")
+    while pending:
+        track = pending.popleft()
         name = value(track, "Name/EffectiveName", track.tag)
         kind = {"MidiTrack": "Midi", "AudioTrack": "Audio"}.get(track.tag)
         is_midi = kind == "Midi"
+        is_frozen = frozen(track)
         try:
             events = track.findall("DeviceChain/MainSequencer/*/ArrangerAutomation/Events/*") if kind else ()
-            has_arrangement_clip |= bool(events)
+            recordings = []
+            if is_frozen:
+                freeze_path = "DeviceChain/FreezeSequencer/Sample/ArrangerAutomation/Events/AudioClip"
+                recordings = [c for c in track.iterfind(freeze_path) if value(c, "Disabled", "false") != "true"]
+            has_arrangement_clip |= bool(events or recordings)
             clips = []
             for clip in events:
                 try:
@@ -620,37 +673,35 @@ def parse(path, *, asset_root=None, seed=0):
                     clips.append(event)
             # Equal-start MIDI clips retain their original Arrangement order.
             clips.sort(key=lambda c: c.bounds[0] if is_midi else c.bounds)
+            inputs = sources.get(track)
+            if is_midi and inputs and modes[track] == "0":
+                clips.clear()  # Only armed Auto MIDI layers the input with local clips.
             # Only a saved mute requires reading activator automation before pruning empty tracks.
             muted = value(track, MIXER + "/Speaker", "true") == "false"
             lanes = automation(track, mappings, clips) if muted else None
             if muted and "speaker" in lanes.get(track.find(MIXER), {}):
                 muted = False
             detector_source = track.get("Id") in detector_ids
-            midi_key_source = track.tag + track.get("Id", "") in midi_key_sources
+            key = track.tag + track.get("Id", "")
+            sender = key in midi_senders
+            midi_key_source = sender or key in midi_key_sources
             audible = not muted or detector_source
-            bus = track.tag == "GroupTrack"
-            incoming = None
             receiving = track.get("Id") in destinations
-            if kind and (audible or receiving):
-                no_input = kind + "In/None"
-                route = value(track, f"DeviceChain/{kind}InputRouting/Target", no_input)
-                listening = monitoring(track)
-                if listening and route != no_input:
-                    incoming = sidechain_track(route, "AudioIn", "PreFxOut", "PostFxOut", "TrackOut", "PostMixerOut")
-                    if is_midi or incoming is None:
-                        source = route.removeprefix(kind + "In/Track.").split("/")[0]
-                        origin = f" from {track_names[source]}" if source in track_names else ""
-                        label = "MIDI" if is_midi else "audio"
-                        raise ValueError(f"active monitored {label} input {route}{origin}")
-                if not is_midi and (incoming or receiving):
-                    if not listening:
-                        raise ValueError("routed audio destination requires input monitoring")
-                    bus = True
-                    clips.clear()  # Live plays the monitored input instead of the Arrangement.
-            if kind and not (bus or clips or detector_source or midi_key_source
+            if (audible or receiving or sender) and track in unsupported:
+                route = unsupported[track]
+                source = route.removeprefix(kind + "In/Track.").split("/")[0]
+                origin = f" from {track_names[source]}" if source in track_names else ""
+                label = "MIDI" if is_midi else "audio"
+                raise ValueError(f"active monitored {label} input {route}{origin}")
+            incoming = inputs[0] if inputs and not is_midi and (audible or receiving) else None
+            bus = track.tag == "GroupTrack"
+            if kind == "Audio" and not is_frozen and (incoming or receiving):
+                if modes[track] is None:
+                    raise ValueError("routed audio destination requires input monitoring")
+                bus = True
+                clips.clear()
+            if kind and not (bus or clips or inputs or detector_source or midi_key_source or recordings
                              or any(device in mappings.sources for device in device_owners(track))):
-                continue
-            if track.tag == "ReturnTrack" and track.get("Id") not in active_returns:
                 continue
             if lanes is None:
                 lanes = automation(track, mappings, clips)
@@ -667,24 +718,37 @@ def parse(path, *, asset_root=None, seed=0):
                     item["output"] = destination
                 item["direct"] = audible and destination == "Main"
                 item["sends"] = {}
-                active_sends = read_sends(track, returns, lanes, pre, item, errors) if not muted else set()
+                active_sends = read_sends(track, return_ids, lanes, pre, item) if not muted else ()
                 if not (destination or bus or active_sends or detector_source or midi_key_source):
                     continue
-                active_returns.update(active_sends)
+                for key in active_sends:
+                    if key in unvisited:
+                        pending.append(unvisited.pop(key))
             if kind or bus:
                 song["tracks"].append(item)
+                if is_frozen:
+                    item["audio_clips"] = freeze_clips(recordings, path, tempo)
+                    item["frozen"] = True
+                    if not events:
+                        song["end"] = max(song["end"], item["audio_clips"][-1]["end"])
+                    continue
                 if bus:
                     item["bus"] = True
                     if incoming:
                         item["audio_input"] = incoming
                 elif is_midi:
                     item.update(midi=[], notes=[])
+                    if inputs:
+                        item["midi_inputs"] = inputs
+                        lanes.has_controllers = True
+                    if muted and sender:
+                        item["midi_muted"] = True
                 else:
                     item["audio_clips"] = []
             elif track is main:
                 song["main"] = item
             else:
-                song["returns"].append(item)
+                returns[item["id"]] = item
             read_devices(track, item, path, tempo, errors, lanes, global_groove=global_groove,
                          midi_key_source=midi_key_source, asset_root=asset_root)
             # Saved sidechain routes identify a track number without its type.
@@ -703,12 +767,12 @@ def parse(path, *, asset_root=None, seed=0):
                 bind_resonator_scales(resonant_effects, live, clips)
             if not clips:
                 continue
-            include_scale = is_midi and any(
+            include_scale = sender or is_midi and any(
                 device["enabled"] and (device.get("use_current_scale") or "use_current_scale" in device.get("automation", {}))
                 for strip in strips for device in strip.get("midi", ())
             )
             kinds = {p["kind"] for p in rack_instruments(strips)}
-            targets = midi_targets(track, kinds, strips) if is_midi else clip_targets(track, AUDIO_ENVELOPES)
+            targets = midi_targets(track, kinds, strips, routed=sender) if is_midi else clip_targets(track, AUDIO_ENVELOPES)
             for clip in clips:
                 try:
                     envelopes = clip.sequencer_lanes(targets)
@@ -725,18 +789,8 @@ def parse(path, *, asset_root=None, seed=0):
                 item["notes"].sort(key=lambda n: n[2])
         except (ValueError, KeyError) as error:
             errors.append(f"{name}: {error}")
-    end = song["end"]
-    for item in song["tracks"]:
-        instrument = item.get("instrument")
-        if instrument and instrument["enabled"]:
-            try:
-                try:
-                    notes = post_fx(item, item["notes"], tempo, end)
-                except UnboundedNoteEcho:
-                    notes = post_fx(item, item["notes"], tempo, end, echo_end=end)
-                validate_instrument_notes(instrument, notes, tempo, end_beat=end)
-            except ValueError as error:
-                errors.append(f"{item['name']}: {error}")
+    # Restore Live's summation and stem order after following the send graph.
+    song["returns"] = [returns[key] for key in return_ids if key in returns]
     if not has_arrangement_clip:
         errors.append("no Arrangement audio or MIDI clips")
     if errors:
@@ -745,8 +799,20 @@ def parse(path, *, asset_root=None, seed=0):
         if mappings.sources:
             mappings.check(song)
         routing_plan(song)
+        end = song["end"]
+        routing = MidiRouting(song["tracks"], tempo, end, 48000, end)
+        for item in song["tracks"]:
+            instrument = item.get("instrument")
+            if instrument and instrument["enabled"]:
+                try:
+                    notes, _ = routing.performance(item)
+                    validate_instrument_notes(instrument, notes, tempo, end_beat=end)
+                except ValueError as error:
+                    errors.append(f"{item['name']}: {error}")
     except ValueError as error:
         raise ConversionError(str(error)) from error
+    if errors:
+        raise ConversionError("\n".join(errors))
     return song
 
 

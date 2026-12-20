@@ -2,7 +2,7 @@
 from bisect import bisect_right
 import math
 
-from .midi import apply_midi
+from .midi import apply_midi, format_notes
 from .parameters import envelope_value
 
 
@@ -27,10 +27,15 @@ def instruments(mixers):
 
 def post_fx(track, notes, tempo, end_beat, echo_end=None, *, rate=48000):
     """Keep scale and release metadata until the final chain's MIDI effects."""
-    patch = track.get("instrument") or {}
-    return apply_midi(notes, track["midi"], tempo, rate=rate, end_beat=end_beat, echo_end_beat=echo_end,
-                      include_release_velocity=patch.get("kind") in ("sfizz", "sampler"),
-                      include_expression=patch.get("kind") == "sampler", keep_context="chains" in patch)
+    return apply_midi(notes, track["midi"], tempo, rate=rate, end_beat=end_beat,
+                      echo_end_beat=echo_end, keep_context=True)
+
+
+def instrument_notes(patch, notes):
+    if "chains" in patch:
+        return notes
+    kind = patch["kind"]
+    return format_notes(notes, include_release_velocity=kind in ("sfizz", "sampler"), include_expression=kind == "sampler")
 
 
 def zone_gain(zone, position, *, selector=False):
@@ -100,7 +105,7 @@ def branches(rack, notes, tempo, end_beat, echo_end, *, rate=48000):
                 selected = [choked_note(note, cuts) for note in selected]
         active = post_fx(chain, selected, tempo, end_beat, echo_end, rate=rate)
         if active:
-            yield chain, active, cuts
+            yield chain, instrument_notes(chain["instrument"], active), cuts
 
 
 def choked_note(note, cuts):

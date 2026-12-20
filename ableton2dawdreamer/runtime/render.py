@@ -20,9 +20,8 @@ from .automation import (
     instrument_automation, mixer_controls, mixer_has_gain, selector_curves,
 )
 from .cli import add_render_options, load_json, render_options, render_settings
-from .midi import UnboundedNoteEcho, apply_midi
 from .resonators_source import tuned_source
-from .routing import enabled_inserts, routing_plan
+from .routing import MidiRouting, enabled_inserts, routing_plan
 from .tails import effect_latency, effect_tail
 
 
@@ -230,7 +229,6 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
 
     output_ids = {strip["id"] for strip in (*tracks, *returns, main_strip)}
     taps = {}
-    midi_taps = {}
     held_controls = []
 
     def held_control(name, data):
@@ -294,8 +292,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 controls = controls | {"stream": noise_stream(name)}
             if "midi_source" in effect:
                 midi = effect["midi_source"]
-                notes, bend = midi_taps[midi["track"], midi["tap"]]
-                notes = [note for note in notes if note[2] >= midi_start]
+                notes, controllers = midi_routes.tap(midi)
+                bend = controllers.get("pitch_bend")
+                notes = [note[:4] for note in notes if note[2] >= midi_start]
                 tuning = midi_sidechain.tuning(effect["kind"], midi, notes, bend, rate, tempo)
                 inputs.append(held_control(name + "-midi", tuning))
             source = dsp(name, effect["kind"], inputs, controls, lanes, effect_latency(effect, rate),
@@ -338,20 +337,24 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             return gate_signal(key + "-output", mixer, output_gain, shared)
         return mixer
 
-    midi_sources = (effect["midi_source"] for effect in effects if "midi_source" in effect)
-    routed_midi = {(source["track"], source["tap"]) for source in midi_sources}
     schedules = {}
-    clip_end = max((clip["end"] for track in tracks for clip in track.get("audio_clips", [])), default=0)
+    # Freeze clips can extend beyond the Arrangement to include a rendered tail.
+    clip_end = max((clip["end"] for track in tracks if not track.get("frozen")
+                    for clip in track.get("audio_clips", [])), default=0)
     arrangement_end = max(song["end"], clip_end)
     music_end = arrangement_end * seconds_per_beat
+    limit = None
+    if not estimate_tail:
+        limit = arrangement_end + tail / seconds_per_beat if tail is not None else frames / per_beat
+    midi_routes = MidiRouting(tracks, tempo, arrangement_end, rate, limit)
     children = {}
 
-    def schedule(track, notes, echo_end, lanes, pedal):
+    def schedule(track, notes, lanes, pedal, echo_end=None):
         key, patch = track["id"], track["instrument"]
         if "chains" in patch:
             routed = list(racks.branches(patch, notes, tempo, arrangement_end, echo_end, rate=rate))
             children[key] = routed
-            return [part for chain, selected, _ in routed for part in schedule(chain, selected, echo_end, lanes, pedal)]
+            return [part for chain, selected, _ in routed for part in schedule(chain, selected, lanes, pedal, echo_end)]
         if "sample_layers" in patch and patch["kind"] != "sampler":
             layers = ((f"{key}-layer-{i}", layer, active) for i, layer in enumerate(patch["sample_layers"])
                       if (active := instruments.layer_notes(layer, notes)))
@@ -368,34 +371,15 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         schedules[key] = parts
         return parts
 
-    for track in tracks:
-        key = track["id"]
-        if track.get("bus") or "audio_clips" in track:
+    for key, track in midi_routes.tracks.items():
+        if not track.get("instrument"):
+            schedules[key] = []
             continue
-        patch = track.get("instrument")
-        enabled = patch is None or patch.get("enabled", True)
-        post_fx = (key, "PostFxOut")
-        lanes = track.get("midi_controllers", {})
+        notes, lanes = midi_routes.performance(track)
         pedal = performance.pedal_releases(lanes.get("cc64"), rate, tempo, arrangement_end)
-        notes = []
-        echo_end = None
-        while True:
-            try:
-                if enabled or post_fx in routed_midi:
-                    notes = racks.post_fx(track, track["notes"], tempo, arrangement_end, echo_end, rate=rate)
-                parts = schedule(track, notes if enabled else [], echo_end, lanes, pedal) if patch else []
-                break
-            except UnboundedNoteEcho as error:
-                if estimate_tail or echo_end is not None:
-                    raise UnboundedNoteEcho(f"{track['name']}: {error}") from None
-                echo_end = arrangement_end + tail / seconds_per_beat if tail is not None else frames / (rate * seconds_per_beat)
+        parts = midi_routes.with_echo_limit(track, schedule, notes, lanes, pedal)
         schedules[key] = parts
-        bend = lanes.get("pitch_bend")
-        if (key, "PreFxOut") in routed_midi:
-            midi_taps[key, "PreFxOut"] = apply_midi(track["notes"], [], tempo), bend
-        if post_fx in routed_midi:
-            midi_taps[post_fx] = [note[:4] for note in notes], bend
-        if echo_end is None:
+        if key not in midi_routes.bounded:
             music_end = max(music_end, max((part[3] for part in parts), default=0))
     plan = routing_plan(song)
     # Start local clocks at the first scheduled input. Only Erosion restarts
@@ -636,6 +620,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         return inputs[0][0] if len(inputs) == 1 else mix(key, inputs)
 
     bus_paths = []
+    shared_buses = {track["id"] for track, routes in plan if routes is not None}
 
     def route_input(target, route):
         track, tap, gain, lane = route
@@ -644,7 +629,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         if tap not in ("PreFader", "PostFader") or not (gain or lane):
             return key, source, gain
         # A send from a shared bus needs the same attribution as its inserts.
-        stages = [] if mix_stems is not None and track.get("bus") else None
+        stages = [] if mix_stems is not None and key in shared_buses else None
         name = f"{key}-send-{target}"
         signal = source
         if points := track.get("speaker"):

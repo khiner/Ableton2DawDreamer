@@ -76,7 +76,7 @@ Use steps, straight lines or curves. Envelopes can follow the clip loop or run o
 
 **Clip modulation** on MIDI and warped audio clips works with track volume, pan, sends and supported continuous device controls. For example, a repeating clip envelope can move EQ Eight’s frequency while Arrangement automation sweeps the same band. Between clips the control follows its underlying setting. Some knob ranges and fast transitions are approximate.
 
-**MIDI controllers** are stored once per track in `midi_controllers`. Nested rack chains share them and use their own bend ranges and modulation routes.
+**MIDI controllers** are stored once per source track in `midi_controllers`. Routes in `midi_inputs` carry notes and controllers together. Each receiving instrument uses its own bend range and modulation routes, including inside nested racks.
 
 - **Pitch bend** works with Analog, Collision, Drift, Electric, Operator, Sampler, unwarped Simpler and Tension. Simpler’s Re-Pitch markers set playback speed even during a bend.
 - **Mod wheel (CC1) and channel pressure** follow supported routes on Analog, Collision, Drift, Operator, Sampler and Tension.
@@ -112,10 +112,13 @@ Compressor, Glue Compressor, Multiband Dynamics, Gate, and Auto Filter can use a
 
 ## Prepare a Live Set
 
-- Put clips in Arrangement View, use a fixed tempo, unfreeze tracks and leave crossfader assignments off. Track Delay accepts positive or negative offsets up to one second, in milliseconds or samples.
-- Route tracks to Main, nested groups, another audio track’s **Track In**, or **Sends Only**. Route returns to Main. Avoid feedback loops.
+- Put clips in Arrangement View, use a fixed tempo and leave crossfader assignments off. Track Delay accepts positive or negative offsets up to one second, in milliseconds or samples.
+- **Frozen tracks** play Live’s saved audio, including effect tails. Freeze tracks with unsupported instruments or plug-ins and save the Set. Keep the files in `Samples/Processed/Freeze` available at conversion time. The mixer and sends remain editable. To edit the original notes or devices, unfreeze the track in Live before conversion.
+- Route tracks to Main, nested groups, another audio track’s **Track In**, or **Sends Only**. Returns can feed Main, other returns or both. Pre-fader and post-fader sends support automation. Avoid feedback loops, including self-sends.
 - For internal audio routing, set the receiving track to **Monitor In** or arm it with **Auto**. Its monitored input replaces its clips. **Audio From** can tap **Pre FX**, **Post FX** or **Post Mixer**. If you also route the source’s **Audio To** to this track, both signals add. Turn monitoring off for external inputs.
-- On a MIDI track that produces audio, place MIDI effects before one supported instrument and audio effects after it. A MIDI-only track can feed Corpus or Shifter. Keep per-note expression only on tracks where every instrument is Sampler.
+- For internal MIDI routing, use **MIDI From** at **Pre FX** or **Post FX**, or **MIDI To** at **Track In**. A MIDI-only track can feed several instruments, Corpus or Shifter. Muting the source cuts **MIDI To**. Its **Pre FX** and **Post FX** taps stay active.
+- On a connected MIDI receiver, **Monitor In** replaces local clips with incoming MIDI. Armed **Auto** plays both. **Off** and unarmed **Auto** play only local clips. External MIDI input, device-specific destinations and feedback loops are unsupported.
+- On a MIDI track that produces audio, place MIDI effects before one supported instrument and audio effects after it. Keep per-note expression only on tracks where every instrument is Sampler.
 - MIDI clips use the saved Groove Pool pattern, including quantization, timing, velocity, random timing and global amount. Trims skip earlier attacks. Loop wraps cut sustained notes, except pickups that start before the loop and extend past its end.
 - Conversion writes one repeatable take into the editable notes. Note probability and velocity deviation reroll on each loop, while groove timing repeats. **Play All** and **Play One** use the group’s chance once per pass. A successful draw plays all members or picks one at random. Pass `--seed 42` to `convert.py` or `ableton2dawdreamer export` to change the take (default `0`). Random choices can differ from Live.
 - Keep local, nonempty mono or stereo source files available at conversion time. Arrangement audio clips, Sampler and Impulse accept WAV, AIFF, FLAC, and Ogg. Simpler and Drum Sampler accept WAV, FLAC, and Ogg. Replace factory-pack sample references with local files. For **Simpler Snap**, keep Live’s analysis sidecar beside the WAV, for example `Glass.wav.asd` beside `Glass.wav`. The converter resolves the sample end from the sidecar and bundles the WAV with the resolved bounds.

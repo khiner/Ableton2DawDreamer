@@ -1,12 +1,128 @@
 """Resolve signal paths in processing order, keeping sums in Arrangement order."""
+from bisect import bisect_right
 from graphlib import CycleError, TopologicalSorter
 from typing import NamedTuple
 
-from .racks import strips
+from . import racks
+from .midi import UnboundedNoteEcho, retrigger
+from .parameters import envelope_value
+from .performance import controller_points
 
 
 def enabled_inserts(strip):
     return ((index, effect) for index, effect in enumerate(strip["effects"]) if effect.get("enabled", True))
+
+
+def processing_order(dependencies, buses=None):
+    try:
+        yield from TopologicalSorter(dependencies).static_order()
+    except CycleError as error:
+        cycle = error.args[1]
+        kind = "MIDI"
+        if buses is not None:
+            kind = "audio" if any(key in buses for key in cycle) else "sidechain"
+        raise ValueError(f"{kind} routing cycle: " + " -> ".join(cycle)) from error
+
+
+class MidiRouting:
+    """Resolve monitor inputs before synthesis. Fan-out shares each track's MIDI effects."""
+
+    def __init__(self, tracks, tempo, end, rate, limit=None):
+        self.tempo, self.end, self.rate, self.limit = tempo, end, rate, limit
+        self.tracks = {t["id"]: t for t in tracks if "notes" in t}
+        self.inputs, self.outputs = {}, {}
+        self.bounded = set()
+        dependencies = {key: [s["track"] for s in t.get("midi_inputs", ())]
+                        for key, t in self.tracks.items()}
+        for key in processing_order(dependencies):
+            if key not in self.tracks:
+                raise ValueError(f"missing MIDI source {key}")
+            track = self.tracks[key]
+            notes, lanes = track["notes"], track.get("midi_controllers", {})
+            if sources := track.get("midi_inputs"):
+                parts, controls = zip((notes, lanes), *(self.tap(s) for s in sources))
+                notes = sorted((n for part in parts for n in part), key=lambda n: n[2])
+                if sum(bool(part) for part in parts) > 1:
+                    notes = retrigger(notes)
+                lanes = merge_controllers(controls, rate, tempo)
+                if self.bounded.intersection(dependencies[key]):
+                    self.bounded.add(key)
+            self.inputs[key] = notes, lanes
+
+    def with_echo_limit(self, track, process, *args, **kwargs):
+        """Only truncate infinite echoes, including those inside rack chains."""
+        try:
+            return process(track, *args, **kwargs)
+        except UnboundedNoteEcho as error:
+            if self.limit is None:
+                raise UnboundedNoteEcho(f"{track['name']}: {error}") from None
+            self.bounded.add(track["id"])
+            return process(track, *args, echo_end=self.limit, **kwargs)
+
+    def post_fx(self, key):
+        if key not in self.outputs:
+            notes, lanes = self.inputs[key]
+            events = self.with_echo_limit(self.tracks[key], racks.post_fx, notes, self.tempo, self.end, rate=self.rate)
+            self.outputs[key] = events, lanes
+        return self.outputs[key]
+
+    def performance(self, track):
+        patch = track["instrument"]
+        if not patch.get("enabled", True):
+            return [], {}
+        notes, lanes = self.post_fx(track["id"])
+        return racks.instrument_notes(patch, notes), lanes
+
+    def tap(self, source):
+        key, tap = source["track"], source["tap"]
+        if key not in self.inputs:
+            raise ValueError(f"missing MIDI source {key}")
+        if tap == "PreFxOut":
+            return self.inputs[key]
+        if tap == "PostFxOut":
+            return self.post_fx(key)
+        if tap != "TrackOut":
+            raise ValueError(f"unsupported MIDI tap {tap}")
+        # Only MIDI To follows the track activator.
+        track = self.tracks[key]
+        if track.get("midi_muted"):
+            return [], {}
+        if not (switches := track.get("speaker")):
+            return self.post_fx(key)
+        # Muting releases held keys. Controllers hold the last transmitted value.
+        notes, lanes = self.post_fx(key)
+        off = [t for t, enabled in switches if not enabled] + [float("inf")]
+        notes = [(p, v, t, min(d, off[bisect_right(off, t)] - t), *rest)
+                 for p, v, t, d, *rest in notes if envelope_value(switches, t, stepped=True)]
+        return notes, merge_controllers([lanes], self.rate, self.tempo, switches)
+
+
+def merge_controllers(streams, rate, tempo, switches=None):
+    """Interleave simultaneous channel messages in stable source order."""
+    by_name = {}
+    for lanes in streams:
+        for name, points in lanes.items():
+            by_name.setdefault(name, []).append(points)
+    result = {}
+    for name, parts in by_name.items():
+        if len(parts) == 1 and not switches:
+            result[name] = parts[0]
+            continue
+        # Resolve competing ramps on their MIDI clocks. Hold between messages.
+        events = {}
+        for points in parts:
+            events.update(controller_points(points, rate, tempo, pitch_bend=name == "pitch_bend"))
+        lane = []
+        for frame, v in sorted(events.items()):
+            beat = frame * tempo / (60 * rate)
+            if switches and not envelope_value(switches, beat, stepped=True):
+                continue
+            if lane:
+                lane.append([beat, lane[-1][1]])
+            lane.append([beat, v])
+        if lane:
+            result[name] = lane
+    return result
 
 
 class Route(NamedTuple):
@@ -14,12 +130,6 @@ class Route(NamedTuple):
     tap: str = "PostMixerOut"
     gain: float = 1
     lane: list | None = None
-
-
-def send(track, destination):
-    tap = "PreFader" if destination in track.get("pre_sends", ()) else "PostFader"
-    lane = track.get("send_automation", {}).get(destination)
-    return Route(track, tap, track["sends"].get(destination, 0), lane)
 
 
 def routing_plan(song):
@@ -41,9 +151,21 @@ def routing_plan(song):
                 raise ValueError(f'{key}: missing audio source {source["track"]}')
             buses[key].append(Route(by_id[source["track"]], tap))
 
+    # A return can feed another return without sending its own output to Main.
+    channels = [*tracks, *returns]
+    sends = {t["id"]: [] for t in returns}
+    by_id.update((t["id"], t) for t in returns)
+    for track in channels:
+        gains, lanes = track.get("sends", {}), track.get("send_automation", {})
+        for key in gains.keys() | lanes.keys():
+            if key in sends and (gains.get(key) or key in lanes):
+                tap = "PreFader" if key in track.get("pre_sends", ()) else "PostFader"
+                sends[key].append(Route(track, tap, gains.get(key, 0), lanes.get(key)))
+    buses.update(sends)
+
     dependencies = {key: {route.track["id"] for route in buses.get(key, ())} for key in by_id}
-    for track in (*tracks, *returns, main):
-        effects = (fx for strip in strips(track) for _, fx in enabled_inserts(strip))
+    for track in (*channels, main):
+        effects = (fx for strip in racks.strips(track) for _, fx in enabled_inserts(strip))
         for effect in effects:
             for field, label in (("midi_source", "MIDI"), ("sidechain", "sidechain")):
                 if field not in effect:
@@ -53,15 +175,9 @@ def routing_plan(song):
                     raise ValueError(f'{track["name"]}: missing {label} source {source}')
                 if field == "sidechain" and track["id"] in dependencies:
                     dependencies[track["id"]].add(source)
-    try:
-        order = TopologicalSorter(dependencies).static_order()
-        plan = [(by_id[key], buses.get(key)) for key in order]
-    except CycleError as exc:
-        kind = "audio" if any(key in buses for key in exc.args[1]) else "sidechain"
-        raise ValueError(f"{kind} routing cycle: " + " -> ".join(exc.args[1])) from exc
+    plan = [(by_id[key], buses.get(key)) for key in processing_order(dependencies, buses)]
 
-    plan.extend((bus, [send(track, bus["id"]) for track in tracks]) for bus in returns if bus["direct"])
-    direct = [Route(t) for t in (*tracks, *returns) if t["direct"]]
+    direct = [Route(t) for t in channels if t["direct"]]
     # A fully silent Main still needs its upstream graph for diagnostic taps.
     plan.append((main, direct or [Route(t, gain=0) for t in tracks]))
     return plan

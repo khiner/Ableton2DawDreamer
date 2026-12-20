@@ -608,6 +608,10 @@ def apply_midi(notes, devices, tempo, *, rate=48000, quantize_velocity=True, inc
                  for note in notes if note[2] < echo_end_beat]
     if keep_context:
         return notes
+    return format_notes(notes, include_expression, include_release_velocity, quantize_velocity)
+
+
+def format_notes(notes, include_expression=False, include_release_velocity=False, quantize_velocity=True):
     fields = 7 if include_expression else 5 if include_release_velocity else 4
     if quantize_velocity:
         return [(p, _round_velocity(v), t, length, _round_velocity(release), *context)[:fields]

@@ -11,10 +11,11 @@ import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
+from ableton2dawdreamer.convert import ConversionError, parse
 from ableton2dawdreamer.runtime.automation import automate, effect_automation_block
 from ableton2dawdreamer.runtime.render import activity_starts, render
 from ableton2dawdreamer.runtime.routing import routing_plan
-from tests.live_set_xml import envelope, insert, read, save, set_value
+from tests.live_set_xml import envelope, insert, read, save, set_value, signal_set
 from tests.test_mix_stems import strip
 from tests.test_render import ROOT, convert_cli, render_cli
 
@@ -39,6 +40,74 @@ def audio_track(folder, name, rate, signal, *, muted=False):
 
 
 class DeviceRoutingTests(unittest.TestCase):
+    def test_frozen_tail_and_reverse_return_send(self):
+        tree = read(ROOT / "examples/Four Voices.als")
+        tracks = tree.find("LiveSet/Tracks")
+        source, a, b = tracks[2], tracks[-2], tracks[-1]
+        tracks[:] = [source, a, b]
+        mixer = "DeviceChain/Mixer/"
+        for t in (a, b, tree.find("LiveSet/MainTrack")):
+            t.find("DeviceChain/DeviceChain/Devices").clear()
+        # The original Simpler sample is missing. Only the freeze file is available.
+        set_value(source, "Freeze", True)
+        original = source.find(".//MainSequencer/*/ArrangerAutomation/Events")
+        original[:] = [original[0]]
+        set_value(original[0], "CurrentEnd", 1.5)
+        events = source.find("DeviceChain/FreezeSequencer/Sample/ArrangerAutomation/Events")
+        clip = signal_set(2, IsWarped=True).find(".//ArrangerAutomation/Events/AudioClip")
+        for marker, sec in zip(clip.find("WarpMarkers"), [0, .015625]):
+            marker.set("SecTime", str(sec))
+        for start, end in [(1, 1.5), (1.5, 2)]:
+            event = deepcopy(clip)
+            set_value(event, "CurrentStart", start)
+            set_value(event, "CurrentEnd", end)
+            set_value(event, "Loop/LoopStart", start - 1)
+            events.append(event)
+        # Source -> B -> A -> Main. B's pre-fader send bypasses its zero fader.
+        for t in (source, b):
+            set_value(t, "DeviceChain/AudioOutputRouting/Target", "AudioOut/None")
+        set_value(source, mixer + "Volume", .5)
+        set_value(b, mixer + "Volume", 0)
+        for t, sends in [(source, [0, .5]), (b, [.5, 0])]:
+            for holder, gain in zip(t.find(mixer + "Sends"), sends):
+                set_value(holder, "Send", gain)
+        tree.find("LiveSet/SendsPre")[0].set("Value", "true")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "source/probe.als"
+            save(tree, path)
+            with self.assertRaisesRegex(ConversionError, "missing sample Signal.wav"):
+                parse(path)
+            audio = np.linspace(-.25, .25, 24000, dtype=np.float32)
+            sf.write(root / "source/Signal.wav", audio, 48000, subtype="FLOAT")
+            project, song = moved_project(root, tree)
+            self.assertEqual(song["end"], 1.5)
+            self.assertEqual(len(list((project / "samples").iterdir())), 1)
+            for rate in (44100, 48000):
+                render_cli(project, root / "mix.wav", rate, cwd=root)
+                mix = sf.read(root / "mix.wav")[0]
+                self.assertEqual(len(mix), rate)
+                np.testing.assert_allclose(mix[rate//2::rate//4, 0], [-.03125, 0], atol=2e-5)
+                self.assertAlmostEqual(mix[-1, 1], .03125, delta=2e-5)
+                render_cli(project, root / "cut.wav", rate, "--tail", "0", cwd=root)
+                np.testing.assert_array_equal(sf.read(root / "cut.wav")[0], mix[:3*rate//4])
+
+    def test_return_feedback_and_missing_freeze(self):
+        tree = read(ROOT / "examples/Four Voices.als")
+        tracks = tree.find("LiveSet/Tracks")
+        tracks[:] = [tracks[0], *tracks[-2:]]
+        for t, slot in zip(tracks[1:], (1, 0)):
+            set_value(t.find("DeviceChain/Mixer/Sends")[slot], "Send", .5)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "probe.als"
+            save(tree, path)
+            with self.assertRaisesRegex(ConversionError, "routing cycle.*ReturnTrack"):
+                parse(path)
+            set_value(tracks[0], "Freeze", True)
+            save(tree, path)
+            with self.assertRaisesRegex(ConversionError, "missing Arrangement freeze audio"):
+                parse(path)
+
     def check_auto_tail(self, song, folder, rate):
         render(song, folder / "auto.wav", rate)
         automatic = sf.read(folder / "auto.wav")[0]
