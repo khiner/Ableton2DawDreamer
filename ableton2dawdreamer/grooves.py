@@ -1,11 +1,11 @@
-"""Apply embedded Groove Pool patterns in MIDI clip time."""
+"""Apply embedded Groove Pool patterns in clip time."""
 
 from bisect import bisect_right
 from functools import cache
 from math import floor, isfinite
 from random import Random
 
-from .live_xml import enabled_notes, integer, number
+from .live_xml import enabled_notes, integer, number, value
 
 
 MAX_AMOUNT = 1.3125
@@ -22,6 +22,15 @@ def groove_pool(live, amount):
         return Groove(pool[groove_id], amount / 100)
 
     return lookup
+
+
+def clip_groove(clip, pool):
+    key = value(clip, "GrooveSettings/GrooveId", "-1")
+    if key == "-1":
+        return None
+    if pool is None:
+        raise ValueError(f"missing Groove Pool entry {key}")
+    return pool(key)
 
 
 class Groove:
@@ -72,16 +81,34 @@ class Groove:
     def _gap(self, i):
         return self.spacing + self.offsets.get((i + 1) % self.size, 0) - self.offsets.get(i % self.size, 0)
 
+    def step(self, i, pitch, seed, loop_start):
+        slot = i % self.size
+        offset = self.timing * self.offsets.get(slot, 0)
+        if self.jitter:
+            # One displacement per pitch and grid point, stable across loop passes.
+            room = max(0, min(self.limit, self._gap(i - 1), self._gap(i)))
+            random = Random(f"{seed}:{pitch}:{slot}").uniform(-.5, .5) * room * self.jitter
+            offset += max(0, random) if i / self.divisions == loop_start else random
+        return offset
+
+    def attenuation(self, i):
+        if not self.velocity:
+            return 0.
+        prev = bisect_right(self.hits, i % self.size) - 1
+        weight = self.accents[self.hits[prev]]
+        return self.velocity * (1 - weight) if self.velocity > 0 else -self.velocity * weight
+
+    def audio(self, seed, loop_start):
+        """One repeating timing and gain grid, sampled at the audio transients."""
+        if self.size > 1_000_000:
+            raise ValueError("Groove loop too long")
+        return dict(divisions=self.divisions, quantize=self.quantize,
+                    steps=[[self.step(i, 36, seed, loop_start), -70 * self.attenuation(i)]
+                           for i in range(self.size)])
+
     def apply(self, pitch, beat, duration, velocity, seed, loop_start):
         def step(i):
-            slot = i % self.size
-            offset = self.timing * self.offsets.get(slot, 0)
-            if self.jitter:
-                # One displacement per pitch and grid point, stable across loop passes.
-                room = max(0, min(self.limit, self._gap(i - 1), self._gap(i)))
-                random = Random(f"{seed}:{pitch}:{slot}").uniform(-.5, .5) * room * self.jitter
-                offset += max(0, random) if i / self.divisions == loop_start else random
-            return offset
+            return self.step(i, pitch, seed, loop_start)
 
         def interpolate(t, field):
             pos = t * self.divisions
@@ -89,17 +116,11 @@ class Groove:
             a, b = field(i), field(i + 1)
             return a + (pos - i) * (b - a)
 
-        def accent(i):
-            prev = bisect_right(self.hits, i % self.size) - 1
-            return self.accents[self.hits[prev]]
-
         # Quantize the attack, then warp both endpoints independently.
         nearest = floor(beat * self.divisions + .5) / self.divisions
         beat += (nearest - beat) * self.quantize
         attack = interpolate(beat, step)
         release = interpolate(beat + duration, step)
         if self.velocity:
-            weight = interpolate(beat, accent)
-            attenuation = 1 - weight if self.velocity > 0 else weight
-            velocity *= 1 - abs(self.velocity) * attenuation
+            velocity *= 1 - interpolate(beat, self.attenuation)
         return beat + attack, max(1e-6, duration + release - attack), max(1, velocity)

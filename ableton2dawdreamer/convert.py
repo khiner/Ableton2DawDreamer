@@ -22,7 +22,7 @@ from .runtime.racks import instruments as rack_instruments, strips as rack_strip
 from .audio_clips import AUDIO_ENVELOPES, append_audio_clip, freeze_clips
 from .audio_effects import AUTOMATION as DEVICE_AUTOMATION, automation_fields as effect_fields, parse_effect
 from .fx_delaylimit import delay_automation
-from .grooves import groove_pool
+from .grooves import clip_groove, groove_pool
 from .live_xml import (ArrangementClip, automation_point, clip_targets, enabled_notes, fixed_tempo, integer,
                        midi_sidechain, number, sidechain_track, value)
 from .runtime.instruments import validate_instrument_notes
@@ -192,10 +192,7 @@ def clip_notes(event, *, include_scale=False, allow_expression=False, grooves=No
     clip = event.node
     if value(clip, "Disabled", "false") == "true":
         return []
-    groove_id = value(clip, "GrooveSettings/GrooveId", "-1")
-    if groove_id != "-1" and grooves is None:
-        raise ValueError(f"missing Groove Pool entry {groove_id}")
-    groove = None if groove_id == "-1" else grooves(groove_id)
+    groove = clip_groove(clip, grooves)
     groups = probability_groups(clip)
     if not allow_expression and clip.find("Notes/PerNoteEventStore/EventLists/*") is not None:
         raise ValueError("per-note expression")
@@ -795,13 +792,13 @@ def parse(path, *, asset_root=None, seed=0):
             for clip in clips:
                 try:
                     envelopes = clip.sequencer_lanes(targets)
+                    clip_seed = f"{seed}:{item['id']}:{clip.node.get('Id')}:{clip.bounds[0]}"
                     if is_midi:
                         add_controller_lanes(item, clip, envelopes, kinds, midi_key_source=midi_key_source)
-                        clip_seed = f"{seed}:{item['id']}:{clip.node.get('Id')}:{clip.bounds[0]}"
                         item["notes"].extend(clip_notes(clip, include_scale=include_scale, grooves=grooves,
                                                        allow_expression=kinds == {"sampler"}, seed=clip_seed))
                     else:
-                        append_audio_clip(item["audio_clips"], clip, envelopes, path, tempo)
+                        append_audio_clip(item["audio_clips"], clip, envelopes, path, tempo, grooves, clip_seed)
                 except (ValueError, OSError) as error:
                     errors.append(_clip_error(name, clip.node, error))
             if is_midi:

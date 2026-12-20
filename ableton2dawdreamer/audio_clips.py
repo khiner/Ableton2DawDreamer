@@ -1,10 +1,12 @@
 """Read a saved Live 12 Arrangement audio clip."""
 
+from itertools import pairwise
 import math
 
+from .grooves import clip_groove
 from .live_xml import ArrangementClip, flag, integer, number, require
 from .runtime import TIME_TICKS
-from .sample_assets import sample_file
+from .sample_assets import beats_analysis, sample_file, warp_markers
 
 
 AUDIO_ENVELOPES = {"VolumeModulationTarget": "gain", "TranspositionModulationTarget": "pitch"}
@@ -14,42 +16,37 @@ def freeze_clips(events, path, tempo):
     """Live splits a post-insert recording at clip boundaries and effect tails."""
     clips = []
     for event in sorted(map(ArrangementClip, events), key=lambda e: e.bounds):
-        append_audio_clip(clips, event, {}, path, tempo)
+        append_audio_clip(clips, event, {}, path, tempo, frozen=True)
     if not clips:
         raise ValueError("missing Arrangement freeze audio")
-    # At the recorded tempo these markers are a change of origin. Read the
-    # recording directly, preserving fractional frame offsets across splits.
-    for clip in clips:
-        markers = clip.get("warp_markers")
-        if not markers or clip["loop"] or clip.get("transpose"):
-            continue
-        beat, seconds = markers[0]
-        if all(abs((b - beat) * 60 / tempo - (s - seconds)) < 1e-9 for b, s in markers[1:]):
-            for key in ("offset", "loop_start", "loop_end"):
-                clip[key] = seconds + (clip[key] - beat) * 60 / tempo
-            del clip["warp_markers"]
     return clips
 
 
-def warp_markers(clip):
+def add_warp(clip, result, info, markers):
     mode = number(clip, "WarpMode")
-    if mode != 0:
-        modes = {1: "Tones", 2: "Texture", 3: "Re-Pitch", 4: "Complex", 6: "Complex Pro"}
-        name = modes.get(mode)
-        label = f"{mode:g} ({name})" if name else f"{mode:g}"
-        raise ValueError(f"AudioClip/WarpMode = {label} (requires stock Beats)")
-    require(clip, {"TransientResolution": 6, "TransientLoopMode": 2, "TransientEnvelope": 100})
-    if flag(clip, "Onsets/HasUserOnsets") or clip.find("Onsets/UserOnsets/*") is not None:
-        raise ValueError("AudioClip/Onsets has custom transients")
-    try:
-        markers = [[float(marker.get("BeatTime", "nan")), float(marker.get("SecTime", "nan"))]
-                   for marker in clip.findall("WarpMarkers/WarpMarker")]
-    except ValueError as error:
-        raise ValueError("invalid AudioClip/WarpMarkers time") from error
-    if (len(markers) < 2 or any(not math.isfinite(value) for point in markers for value in point)
-            or any(b <= a or y <= x for (a, x), (b, y) in zip(markers, markers[1:]))):
-        raise ValueError("AudioClip/WarpMarkers requires increasing beat and source time")
-    return markers
+    result["warp_markers"] = markers
+    if mode == 3:
+        result["warp_mode"] = "repitch"
+        if "groove" not in result:
+            return
+    elif mode == 0:
+        result["preserve"] = (4, 2, 1, .5, .25, .125, None)[integer(clip, "TransientResolution", 6)]
+        result["transient_loop"] = ("off", "forward", "alternate")[integer(clip, "TransientLoopMode", 2)]
+        result["transient_envelope"] = number(clip, "TransientEnvelope", 0, 100)
+    else:
+        name = {1: "Tones", 2: "Texture", 4: "Complex", 6: "Complex Pro"}.get(mode, "unknown")
+        raise ValueError(f"AudioClip/WarpMode = {mode:g} ({name}) requires Beats or Re-Pitch")
+    result.update(beats_analysis(result["sample"], info))
+    edits = clip.findall("Onsets/UserOnsets/*")
+    if edits or flag(clip, "Onsets/HasUserOnsets"):
+        try:
+            times = [float(e.attrib["Time"]) for e in edits if e.tag == "OnsetEvent"]
+        except (KeyError, ValueError) as error:
+            raise ValueError("invalid AudioClip/Onsets time") from error
+        if (len(times) != len(edits) or any(not 0 <= t <= info.duration for t in times)
+                or any(b <= a for a, b in pairwise(times))):
+            raise ValueError("AudioClip/Onsets requires increasing source times")
+        result["onsets"] = times
 
 
 def read_fades(clip, start, end, tempo, warped, preceding):
@@ -83,30 +80,40 @@ def read_fades(clip, start, end, tempo, warped, preceding):
     return result
 
 
-def append_audio_clip(clips, event, envelopes, set_path, tempo):
+def append_audio_clip(clips, event, envelopes, set_path, tempo, grooves=None, seed=0, *, frozen=False):
     clip, (start, end) = event.node, event.bounds
-    require(clip, {"GrooveSettings/GrooveId": -1, "IsSongTempoLeader": "false", "HiQ": "true"})
+    require(clip, {"IsSongTempoLeader": "false", "HiQ": "true"})
     pitch = integer(clip, "PitchCoarse", 48, low=-48) + number(clip, "PitchFine", -99, 99) / 100
-    previous = clips[-1] if clips else None
-    if previous is not None:
-        if start < previous["end"] - 1e-9:
-            raise ValueError("overlapping AudioClip events")
-        if not math.isclose(previous["end"], start, rel_tol=0, abs_tol=1e-9):
-            previous = None
+    if clips and start < clips[-1]["end"] - 1e-9:
+        raise ValueError("overlapping AudioClip events")
+    previous = clips[-1] if clips and abs(clips[-1]["end"] - start) <= 1e-9 else None
     warped = flag(clip, "IsWarped")
     loop = event.loop
     if loop["loop"] and not warped:
         raise ValueError("AudioClip/Loop/LoopOn requires warp")
-    markers = warp_markers(clip) if warped else None
+    groove = clip_groove(clip, grooves)
+    if groove and not warped:
+        raise ValueError("AudioClip/GrooveSettings requires a warped Arrangement clip")
     fades = read_fades(clip, start, end, tempo, warped, previous)
-    sample, _ = sample_file(clip.find("SampleRef/FileRef"), set_path, aiff=True)
+    sample, info = sample_file(clip.find("SampleRef/FileRef"), set_path, aiff=True)
     result = dict(sample=sample, start=start, end=end, gain=number(clip, "SampleVolume", 0), **loop, **fades)
     if pitch:
         result["transpose"] = pitch
     if envelopes:
         result["envelopes"] = envelopes
-    if markers is not None:
-        result["warp_markers"] = markers
+    if warped:
+        markers = warp_markers(clip, "AudioClip/WarpMarkers")
+        beat, seconds = markers[0]
+        # At the recording tempo a frozen track only needs a change of
+        # origin. Keep fractional source offsets across splits.
+        if frozen and not loop["loop"] and not pitch and all(
+                abs((b - beat) * 60 / tempo - (s - seconds)) < 1e-9 for b, s in markers[1:]):
+            for key in ("offset", "loop_start", "loop_end"):
+                result[key] = seconds + (loop[key] - beat) * 60 / tempo
+        else:
+            if groove:
+                result["groove"] = groove.audio(seed, loop["loop_start"])
+            add_warp(clip, result, info, markers)
     if previous is not None:
         _suppress_split_fades(previous, result, tempo)
     clips.append(result)

@@ -1,10 +1,9 @@
 """Read the supported static Live instrument profiles into editable parameters."""
 
+from bisect import bisect_right
 from functools import partial
-from itertools import pairwise
 import math
 from pathlib import Path
-import struct
 
 from .analog import analog
 from .tension import tension
@@ -14,7 +13,7 @@ from .operator_envelopes import LEVEL_STAGES, OPERATOR_SYNC_BEATS, SILENT_LEVEL,
 from .operator_global import require_modern_operator
 from .operator_oscillators import operator_polyphony, parse_operator_fm
 from .runtime.performance import DRIFT_SOURCES
-from .sample_assets import sample_file
+from .sample_assets import sample_file, snap_points, warp_markers
 from . import sampler
 
 from .sfizz_live import parse_sfizz
@@ -256,33 +255,14 @@ def drift(d, tempo=120, automation=()):
 
 def simpler_snap_end(sample, frames, begin, end):
     """Resolve the saved stop flag against Live 12's sample analysis markers."""
-    analysis = Path(sample + ".asd")
-    if not analysis.is_file():
-        raise ValueError(f"Simpler/Player/Snap = true requires {analysis.name} beside {Path(sample).name}")
-    with analysis.open("rb") as stream:
-        header = stream.read(6)
-        if len(header) != 6 or header[:2] != b"\x06I":
-            raise ValueError(f"unrecognized Live sample analysis header: {analysis.name}")
-        count = struct.unpack_from("<I", header, 2)[0]
-        if not 2 <= count <= frames + 1 or analysis.stat().st_size < 6 + 4 * count:
-            raise ValueError(f"invalid sample analysis marker count: {analysis.name}")
-        table = stream.read(4 * count)
-    # The boundary sentinels delimit the file. Live leaves a short region
-    # alone if it contains fewer than two interior markers. The start flag
-    # stays at its saved frame even when it falls between markers.
-    previous = -1
-    inside = 0
-    snapped = end
-    for index, (frame,) in enumerate(struct.iter_unpack("<I", table)):
-        if frame <= previous or (index == 0 and frame != 0) or frame > frames:
-            raise ValueError(f"invalid sample analysis marker {frame} in {analysis.name}")
-        if begin < frame <= end and frame < frames:
-            inside += 1
-            snapped = frame
-        previous = frame
-    if previous != frames:
-        raise ValueError(f"{analysis.name} ends at frame {previous}; WAV has {frames} frames")
-    return snapped if inside >= 2 else end
+    path = Path(sample + ".asd")
+    if not path.is_file():
+        raise ValueError(f"Simpler/Player/Snap = true requires {path.name} beside {Path(sample).name}")
+    with path.open("rb") as stream:
+        points = snap_points(stream, frames)
+    # Ignore the EOF sentinel and leave regions with fewer than two markers alone.
+    stop = bisect_right(points, end, hi=len(points) - 1)
+    return points[stop-1] if stop >= 2 and points[stop-2] > begin else end
 
 
 def simpler_fields(d):
@@ -569,16 +549,12 @@ def sample_layer(part, set_path, tempo, shared, *, snap=False, classic=None, sli
             raise ValueError("Simpler Warp with Player/Reverse requires a Live-resaved Reverse Sample asset")
         if number(warp, "WarpMode") != 3:
             raise ValueError("Simpler Warp requires Re-Pitch mode")
-        markers = [(float(m.get("SecTime", "nan")), float(m.get("BeatTime", "nan")))
-                   for m in warp.findall("WarpMarkers/WarpMarker")]
-        if (len(markers) < 2 or any(not math.isfinite(point) for marker in markers for point in marker)
-                or any(a >= b or x >= y for (a, x), (b, y) in pairwise(markers))):
-            raise ValueError("Simpler Re-Pitch requires increasing sample-time and beat markers")
+        markers = warp_markers(warp, "Simpler Re-Pitch")
         if len(markers) == 2:
-            (a, x), (b, y) = markers
-            layer["warp_speed"] = (b - a) * tempo / ((y - x) * 60)
+            (beat0, sec0), (beat1, sec1) = markers
+            layer["warp_speed"] = (sec1 - sec0) * tempo / ((beat1 - beat0) * 60)
         else:
-            layer["warp_map"] = [[seconds, beat * 60 / tempo] for seconds, beat in markers]
+            layer["warp_map"] = [[seconds, beat * 60 / tempo] for beat, seconds in markers]
             layer["warp_grid_seconds"] = 60 / (8 * tempo)
     if classic:
         start, length, loop, looping = classic

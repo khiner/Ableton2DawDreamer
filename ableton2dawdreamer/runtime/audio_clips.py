@@ -1,12 +1,15 @@
 """Render portable Arrangement audio before the track's first insert."""
 
+from dataclasses import dataclass
 from functools import cache
+from itertools import pairwise
 import math
 
-import dawdreamer as daw
 import numpy as np
 import soundfile as sf
 
+from . import TIME_TICKS
+from .instruments import piecewise
 from .automation import sample_lane, send_db, smooth_lane, split_loops
 
 
@@ -19,10 +22,10 @@ def load_sample(path):
     return audio.T, source_rate
 
 
-def read_frames(audio, start, stop):
+def read_frames(audio, start, frames):
     """Read the source with silence on either side of the file."""
-    first, last = max(0, start), min(audio.shape[1], stop)
-    result = np.zeros((2, stop - start), dtype=np.float32)
+    first, last = max(0, start), min(audio.shape[1], start + frames)
+    result = np.zeros((2, frames), dtype=np.float32)
     if first < last:
         result[:, first-start:last-start] = audio[:, first:last]
     return result
@@ -53,8 +56,7 @@ def resample(audio, source_rate, rate, offset, frames, speed=1):
         scale = source_rate / rate
         return pitched_read(audio, offset * scale, speed * scale, frames)
     if source_rate == rate:
-        start = math.floor(offset)
-        return read_frames(audio, start, start + frames)
+        return read_frames(audio, math.floor(offset), frames)
     from scipy.signal import upfirdn
 
     # Large reductions interpolate at twice the destination rate before
@@ -83,17 +85,23 @@ def resample(audio, source_rate, rate, offset, frames, speed=1):
 
 
 def pitched_read(audio, start, step, frames):
-    """Read an unwarped clip at its new speed, preserving the trim in source time."""
+    """Sample the source along a constant-speed forward or reverse read head."""
     # Pre-filter very large reductions before the normal Hi-Q interpolation.
+    if step < -2.5:
+        return pitched_read(audio[:, ::-1], audio.shape[1]-1-start, -step, frames)
     if step > 2.5:
         from scipy.signal import resample_poly
         down = math.ceil(step / 2.5)
         # Align to the decimation grid and keep only the filter context.
         left = max(0, math.floor(start / down) - 24) * down
         right = (math.ceil((start + frames * step) / down) + 24) * down
+        if right <= left or left >= audio.shape[1]:
+            return np.zeros((2, frames), dtype=np.float32)
         audio = resample_poly(audio[:, left:right], 1, down, axis=1)
         start, step = (start - left) / down, step / down
-    factor = 2 if step > 1.25 else 1
+    # Live's reverse grain reads directly through the interpolator. Only
+    # the forward pass incurs the halfband filter's group delay.
+    factor = 2 if step >= 1.25 else 1
     result = np.zeros((2, frames * factor), dtype=np.float32)
     taps = np.arange(-7, 9)
     # Bound the workspace for long clips. Pitch steps need arbitrary phases,
@@ -108,34 +116,6 @@ def pitched_read(audio, start, step, frames):
         block[:, (pos < 0) | (pos >= audio.shape[1])] = 0
         result[:, begin:end] = block
     return halfband_downsample(result) if factor == 2 else result
-
-
-def stretch(audio, start, frames, ratio, rate, pitch=0):
-    if not pitch and math.isclose(ratio, 1, rel_tol=1e-9):
-        first = math.floor(start + .5)
-        return read_frames(audio, first, first + frames)
-
-    # Rubber Band in DawDreamer 0.9.0 starts without input padding or delay
-    # compensation. Warm it up with neighboring audio before taking the span.
-    speed = 2 ** (pitch / 12)
-    guard = math.ceil(4096 * max(speed, 1 / speed))
-    first = math.floor(start) - guard
-    last = math.ceil(start + frames / ratio) + guard
-    data = read_frames(audio, first, last)
-    engine = daw.RenderEngine(rate, 128)
-    processor = engine.make_playbackwarp_processor("warp", np.ascontiguousarray(data))
-    processor.loop_on = False
-    processor.end_marker = math.inf
-    processor.time_ratio = ratio
-    processor.transpose = pitch
-    processor.set_options(0x20000000 | 0x10000000)  # EngineFiner | ChannelsTogether
-    # Approximate R3's analysis delay in output frames. It resamples before
-    # stretching for upward shifts and after for downward shifts.
-    delay = 2200 * (1 - ratio * speed) / min(1, speed)
-    crop = round((start - first) * ratio + delay)
-    if not engine.load_graph([(processor, [])]) or not engine.render((crop + frames + 1) / rate):
-        raise RuntimeError("DawDreamer could not stretch an Arrangement audio clip")
-    return engine.get_audio()[:, crop:crop + frames]
 
 
 def local_frames(settings, elapsed, frames_per_beat):
@@ -157,108 +137,390 @@ def local_frames(settings, elapsed, frames_per_beat):
 def attacks(audio, rate):
     """Estimate Beats slice starts from rises in short-window stereo power."""
     from scipy.signal import find_peaks
-    hop = round(.0025 * rate)
+    hop = max(1, round(.0025 * rate))
     # Compare the next 10 ms with the preceding 10 ms, including silence
     # before the file so a hit on the first sample can be detected.
     power = np.einsum("ij,ij->j", audio, audio)
     power = np.add.reduceat(power, np.arange(0, len(power), hop)) / (2 * hop)
     energy = np.convolve(np.pad(power, (5, 4)), np.ones(4), mode="valid") + 1e-10
     rise = energy[4:] / energy[:-4]
-    peaks, _ = find_peaks(rise, height=3, distance=round(.04 * rate / hop))
+    peaks, _ = find_peaks(rise, height=3, distance=max(1, round(.04 * rate / hop)))
     # Refine the coarse energy crossing to the first sample of the attack.
     edges = []
     for peak in peaks:
         left = max(0, (peak - 2) * hop)
         window = np.max(np.abs(audio[:, left:left + 5 * hop]), axis=0)
-        edges.append(left + np.argmax(window > .05 * window.max()))
-    return np.array(edges, dtype=np.int64)
+        # Cut just before the rise. After silence, include the soft leading
+        # edge so the threshold doesn't delay a drum with a ramped attack.
+        threshold = .001 if window[0] == 0 else .05
+        edge = left + np.argmax(window > threshold * window.max())
+        # The earliest analysis point is the boundary after sample zero.
+        edges.append(min(audio.shape[1] - 1, max(1, edge - 1)))
+    return np.array(edges, dtype=float)
 
 
-def preserve_attacks(buffer, audio, hits, times, pitches, rate):
-    """Use the pitched source at each attack and stretch the sustain."""
-    before, after, fade = (round(t * rate) for t in (.014, .026, .005))
-    ramp = np.linspace(0, 1, fade)
-    blend = np.r_[ramp, np.ones(before + after - 2 * fade), ramp[::-1]]
-    for hit, time, pitch in zip(hits, times, pitches):
-        center = round(time)
-        left = max(0, center - before)
-        right = min(buffer.shape[1], center + after)
-        if left >= right:
+@dataclass
+class WarpMap:
+    points: np.ndarray  # source frames
+    grid: np.ndarray    # output frames
+    levels: np.ndarray
+    tape_speeds: np.ndarray | None = None
+    fixed: bool = False
+    seek: float | None = None
+    pickup: float = 0
+
+
+def warp_map(clip, hits, source_rate, frames_per_beat, first, last, file_length, rate):
+    """Locate source and destination frames for each read head, including groove timing."""
+    beats, seconds = np.asarray(clip["warp_markers"], dtype=float).T
+    sources = seconds * source_rate
+    attacks = piecewise(hits, sources, beats)
+    groove = clip.get("groove")
+
+    if groove:
+        # Quantization moves source anchors before groove timing bends the grid.
+        divisions = groove["divisions"]
+        offsets, db = np.asarray(groove["steps"]).T
+        slots = np.arange(len(offsets))
+
+        def swing(t):
+            return t + np.interp(t * divisions, slots, offsets, period=len(slots))
+
+        if groove["quantize"] and len(hits):
+            attacks += groove["quantize"] * (np.floor(attacks * divisions + .5) / divisions - attacks)
+            keep = np.r_[np.diff(attacks) > 0, True]
+            hits, attacks = hits[keep], attacks[keep]
+            if len(hits) > 1:
+                beats, sources = attacks, hits
+        accents = 10 ** (np.interp(attacks * divisions, slots, db, period=len(slots)) / 20)
+    else:
+        accents = np.ones(len(hits))
+
+    def subdivision_levels(times):
+        # A subdivision inherits the last attack's accent.
+        if not groove or not len(hits):
+            return np.ones(len(times))
+        return accents[np.maximum(0, attacks.searchsorted(times) - 1)]
+
+    begin, end = first / frames_per_beat, last / frames_per_beat
+    if clip.get("warp_mode") == "repitch":
+        # Re-Pitch repositions on eighth-beat ticks. Swing moves the read
+        # position at each tick while the underlying marker slope sets pitch.
+        grid = np.arange(begin, end, .125)
+        local = grid
+        if groove:
+            knots = np.arange(math.floor(begin * divisions) - 2, math.ceil(end * divisions) + 3) / divisions
+            moved = swing(knots)
+            # A large global amount can move a division past its neighbor.
+            # Keep the later attack when two quantized events collide.
+            keep = np.r_[np.diff(np.minimum.accumulate(moved[::-1])[::-1]) > 0, True]
+            local = np.interp(grid, moved[keep], knots[keep])
+        points = piecewise(local, beats, sources)
+        speeds = np.diff(sources) / (np.diff(beats) * frames_per_beat)
+        speeds = speeds[np.searchsorted(beats[1:-1], local + 1e-10)]
+        levels = subdivision_levels(grid + .125)
+        # Coalesce a continuous trajectory into a single resampled read.
+        changes = abs(np.diff(points) - speeds[:-1] * frames_per_beat / 8) > 1e-6
+        keep = np.r_[True, changes | (abs(np.diff(speeds)) > 1e-10) | (np.diff(levels) != 0)]
+        return WarpMap(points[keep], grid[keep] * frames_per_beat, levels[keep], speeds[keep])
+
+    division = clip.get("preserve")
+    fixed = bool(division) or not len(hits)
+    if fixed:
+        # With every transient deleted, Live falls back to half notes.
+        step = division or 2
+        grid = np.arange(math.floor(begin / step), math.ceil(end / step) + 2) * step
+        points = piecewise(grid, beats, sources)
+        levels = subdivision_levels(grid + step / 2)
+    else:
+        # Keep the slice under a trim and the following attack's pre-roll.
+        left = max(0, attacks.searchsorted(begin, side="right") - 1)
+        right = attacks.searchsorted(end) + 2
+        grid, points = attacks[left:right].copy(), hits[left:right].copy()
+        levels = accents[left:right]
+        if grid[-1] < end or len(grid) == 1:
+            boundary = piecewise(file_length, sources, beats)
+            grid = np.r_[grid, boundary]
+            points = np.r_[points, file_length]
+
+    # Compressed slices seek to the mapped position. Stretched slices
+    # resume at the pitched read head, possibly inside a repeat.
+    seek = None
+    pickup = 0
+    if not fixed or (division and grid[0] < begin and not groove):
+        origin = piecewise(begin, beats, sources)
+        speed = 2 ** (clip.get("transpose", 0) / 12) * source_rate / rate
+        projected = points[0] + (begin - grid[0]) * frames_per_beat * speed
+        if fixed:
+            seek = origin if projected < origin else None
+        elif grid[0] > begin and max(abs(projected - origin), points[0] - origin) >= .002 * source_rate:
+            grid, points = np.r_[begin, grid], np.r_[origin, points]
+            levels = np.r_[levels[0], levels]
+        else:
+            continuing = grid[0] < begin and projected > origin
+            if not (continuing and groove):
+                # Merge a nearby attack but keep its clock for the first turn.
+                seek = projected if continuing else None
+                pickup = origin - projected if grid[0] > begin else 0
+                grid[0], points[0] = begin, origin
+    if groove:
+        grid = swing(grid)
+    return WarpMap(points, grid * frames_per_beat, levels, fixed=fixed, seek=seek, pickup=pickup)
+
+
+def repitch(audio, warp, first, last, source_rate):
+    """Overlap the two tape heads over 12 ms of the incoming source."""
+    points, grid, levels, speeds = warp.points, warp.grid, warp.levels, warp.tape_speeds
+    result = np.zeros((2, last-first), dtype=np.float32)
+    starts = np.rint(grid).astype(int)
+    for i, (start, end) in enumerate(pairwise(np.r_[starts, last])):
+        width = min(start - first, round(.012 * source_rate / speeds[i]))
+        left = start - width
+        origin = points[i] + (left - grid[i]) * speeds[i]
+        mix_read(result[:, left-first:end-first], audio, origin, speeds[i], levels[i], width)
+    return result
+
+
+def mix_read(dest, audio, source, speed, gain, fade, elapsed=0, crossfade=True):
+    """Blend a new constant-speed read into the outgoing head's overlap."""
+    length = dest.shape[1]
+    if abs(speed - 1) < 1e-10 and abs(round(source) - source) < 1e-6:
+        data = read_frames(audio, round(source), length)
+    else:
+        data = pitched_read(audio, source, speed, length)
+    data *= gain
+    count = min(length, fade - elapsed)
+    if count > 0:
+        ramp = np.arange(elapsed, elapsed + count) / fade
+        data[:, :count] *= ramp
+        if crossfade:
+            dest[:, :count] *= 1 - ramp
+    dest += data
+
+
+def repeat_bounds(snaps, source, limit, speed, turn):
+    """Snap the second half of the slice to analysis points, leaving overlap at the turn."""
+    def previous(frame):
+        index = snaps.searchsorted(frame, side="right")
+        return snaps[index - 1] if index else frame
+
+    left = previous((source + limit) / 2)
+    right = previous(limit - turn * speed)
+    if right <= left:
+        # A short slice may have just one usable interval. Read through
+        # its last sample and shorten the overlap to the available tail.
+        index = snaps.searchsorted(left, side="right")
+        right = snaps[index] - 1 if index < len(snaps) else limit
+        if right < limit:
+            turn = max(turn // 2, round((limit - right) / speed))
+    return left, right, turn
+
+
+def wrap_read(position, left, right):
+    """Resume a trimmed slice inside the final pass, counting elapsed repeats."""
+    if position <= right or right <= left:
+        return position, 0
+    count = math.ceil((position - right) / (right - left) - 1e-8)
+    return position - count * (right - left), count
+
+
+def turn_time(span, speed):
+    # A skipping read turns on the last frame before the snap point.
+    # Round each leg separately so its phase repeats on every pass.
+    return math.ceil(round(span / speed, 8)) - 1 if speed > 1 else math.floor(span / speed)
+
+
+def gated_fade(finish, stop, width, span, available, played):
+    """The gate silences further passes but their clock still cues the next fade."""
+    if stop <= finish + width:
+        return finish - width, width
+    stride = span - width
+    if stride <= 0:
+        return stop - width, width
+    # Count silent passes up to the overlap before the next trigger.
+    count = math.ceil((stop - finish - width) / stride)
+    if available > played + count * span:
+        return stop - width, width
+    elapsed = count * stride
+    if elapsed < width:  # The outgoing pass is still fading.
+        onset = finish + elapsed
+        return onset, min(width, stop - onset)
+    return min(stop, finish + elapsed) - width, width
+
+
+def beats_audio(audio, source_rate, warp, speeds, clip, first, last, rate):
+    """Read at the slice's pitch. Loop only the tail that needs stretching."""
+    points, grid = warp.points, warp.grid
+    starts = np.rint(grid).astype(int)
+    # Keep fractional trigger phase for interpolated reads. At native
+    # speed the read head always addresses a whole source frame.
+    hits = points.astype(float, copy=True)
+    hits[:-1] += (starts[:-1] - grid[:-1]) * speeds
+    np.floor(hits[:-1] + 1e-8, where=speeds == 1, out=hits[:-1])
+    output = np.zeros((2, last - first), dtype=np.float32)
+    mode = clip.get("transient_loop", "alternate")
+    envelope = clip.get("transient_envelope", 100)
+    # The measured exponential time constant spans 15.5 to 620 ms.
+    decay = rate * .0155 * 40 ** (envelope / 100)
+    snaps = np.rint(np.asarray(clip.get("snap_points", ())) * source_rate)
+    edge = round(rate * .010)
+
+    def grain(end, anchor, head, step):
+        # Each grain inherits the overlap scheduled by its predecessor.
+        left, right = max(first, begin), min(last, end)
+        if left < right:
+            origin = head + (left - anchor) * step
+            mix_read(output[:, left-first:right-first], audio, origin, step, warp.levels[i], fade,
+                     elapsed=left - begin, crossfade=mode != "off")
+
+    tails = []
+    begin, fade = max(first, starts[0]), 0
+    continued = None
+    for i, (start, stop) in enumerate(pairwise(starts)):
+        source, limit = hits[i:i+2]
+        speed = speeds[i]
+        length = round((limit - source) / speed)
+        duration = stop - start
+        if min(length, duration) <= 0:
             continue
-        speed = 2 ** (pitch / 12)
-        offset = hit + (left - time) * speed
-        attack = pitched_read(audio, offset, speed, right - left)
-        start = left - center + before
-        region = buffer[:, left:right]
-        region += (attack - region) * blend[start:start + right - left]
-
-
-def stretch_spans(audio, rate, markers, starts, pitches, last):
-    """Anchor a new Rubber Band read at each marker or change of pitch."""
-    targets, sources, ratios = markers
-    knots = np.rint(targets[1:-1]).astype(np.int64)
-    starts = np.rint(starts).astype(np.int64)
-    first = starts[0]
-    changes = starts[1:][np.diff(pitches) != 0]
-    edges = np.unique(np.clip(np.r_[first, knots, changes, last], first, last))
-    widths = np.pad(np.diff(edges), 1)
-    # Blend the two locally anchored reads around a marker. A transient can
-    # otherwise fall just outside both reads because of stretcher residuals.
-    overlaps = np.minimum(np.minimum(widths[:-1], widths[1:]) // 2, round(.004 * rate))
-    buffer = np.zeros((2, last - first), dtype=np.float32)
-    for begin, end, fade_in, fade_out in zip(edges, edges[1:], overlaps, overlaps[1:]):
-        i = np.searchsorted(knots, begin, side="right")
-        ratio = ratios[i]
-        pitch = pitches[np.searchsorted(starts, begin, side="right") - 1]
-        source_start = sources[i] + (begin - targets[i]) / ratio
-        # Outside the mapped extent the file is silent. Clamp the rendered
-        # region before stretching so a trim far past EOF stays inexpensive.
-        left = max(begin - fade_in, math.ceil(begin - source_start * ratio))
-        right = min(end + fade_out, math.ceil(begin + (audio.shape[1] - source_start) * ratio))
-        if left >= right:
-            continue
-        segment = stretch(audio, source_start + (left - begin) / ratio, right - left, ratio, rate, pitch)
-        for boundary, width, direction in ((begin, fade_in, 1), (end, fade_out, -1)):
-            lo, hi = max(left, boundary - width), min(right, boundary + width)
+        seeking = i == 0 and (start < first or warp.seek is not None)
+        cursor, head = start, source
+        if seeking:
+            cursor = first
+            head = warp.seek if warp.seek is not None else source + (first - start) * speed
+        if mode == "off":
+            width = min(edge, duration, length)
+            span = turn_time(points[i+1] - points[i], speed)
+            if seeking:
+                if length <= edge or first >= stop - width:
+                    continue
+                # On entry even a gated slice can resume in a later pass.
+                head, _ = wrap_read(head, round(points[i]), round(points[i+1]) - width * speed)
+                if speed == 1:
+                    head = math.floor(head + 1e-8)
+                length = round((limit - head) / speed)
+            finish = min(stop, cursor + length)
+            grain(finish, cursor, head, speed)
+            lo, hi = max(first, finish-width), min(last, finish)
             if lo < hi:
-                ramp = width + direction * np.arange(lo - boundary, hi - boundary)
-                segment[:, lo-left:hi-left] *= ramp / (2 * width)
-        buffer[:, left - first:right - first] += segment
-    return buffer
+                output[:, lo-first:hi-first] *= (finish - np.arange(lo, hi)) / width
+            available, played = stop - cursor, length
+            if speed > 1:
+                # Count the partial output frame at the start of a skipping read.
+                available = math.floor(grid[i+1] + .5) - (first if seeking else math.floor(grid[i]))
+                played = turn_time(points[i+1] - head, speed) if seeking else span
+            begin, fade = gated_fade(finish, stop, width, span, available, played)
+            tail = max(start, first)
+        else:
+            turn = round(source_rate * .015 / speed)
+            width = min(round(source_rate * .012 / speed), duration)
+            transition = stop - width
+            uninterrupted = continued is not None and abs(continued - source) < .002 * source_rate
+            if uninterrupted:
+                # Keep the preceding read's phase and the new slice's clock.
+                head = continued
+                source = points[i] + (start - grid[i]) * speed
+            elif seeking:
+                if min(length, stop - first) <= turn:
+                    continue
+                if speed == 1:
+                    head = math.floor(head + 1e-8)
+
+            # Reserve the full switch time before snapping the loop.
+            direction = speed
+            deadline = min(last, transition - turn)
+            period = 0
+            if length > width and turn:
+                left, right, turn = repeat_bounds(snaps, source, limit, speed, turn)
+                period = turn_time(right - left, speed)
+            if period > 0:
+                skipped = 0
+                if seeking:
+                    # Start directly on the next slice if its pre-roll reaches the loop.
+                    remaining = stop - first
+                    if warp.fixed and first - start >= remaining and limit - remaining * speed >= left:
+                        continue
+                    head, skipped = wrap_read(head, left, right)
+                if uninterrupted:
+                    change = math.floor(grid[i] + (right - points[i]) / speed)
+                else:
+                    anchor = head - warp.pickup if i == 0 and not seeking else head
+                    change = cursor + turn_time(right - anchor, speed)
+                # Only fixed divisions require complete repeats.
+                if warp.fixed:
+                    repeats = max(0, (duration - length) // period) - skipped
+                    if repeats < 0:
+                        continue
+                    deadline = min(deadline, change + repeats * period)
+                while duration > length and change < deadline:
+                    grain(change + turn, cursor, head, direction)
+                    direction = -direction if mode == "alternate" else speed
+                    head = right if direction < 0 else left
+                    begin = cursor = change
+                    fade = turn
+                    change += period
+                transition = min(transition, change)
+            if seeking and transition <= first:
+                begin, fade = first, 0
+                continue
+            grain(transition + width, cursor, head, direction)
+            continued = head + (stop - cursor) * speed if direction > 0 else None
+            if i == 0 and length < width:
+                # An opening pickup shorter than the overlap has no prior
+                # head. Start it at the incoming slice's pre-roll position.
+                entry = grid[i+1] - (points[i+1] - points[i]) / speed
+                first_read = round(entry) + (speed > 1)
+                hits[i+1] = source + (stop - first_read) * speed
+            begin, fade = transition, width
+            tail = start + length
+        if envelope < 100 and tail < stop:
+            tails.append((tail, stop))
+    for tail, stop in tails:
+        lo, hi = max(first, tail), min(last, stop)
+        if lo < hi:
+            output[:, lo-first:hi-first] *= np.exp(-np.arange(lo-tail+1, hi-tail+1) / decay)
+    return output
 
 
-def mapped_audio(clip, audio, frames_per_beat, rate, frames, preroll, hits):
-    beats, seconds = np.asarray(clip["warp_markers"], dtype=np.float64).T
-    targets, sources = beats * frames_per_beat, seconds * rate
-    ratios = np.diff(targets) / np.diff(sources)
-    markers = targets, sources, ratios
-    # Map detected attacks once, extending the outermost marker slopes.
-    spans = np.searchsorted(sources[1:-1], hits)
-    times = targets[spans] + (hits - sources[spans]) * ratios[spans]
+def mapped_audio(clip, audio, frames_per_beat, rate, frames, preroll, hits, source_rate):
     lanes = clip.get("envelopes", {})
-    pitch = lanes.get("pitch")
+    tape = clip.get("warp_mode") == "repitch"
+    pitch = None if tape else lanes.get("pitch")
     transpose = clip.get("transpose", 0)
+    # The first output sample may already be partway through a source frame.
+    delay = 0 if tape else timeline_frame(clip["start"], frames_per_beat) - clip["start"] * frames_per_beat
 
     def render(first, last, origin):
-        # Beats holds pitch between attacks. Sample just inside each new slice.
-        region = slice(*np.searchsorted(times, [first, last]))
-        starts = np.r_[first, times[region]]
+        # The trim is continuous even when the output buffer begins on a
+        # rounded frame. Loop runs already use the sampled local clock.
+        phase = 0 if tape or clip["loop"] else first - (origin - preroll)
+        warp = warp_map(
+            clip, hits, source_rate, frames_per_beat, first - phase, last - phase, audio.shape[1], rate)
+        if tape:
+            return repitch(audio, warp, first, last, source_rate)
+        warp.grid += phase
+        grid = warp.grid[:-1]
+        pitches = transpose
         if pitch:
-            sample_at = starts + .075 * frames_per_beat
-            sample_at[starts < first + .005 * rate] = first + .1 * frames_per_beat
+            # Beats samples the pitch envelope just inside each slice.
+            sample_at = grid + .075 * frames_per_beat
+            sample_at[grid < first + .005 * rate] = first + .1 * frames_per_beat
             if "offset" in pitch:
                 sample_at = local_frames(pitch, sample_at - origin, frames_per_beat)
             pitches = np.clip(transpose + sample_lane(pitch["points"], sample_at, frames_per_beat), -48, 48)
-        else:
-            pitches = np.full(len(starts), transpose)
-        result = stretch_spans(audio, rate, markers, starts, pitches, last)
-        if len(starts) > 1 and np.any(pitches):
-            preserve_attacks(result, audio, hits[region], times[region] - first, pitches[1:], rate)
-        return result
+        speeds = np.broadcast_to(np.exp2(pitches / 12) * source_rate / rate, grid.shape)
+        return beats_audio(audio, source_rate, warp, speeds, clip, first, last, rate)
 
-    origin = clip["offset"] * frames_per_beat
+    offset = clip["offset"]
+    if not tape:
+        offset = round(offset * TIME_TICKS) / TIME_TICKS
+    origin = offset * frames_per_beat + delay
+
+    def positions_for(settings):
+        return local_frames(settings, np.arange(frames) - preroll + delay, frames_per_beat)
+
     if clip["loop"]:
-        positions = local_frames(clip, np.arange(frames) - preroll, frames_per_beat)
+        positions = positions_for(clip)
         end = math.ceil(clip["loop_end"] * frames_per_beat)
         indices = np.minimum(np.floor(positions + .5 + 1e-8).astype(np.int64), end - 1)
         # Linked pitch repeats with the audio. Only an independent pitch
@@ -276,7 +538,7 @@ def mapped_audio(clip, audio, frames_per_beat, rate, frames, preroll, hits):
         output = render(first, first + frames, origin)
     if gain := lanes.get("gain"):
         if "offset" in gain:
-            positions = local_frames(gain, np.arange(frames) - preroll, frames_per_beat)
+            positions = positions_for(gain)
         elif not clip["loop"]:
             positions = origin + np.arange(frames) - preroll
         level = sample_lane(gain["points"], positions, frames_per_beat)
@@ -337,16 +599,12 @@ def track_audio(clips, root, rate, tempo):
     buffer = np.zeros((2, max(1, end)), dtype=np.float32)
 
     @cache
-    def sample(path, mapped):
-        audio, sr = load_sample(root / path)
-        if mapped and sr != rate:
-            length = math.ceil(audio.shape[1] * rate / sr)
-            return resample(audio, sr, rate, 0, length), rate
-        return audio, sr
+    def sample(path):
+        return load_sample(root / path)
 
     @cache
     def sample_attacks(path):
-        return attacks(sample(path, True)[0], rate)
+        return attacks(*sample(path))
 
     for clip, stop in schedule:
         entry = clip["start"] - clip.get("crossfade_in", 0)
@@ -354,14 +612,18 @@ def track_audio(clips, root, rate, tempo):
         begin = max(0, start)
         if stop <= begin or not clip["gain"]:
             continue
-        mapped = "warp_markers" in clip
-        source, source_rate = sample(clip["sample"], mapped)
+        path = clip["sample"]
+        source, source_rate = sample(path)
         frames = stop - start
-        if mapped:
+        if "warp_markers" in clip:
             preroll = timeline_frame(clip["start"], frames_per_beat) - start
-            pitched = clip.get("transpose") or "pitch" in clip.get("envelopes", {})
-            hits = sample_attacks(clip["sample"]) if pitched else np.empty(0, dtype=int)
-            audio = mapped_audio(clip, source, frames_per_beat, rate, frames, preroll, hits)
+            if "onsets" in clip:
+                hits = np.asarray(clip["onsets"]) * source_rate
+            elif clip.get("groove") or not (clip.get("preserve") or clip.get("warp_mode") == "repitch"):
+                hits = sample_attacks(path)
+            else:
+                hits = np.empty(0)
+            audio = mapped_audio(clip, source, frames_per_beat, rate, frames, preroll, hits, source_rate)
         else:
             # Unwarped clip envelopes are dormant. Transpose changes the source
             # increment, including the distance covered during crossfade preroll.
