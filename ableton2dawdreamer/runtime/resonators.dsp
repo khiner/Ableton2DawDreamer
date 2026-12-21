@@ -38,9 +38,11 @@ with {
     a = scaleStep(step);
     b = scaleStep(step + 1);
 };
-pitch(1) = select2(useScale & (scaleMask > 0), tunedPitch(note), scaledPitch(noteDegree)) + fine(1);
-pitch(i) = select2(useScale & (scaleMask > 0), tunedPitch(note + relative(i)),
-                   scaledPitch(noteDegree + relativeDegree(i))) + fine(i);
+// The first resonator tunes the whole bank, even when its output is muted.
+pitch(1) = bankPitch(0,0,0);
+pitch(i) = bankPitch(relative(i),relativeDegree(i),fine(i));
+bankPitch(semitones,degrees,detune) = fine(1) + detune +
+    select2(useScale & (scaleMask > 0), tunedPitch(note + semitones), scaledPitch(noteDegree + degrees));
 
 readHeadSlew(x) = tick ~ _
 with {

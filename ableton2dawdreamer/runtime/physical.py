@@ -5,8 +5,13 @@ from . import noise_stream, patch_source
 from .parameters import knob
 from .performance import HOST_CONTROLS
 
+BLOCK = 512
 STRIKE_SYNTHS = {"collision", "electric", "tension"}
 SYNTHS = {"analog", *STRIKE_SYNTHS}
+
+
+def block_start(frame):
+    return frame - frame % BLOCK
 
 
 def modes(shape, quality, aspect_ratio):
@@ -53,11 +58,10 @@ def corpus_source(controls, lanes, midi):
 
 
 def instrument_source(device, rate, name):
-    """Specialize the patch and connect either native MIDI or scheduled voice inputs."""
+    """Specialize the patch and expose MIDI controls only for native voices."""
     kind = device["kind"]
     controls = device["controls"] | dict.fromkeys(HOST_CONTROLS.values(), 0)
     lanes = device.get("automation") or ()
-    glide = float(device.get("poly_glide", 0))
     extra = ()
     if kind == "collision":
         extra = _geometry(controls, "1", "2")
@@ -65,23 +69,22 @@ def instrument_source(device, rate, name):
         controls["stream"] = noise_stream(name)
         extra = tension_source(controls, rate, lanes)
     elif kind == "analog":
-        controls["glide"] = glide
+        controls["glide"] = float(device.get("poly_glide", 0))
+        # Scheduled voices share a tick clock from the first attack's block.
+        first = device.get("first_frame")
+        controls["clockOrigin"] = -1 if first is None else block_start(first)
         for stage in ("oscillator", "amplifier"):
             for i in (1, 2):
                 controls[f"{stage}Enabled{i}"] = int(controls[f"{stage}{i}"] > 0)
     program = patch_source(kind, controls, lanes, (*extra, "bend = midiBend*bendRange;"))
-    if device.get("explicit_voice"):
-        entry = "process(f,v,g,a,prior) = synth(f,v,g,prior)" if glide else "process(f,v,g,a) = voice(f,v,g)"
-        return program + entry + " : *(a),*(a);"
-    if device.get("mono_schedule"):
-        return program + "process = voice;"
-    program += """
+    if device.get("explicit_voice") or device.get("mono_schedule"):
+        return program
+    return program + """
 freq = hslider("freq",440,1,24000,.01);
 gain = hslider("gain",1,0,1,.001);
 gate = button("gate");
 effect = _,_;
 """
-    return program + ("process(prior) = synth(freq,gain,gate,prior);" if glide else "process = voice(freq,gain,gate);")
 
 
 def decay_scale(decay, shape):
@@ -201,14 +204,14 @@ def strike_notes(notes, rate, tempo, device):
     # Tension's clock keeps running across gaps. Its ticks are aligned
     # 32 frames ahead of the corresponding millisecond boundary.
     tension = kind == "tension"
-    block, origin, active_until = 512, -32 if tension else 16, 0
+    origin, active_until = -32 if tension else 16, 0
 
     def frame_at(beat):
         return math.ceil(round(beat * frames_per_beat, 8))
 
     def align(frame):
         snapped = frame - (frame - origin) % tick
-        return snapped + tick if snapped < frame // block * block else snapped
+        return snapped + tick if snapped < block_start(frame) else snapped
 
     result = []
     for pitch, velocity, beat, duration in sorted(notes, key=lambda n: n[2]):
@@ -218,7 +221,7 @@ def strike_notes(notes, rate, tempo, device):
             duration = max(1, align(frame_at(beat + duration)) - start) / frames_per_beat
         else:
             # Electric and Collision pause their clocks after release.
-            origin += max(0, frame // block * block - active_until)
+            origin += max(0, block_start(frame) - active_until)
             start = align(frame)
             held = duration*60/tempo
             if kind == "electric":
@@ -227,6 +230,6 @@ def strike_notes(notes, rate, tempo, device):
             else:
                 seconds = collision_tail(controls, (pitch, velocity, held))
             end = start + rate*(seconds + .09)
-            active_until = max(active_until, (math.ceil(end / block) + 1)*block)
+            active_until = max(active_until, (math.ceil(end / BLOCK) + 1)*BLOCK)
         result.append((pitch, velocity, start / frames_per_beat, duration))
     return result

@@ -44,14 +44,15 @@ lfoSwitch(1,i,t,trigger) = rise(t,p.lfoDelay(i),p.lfoFade(i))*wave with {
 };
 
 tuned(note) = select2(ma.SR==48000,261.5374,261.4788)*octaveRatio(note/12);
-// Analog starts a new oscillator on a millisecond grid offset 16 samples
-// into each 512-frame Live block. The pitch settles with a short phase lag.
+// The first attack starts a millisecond grid 16 frames into its Live block.
+// The pitch settles with a short phase lag.
 phaseOffset(wave,note,f) = ma.frac((frames+lag)*f/ma.SR) with {
-    frames = ba.time%512-15-tickStart(16);
+    clock = select2(p.clockOrigin>=0,ba.time%512,ba.time-p.clockOrigin)-16;
+    frames = 1+clock%tickFrames;
     k = note/12;
     lag = select2(wave==2,k*(-14.14 + k*(1.69-.049*k)),-13.5);
 };
-osc(i,key,t,trigger,mod) = p.oscillator(i)*(wave+p.sub(i)*sub) with {
+osc(i,key,t,trigger,mod,running) = p.oscillator(i)*(wave+p.sub(i)*sub) with {
     depth = p.OscillatorEnvAmount(i);
     sweep = ma.signum(depth)*.125*pow(576,abs(depth))*max(0,1-t/p.pitchTime(i));
     l = p.OscillatorLFOModPitch(i);
@@ -59,10 +60,11 @@ osc(i,key,t,trigger,mod) = p.oscillator(i)*(wave+p.sub(i)*sub) with {
     f = min(.47*ma.SR,tuned(note));
     offset = phaseOffset(p.wave(i),note,f);
     step = min(.47,f*p.multiplier(i)/ma.SR);
-    master = os.hsp_phasor(1,f,trigger,offset);
+    clockHz = f*running;
+    master = os.hsp_phasor(1,clockHz,trigger,offset);
     ramp = slave(p.multiplier(i));
     slave(1) = master;
-    slave(multiple) = phase(f*multiple,trigger | (master<master'));
+    slave(multiple) = phase(clockHz*multiple,trigger | (master<master'));
     saw(u) = 2*u-1-os.polyblep(step,u);
     width = unit(p.width(i)+p.OscillatorLFOModPW(i)*mod);
     duty = .037+.463*width;
@@ -74,7 +76,7 @@ osc(i,key,t,trigger,mod) = p.oscillator(i)*(wave+p.sub(i)*sub) with {
     shape(1) = .714*saw(ma.frac(ramp+.5));
     shape(2) = pulse;
     shape(3) = 1.29*no.noise;
-    subPhase = os.hsp_phasor(1,f/2,trigger,offset/2);
+    subPhase = os.hsp_phasor(1,clockHz/2,trigger,offset/2);
     sub = subTone(int(p.sub(i)>0),p.wave(i));
     subTone(0,w) = 0;
     subTone(1,0) = sin(2*ma.PI*subPhase);
@@ -120,7 +122,10 @@ layer(f,v,g,prior,u) = par(i,2,stereo(i+1)) :> _,_ with {
     env(i) = envelope(i,g,v);
     source(i) = oscillator(p.oscillatorEnabled(i),i);
     oscillator(0,i) = 0;
-    oscillator(1,i) = osc(i,note,age,resetPhase,mod(i));
+    // Oscillators coast for 100 ms beyond the last amplifier release tick.
+    releaseTicks = 1 + int(max(p.release(3),p.release(4))*ma.SR/tickFrames);
+    running = p.freeRun(3) | p.freeRun(4) | (elapsed(g>0) < .1 + releaseTicks*tickFrames/ma.SR);
+    oscillator(1,i) = osc(i,note,age,resetPhase,mod(i),running);
     noise = 1.43*p.noiseLevel*fi.lowpass(1,p.noiseColor,no.noise);
     balance(i,x) = select2(i==1,sin(angle(1-x)),sin(angle(x)));
     send(1,1,j) = 0;
@@ -146,7 +151,7 @@ layer(f,v,g,prior,u) = par(i,2,stereo(i+1)) :> _,_ with {
              +mod(i)*p.AmplifierLFOPanMod(i)+env(i+2)*p.AmplifierEnvPanMod(i)));
     stereo(i) = amp(i)*sin(ma.PI/2-pan(i)), amp(i)*sin(pan(i));
 };
-synth(f,v,g,prior) = par(u,p.unison,layer(f,v,g,prior,u):par(ch,2,unisonDelay(u))) :> _,_ : *(level),*(level)
+voiceGlide(f,v,g,prior) = par(u,p.unison,layer(f,v,g,prior,u):par(ch,2,unisonDelay(u))) :> _,_ : *(level),*(level)
 with { level = p.level*sqrt(2); };
 
-voice(f,v,g) = synth(f,v,g,0);
+voice(f,v,g) = voiceGlide(f,v,g,0);

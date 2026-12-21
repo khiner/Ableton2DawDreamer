@@ -8,11 +8,10 @@ import numpy as np
 import soundfile as sf
 
 from ableton2dawdreamer.resonators import parse_effect
-from ableton2dawdreamer.runtime.render import render
 from tests.live_set_xml import envelope, saved_device, set_value, signal_set
-from tests.test_device_routing import moved_project
+from tests.test_device_routing import audio_track, moved_project
 from tests.test_mix_stems import strip
-from tests.test_render import render_cli
+from tests.test_render import render_audio, render_cli
 
 
 def resonators(**settings):
@@ -79,19 +78,14 @@ class ResonatorsTests(unittest.TestCase):
             for rate in (44100, 48000):
                 sample = np.zeros((rate, 2), dtype=np.float32)
                 sample[[512, rate * 3 // 4, rate * 19 // 20], 0] = .5
-                sf.write(root / "excitation.wav", sample, rate, subtype="FLOAT")
-                track = strip("track")
-                track["audio_clips"] = [dict(sample="excitation.wav", start=0, end=2, offset=0,
-                                             gain=1, loop=False, fade_in=0, fade_out=0)]
+                track = audio_track(root, "track", rate, sample)
                 effect = dict(kind="resonators", controls=dict(on2=1, wet=1, decay=100,
                                                                color=0, note=12, pitch2=-24))
                 main = strip("Main", effects=[effect])
                 song = dict(tempo=120, end=2, tracks=[track], returns=[], main=main)
 
                 def audio():
-                    path = root / "render.wav"
-                    render(song, path, rate, root=root, tail=.75)
-                    return sf.read(path, dtype="float32")[0]
+                    return render_audio(song, rate, root=root, tail=.75, dtype="float32")
 
                 with self.subTest(rate=rate):
                     effect["tuning"] = dict(first=-12, pitches=[-10000])
@@ -117,25 +111,21 @@ class ResonatorsTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             effect = dict(kind="resonators", controls=dict(
-                wet=1, color=100, on2=1, use_scale=1, scale_root=5, tune2=25,
+                wet=1, color=100, on1=0, on2=1, use_scale=1, scale_root=5, tune1=45, tune2=-20,
                 scale_mask=sum(1 << interval for interval in (0, 2, 3, 5, 7, 8, 10)),
                 pitch_degree2=2,
             ))
-            track = strip("source", effects=[effect])
-            song = dict(tempo=120, end=1, tracks=[track], returns=[], main=strip("Main"))
-            track["audio_clips"] = [dict(sample="pulse.wav", start=0, end=1, offset=0,
-                                         gain=1, loop=False, fade_in=0, fade_out=0)]
             for rate in (44100, 48000):
                 sample = np.zeros((rate // 2, 2), dtype=np.float32)
                 sample[64, 0] = .5
-                sf.write(root / "pulse.wav", sample, rate, subtype="FLOAT")
+                track = audio_track(root, "source", rate, sample)
+                track["effects"] = [effect]
+                song = dict(tempo=120, end=1, tracks=[track], returns=[], main=strip("Main"))
                 period = round(rate / (440 * 2 ** ((56.25 - 69) / 12)))  # A-flat and 25 cents.
                 for mode, width in ((0, 1), (1, 0)):
                     with self.subTest(rate=rate, mode=mode):
                         effect["controls"].update(mode=mode, width=width)
-                        output = root / "mix.wav"
-                        render(song, output, rate, root=root, tail=0)
-                        signal, _ = sf.read(output, dtype="float32")
+                        signal = render_audio(song, rate, root=root, tail=0, dtype="float32")
                         first = signal[64 + period - 3:64 + period + 4, 0]
                         repeat = signal[64 + 2*period - 3:64 + 2*period + 5, 0]
                         self.assertGreater(np.max(first), .01)

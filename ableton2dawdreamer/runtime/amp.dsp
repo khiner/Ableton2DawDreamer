@@ -25,13 +25,17 @@ taper(x,low,mid,upper,high) = low + (mid-low)*min(1,(x-1)/1.5)
 
 // A brighter response at low gain, and a variable low end on the
 // high-gain channels. The end stop on the gain pot disconnects the input.
+// Clean has a high-slope section above noon and stops increasing at nine.
+clean = model==0;
+cleanDrive = 1 + t + .2*min(t,1.25)^2 - .4*max(0,t-2.5)
+    with { t = min(4,max(0,gain-5)); };
 drive = fi.svf.hs(3700,.65,brightness)
       : fi.svf.ls(220,.52,0-boost)
       : *(ba.db2linear(inputDB+driveDB+boost)*(gain>0)) with {
     inputDB = pick(-15.79,-7.58,-13.79,-4.52,10.83,30.72,-24.36);
     driveDB = taper(gain,pick(-23,-25,-19,-26,-44,-44,-11),pick(-9,-10,-10,-9.5,-26,-26,-4.6),
-                    pick(10,12,5.4,7.4,5.6,5.6,7.2),pick(12,13,10,14,20,20,15));
-    brightness = tone(10-gain,pick(8,11,8,9,17,17,0),pick(4,7,13,14,1,1,0));
+                    pick(0,12,5.4,7.4,5.6,5.6,7.2),pick(0,13,10,14,20,20,15)) + clean*ba.linear2db(cleanDrive);
+    brightness = tone(10-gain,pick(8,11,8,9,17,17,0),pick(.5,7,13,14,1,1,0));
     boost = pick(0,0,0,0,1,1,0)*15*min(1,abs(gain-5)/2);
 };
 
@@ -42,37 +46,46 @@ air = fi.svf.hs(4300,.57,tone(hslider("presence",5,0,10,.001),pick(15,15,13,5,6,
 
 // Split the frequency-dependent saturation threshold around the nonlinear
 // stage so its two shelves cancel in the small-signal limit.
-limitDB = pick(-9,-20.3,-.55,-24.81,-36.6,-24.5,1);
+limitDB = pick(-20.5,-20.3,-.55,-24.81,-36.6,-24.5,1);
 headroom(sign) = fi.svf.bell(110,pick(1,1.55,1,1,2.55,1.3,1),sign*pick(0,6,0,0,15,5,0))
                : fi.svf.ls(290,pick(.57,.45,.84,.49,.45,.45,.45),
-                           sign*pick(14,-12+2*(gain-5),-3.74,4.53,6,11.5,14))
-               : fi.svf.hs(2050,.68,sign*pick(-5,4.2,-4.93,4.94,13.7,9,-3.68));
+                           sign*pick(6,-12+2*(gain-5),-3.74,4.53,6,11.5,14))
+               : fi.svf.hs(2050,.68,sign*pick(6,4.2,-4.93,4.94,13.7,9,-3.68));
 // Blues and Heavy drive the power stage as the master opens up.
 blues = model==2;
-master = select2(blues,standard,bluesLevel) with {
-    t = max(0,volume-5);
+above(level) = max(0,volume-level);
+master = pick(cleanLevel,standard,bluesLevel,standard,standard,standard,standard) with {
+    t = above(5);
+    cleanLevel = volume/5 + .6*above(50.0/9) + .4*above(20.0/3);
     standard = (min(1,volume/5)+t*(.6+.08*t))
              * ba.db2linear((model==5)*taper(max(1,volume),1.1,-1.4,-4.8,2));
-    bluesLevel = min(1.07,.018*min(1,volume)^3+.2455*max(0,volume-1))
-          + 4.43*max(0,volume-9)^4;
+    bluesLevel = min(1.07,.018*min(1,volume)^3+.2455*above(1)) + 4.43*above(9)^4;
 };
 masterDrive = pick(1,1,max(1,master),1,1,pow(max(.001,master),.38),1);
 // Model the Blues bass boost and phase lag with a bypass capacitor.
 // Its pole moves up as the volume pot opens.
 bypassCap(x) = x+boost*fi.lowpass(1,pole,x) with {
-    pole = 6+ma.SR*.031*max(0,volume-6.6);
-    boost = blues*min(1,10-volume)*ma.SR*.0086*(max(0,volume-5.55)+max(0,volume-6.6))/pole;
+    pole = 6+ma.SR*.031*above(6.6);
+    boost = blues*min(1,10-volume)*ma.SR*.0086*(above(5.55)+above(6.6))/pole;
 };
 masterTone = bypassCap : fi.svf.hs(3400,.5,rolloff) with {
-    rolloff = (model==6)*tone(volume,-7,-13) - blues*13*max(0,volume-9)^2;
+    rolloff = (model==6)*tone(volume,-7,-13) - blues*13*above(9)^2;
 };
-clip(x) = ma.tanh(x+bias)-ma.tanh(bias) with { bias=pick(.12,.23,.09,.15,.05,.07,.04); };
+// Clean's incremental gain rises with signal level before clipping at the rails.
+clip(x) = select2(clean,ma.tanh(x+bias)-ma.tanh(bias),v/pow(1+v^6,1.0/6)) with {
+    bias = pick(.12,.23,.09,.15,.05,.07,.04);
+    v = x*(.92+.42*abs(x)/(.05+abs(x)));
+};
 // Preserve the phase rotation of the wet path for parallel blends.
 phase(x) = delayed : fi.tf2(a,b,1,b,a) with {
     a = pick(.43,.55,.39,.41,.24,.27,.39);
     b = pick(.38,.49,.34,.43,-.15,-.18,.31);
     invert = fi.tf1(-.634,1,-.634);
-    delayed = select2(model==1,x,x : invert : invert : *(-1))@3;
+    // Keep Clean's low-frequency group delay constant in seconds.
+    groupDelay = 3 + 2*(1-a)/(1+a+b);
+    advance = clean*groupDelay*(1-ma.SR/48000);
+    pole = advance/(2-advance);
+    delayed = select2(model==1,x,x : invert : invert : *(-1))@2 : fi.tf1(pole,1,pole);
 };
 powerStage = headroom(-1) : *(masterDrive*ba.db2linear(0-limitDB)) : clip : headroom(1);
 channel = front : drive : stack : masterTone : powerStage : air : fi.highpass(1,18) : phase

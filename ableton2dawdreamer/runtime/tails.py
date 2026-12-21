@@ -208,11 +208,12 @@ def _resonators_tail(values, rate, tuning):
     keys = tuple(values("note", 48))
     low, high = min(keys), max(keys)
     degree = min(values("note_degree"))
+    root_tune = min(values("tune1")) / 100
     pitches = []
     for voice in range(1, 6):
         if not any(values(f"on{voice}")) or not any(values(f"gain{voice}", 1)):
             continue
-        tune = min(values(f"tune{voice}")) / 100
+        tune = root_tune + (min(values(f"tune{voice}")) / 100 if voice > 1 else 0)
         offsets = tuple(values(f"pitch{voice}")) if voice > 1 else (0,)
         if tuning:
             notes = tuning["pitches"]

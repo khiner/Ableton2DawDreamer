@@ -43,20 +43,23 @@ voice(freq, gain, gate) = out <: _,_ with {
     upper(n) = (n*hz<.46*ma.SR)*sin(angle(n*hz));
     overtone = (1-p.forkTineColor)*upper(6.27)+p.forkTineColor*upper(17.55);
     // Pickup geometry is in units of the pole spacing.
+    model(a,b) = select2(p.pickupModel,a,b);
     distance = pow(2,4.15*(p.pickupDistance-.5));
     // Zero centers the pole. The remaining travel spans 40 dB of offset.
     symmetry = p.pickupSymmetry;
-    offset = (symmetry>0)*ba.if(p.pickupModel,.5,.18)*pow(100,symmetry-.5);
+    offset = (symmetry>0)*model(.18,.5)*pow(100,symmetry-.5);
     motion = 3.5*pressure/pow(ratio,1.02);
-    excursion = motion*(tone*sin(phase)+.09*tine*overtone);
+    // The magnetic displacement trails the moving fork.
+    lag = model(atan(2*ma.PI*hz*.00015),0);
+    excursion = motion*(tone*sin(phase-lag)+.09*tine*overtone);
     speed = motion*(tone*cos(phase)+.55*tine*overtone);
-    position = (offset+ba.if(p.pickupModel,1.45,1)*excursion)/distance;
+    position = (offset+model(1,1.45)*excursion)/distance;
     // The two pickups differ most at large offsets. The first retains a
     // broad, saturating response beyond the narrow central field.
-    field = position/pow(1+position*position,ba.if(p.pickupModel,1.46,1.13))
-            + ba.if(p.pickupModel,.0002,.088)*position/sqrt(1+.002*position*position);
-    voltage = unit(time*2000)*ba.if(p.pickupModel,.187,.229)
-              *pow(ratio,ba.if(p.pickupModel,1.5,1.4))*speed*field;
+    field = position/pow(1+position*position,model(1.13,1.46))
+            + model(.088,.0002)*position/sqrt(1+.002*position*position);
+    voltage = unit(time*2000)*model(.229,.187)
+              *pow(ratio,model(1.4,1.5))*speed*field;
     noiseAt(toneControl) = no.noise : fi.lowpass(2,300*pow(35,toneControl));
     hammer = p.malletNoiseAmount*pow(2,keyboard*bipolar(p.malletNoiseKeyboardScaling))
             *noiseAt(p.malletNoisePitch)*exp((0-time)*300*pow(100,.5-p.malletNoiseDecay));
@@ -66,5 +69,6 @@ voice(freq, gain, gate) = out <: _,_ with {
     outputDb = min(30*(p.pickupAmpOut-.5),29.53*(p.pickupAmpOut-.5));
     amp = pow(2*p.volume,2)*(p.pickupAmpOut>0)*ba.db2linear(outputDb)
          *pow(2,keyScale(6,p.pickupAmpKeyboardScaling));
-    out = started*amp*(voltage + .25*velocity*(hammer+damper));
+    pickup = model(voltage : fi.highpass(1,40),voltage);
+    out = started*amp*(pickup + .25*velocity*(hammer+damper));
 };

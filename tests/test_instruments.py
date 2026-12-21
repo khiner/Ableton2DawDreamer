@@ -12,13 +12,11 @@ import soundfile as sf
 
 from ableton2dawdreamer.convert import convert, parse
 from ableton2dawdreamer.instruments import parse_instrument
-from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
 from tests.measure_operator_release import measure
 from tests.test_conversion import read_live_set, write_live_set
-from tests.test_render import render_cli
+from tests.test_render import ROOT, render_audio, render_cli
 
-ROOT = Path(__file__).resolve().parent.parent
 TAGS = {"Operator": "Operator", "Drift": "Drift", "Simpler": "OriginalSimpler", "Drum Sampler": "DrumCell"}
 
 
@@ -48,13 +46,9 @@ class InstrumentTests(unittest.TestCase):
         track["notes"] = [(60, 100, 0, .1)]
         controls = track["instrument"]["controls"]
         controls["decay"] = .02
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "drum.wav"
-            render(song, output, rate, tail=0)
-            trigger, _ = sf.read(output)
-            controls.update(drumGate=1, drumPan=-1)
-            render(song, output, rate, tail=0)
-            gated, _ = sf.read(output)
+        trigger = render_audio(song, rate, tail=0)
+        controls.update(drumGate=1, drumPan=-1)
+        gated = render_audio(song, rate, tail=0)
         self.assertGreater(np.max(np.abs(gated[:rate // 20, 0])), .01)
         self.assertLess(np.max(np.abs(gated[:, 1])), 1e-7)
         after_note_off = slice(rate // 10, rate // 5)

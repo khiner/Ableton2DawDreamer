@@ -9,13 +9,12 @@ import numpy as np
 import soundfile as sf
 
 from ableton2dawdreamer.audio_effects import parse_effect
-from ableton2dawdreamer.runtime.render import render
 from ableton2dawdreamer.tension import KNOBS, MODULATIONS, SWITCHES, tension
 from tests.live_set_xml import envelope, insert, read, saved_device
 from tests.test_device_routing import moved_project
 from tests.test_effects import RATES, process
 from tests.test_mix_stems import strip
-from tests.test_render import ROOT, render_cli
+from tests.test_render import ROOT, render_audio, render_cli
 
 
 AMP = dict(On=True, AmpType=2, Gain=5, Volume=5, Bass=5, Middle=5, Treble=5,
@@ -45,10 +44,7 @@ def strings(rate, notes, end, tail=0, **settings):
     dev = saved_device("StringStudio", string_settings(**settings))
     track = dict(strip("Keys"), instrument=tension(dev, 120), midi=[], notes=notes)
     song = dict(tracks=[track], main=strip("Main"), returns=[], tempo=120, end=end)
-    with TemporaryDirectory() as folder:
-        path = Path(folder)/"strings.wav"
-        render(song, path, rate, tail=tail)
-        return sf.read(path)[0]
+    return render_audio(song, rate, tail=tail)
 
 
 def string_note(rate, key=60, velocity=100, *, end=4, **settings):
@@ -569,6 +565,18 @@ class GuitarTests(unittest.TestCase):
                      ExcitatorVelocityVelMod=1, ExcitatorParameterX=1, ExcitatorParameterXVelMod=1,
                      ExcitatorDamping=.8, ExcitatorStiffness=.9)
             self.assertLess(abs(x[-rate//100:]).max(), 1e-6)
+
+    def test_clean_amp_drive_and_master(self):
+        controls = parse_effect(saved_device("Amp", AMP | dict(AmpType=0, Gain=6)), 120)["controls"]
+        for rate in RATES:
+            tone = np.sin(2*np.pi*327*np.arange(rate//4)/rate)
+            for level, expected in [(1/128, -59.12), (.5, -22.72)]:
+                x = np.column_stack((tone, tone)) * level
+                y = process("amp", x, rate, **controls)
+                self.assertAlmostEqual(10*np.log10(np.mean(y[rate//10:]**2)), expected, delta=1.25)
+                # Live's Clean master reaches 5/3 of its midpoint gain at 6.25.
+                louder = process("amp", x, rate, **(controls | {"volume": 6.25}))
+                np.testing.assert_allclose(louder, y * (5/3), atol=1e-6)
 
     def test_amplifiers_and_speakers(self):
         for rate in RATES:

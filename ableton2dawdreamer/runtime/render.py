@@ -460,7 +460,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 params = {p["label"]: p for p in processor.get_parameters_description()}
                 automate(processor, track_name, kind, params, lanes,
                          tempo=tempo, rate=rate, sample_rate=sample_rate, first_note=first_note,
-                         specialized=controls if kind in physical.SYNTHS or kind == "operator_fm" else ())
+                         specialized=controls if kind in voice_schedule.FIXED_VOICES else ())
             return processor
 
         def connect_voice(processor, buffer=None, suffix="_controls"):
@@ -496,23 +496,16 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                                                        retrigger_controls=retrigger)
             return voice_bank(buffers, "glide", sample_host_voices=True)
 
-        poly_glide = instrument.get("poly_glide")
+        glide = instruments.poly_glide_buffer(notes, tempo, sample_rate) if instrument.get("poly_glide") else None
         slots = voice_schedule.allocate(instrument, notes, tempo, sample_rate, release)
-        glide = instruments.poly_glide_buffer(notes, tempo, sample_rate) if poly_glide else None
         if slots:
-            limit_frames = None if render_limit is None else math.ceil(render_limit * sample_rate)
-
-            def slot_buffers():
-                for slot in slots:
-                    buffer = voice_schedule.control_buffer(slot, sample_rate, release, limit_frames)
-                    if glide is not None:
-                        lane = glide[0, :buffer.shape[1]]
-                        buffer = np.vstack((buffer, np.pad(lane, (0, buffer.shape[1] - len(lane)))))
-                    yield buffer
-
-            return voice_bank(slot_buffers(), "voice", explicit_voice=True)
+            limit = None if render_limit is None else math.ceil(render_limit * sample_rate)
+            buffers = (voice_schedule.control_buffer(slot, sample_rate, release, limit,
+                                                     drift=kind == "drift", glide=glide) for slot in slots)
+            return voice_bank(buffers, "voice", explicit_voice=True,
+                              first_frame=round(first_note * 60 * sample_rate / tempo))
         processor = voice(key)
-        inputs = 3 if scheduled else int(bool(poly_glide))
+        inputs = 3 if scheduled else int(glide is not None)
         if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (inputs, 2):
             raise ValueError(f"{track_name}: expected a stereo Faust instrument")
         if scheduled:

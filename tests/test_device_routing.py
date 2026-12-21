@@ -13,11 +13,11 @@ import soundfile as sf
 
 from ableton2dawdreamer.convert import ConversionError, parse
 from ableton2dawdreamer.runtime.automation import automate, effect_automation_block
-from ableton2dawdreamer.runtime.render import activity_starts, render
+from ableton2dawdreamer.runtime.render import activity_starts
 from ableton2dawdreamer.runtime.routing import routing_plan
 from tests.live_set_xml import envelope, insert, read, save, set_value, signal_set
 from tests.test_mix_stems import strip
-from tests.test_render import ROOT, convert_cli, render_cli
+from tests.test_render import ROOT, convert_cli, render_audio, render_cli
 
 
 def moved_project(folder, tree):
@@ -125,11 +125,9 @@ class DeviceRoutingTests(unittest.TestCase):
             with self.assertRaisesRegex(ConversionError, "missing Arrangement freeze audio"):
                 parse(path)
 
-    def check_auto_tail(self, song, folder, rate):
-        render(song, folder / "auto.wav", rate)
-        automatic = sf.read(folder / "auto.wav")[0]
-        render(song, folder / "extended.wav", rate, frames=len(automatic) + rate)
-        extended = sf.read(folder / "extended.wav")[0]
+    def check_auto_tail(self, song, rate):
+        automatic = render_audio(song, rate)
+        extended = render_audio(song, rate, frames=len(automatic) + rate)
         np.testing.assert_array_equal(automatic, extended[:len(automatic)])
         self.assertLess(np.abs(extended[len(automatic):]).max(), 1e-6)
         return automatic
@@ -257,9 +255,8 @@ class DeviceRoutingTests(unittest.TestCase):
 
         def export(label, settings, *, tail=None):
             glue["controls"] = dict(active=1, detector_external=1, detector_mix=1, **settings)
-            output, parts = folder / f"{label}-{rate}.wav", folder / f"{label}-{rate}"
-            render(song, output, rate, tail=tail, mix_stems=parts)
-            audio = sf.read(output)[0]
+            parts = folder / f"{label}-{rate}"
+            audio = render_audio(song, rate, tail=tail, mix_stems=parts)
             stems = [sf.read(parts / f"{track['id']}.wav")[0] for track in tracks]
             np.testing.assert_allclose(sum(stems), audio, atol=1e-5, rtol=2e-5)
             return audio, stems
@@ -310,7 +307,7 @@ class DeviceRoutingTests(unittest.TestCase):
                         **{f"on{i}": int(i == 2) for i in range(1, 6)}),
                         tuning=dict(first=-12, pitches=list(range(-24, 97))))]
                     song = dict(tempo=120, end=0, tracks=[track], returns=[], main=main)
-                    automatic = self.check_auto_tail(song, folder, rate)
+                    automatic = self.check_auto_tail(song, rate)
                     self.assertGreater(np.abs(automatic[:, 0]).max(), .01)
                     np.testing.assert_array_equal(automatic[:, 1], 0)
 
@@ -363,7 +360,7 @@ class DeviceRoutingTests(unittest.TestCase):
                     track["effects"] = [dict(kind="drum_buss", controls=dict(boom=1, boom_hz=30, decay=1,
                                                                            audition=1, wet=1))]
                     song = dict(tempo=120, end=0, tracks=[track], returns=[], main=strip("Main"))
-                    automatic = self.check_auto_tail(song, folder, rate)
+                    automatic = self.check_auto_tail(song, rate)
                     self.assertGreater(np.abs(automatic[frames:]).max(), .001)
 
     def test_erosion_zero_amount_and_bypass_with_latency_compensation(self):
@@ -378,9 +375,7 @@ class DeviceRoutingTests(unittest.TestCase):
 
                     def run(*effects):
                         track["effects"] = effects
-                        output = folder / "mix.wav"
-                        render(song, output, rate, frames=len(signal))
-                        return sf.read(output)[0]
+                        return render_audio(song, rate, frames=len(signal))
 
                     erosion = dict(kind="erosion", controls=dict(amount=0))
                     dry = run()
@@ -423,13 +418,11 @@ class DeviceRoutingTests(unittest.TestCase):
                         signal[79, channel] = .625
                         tracks.append(audio_track(folder, name, rate, signal))
                     song = dict(tempo=120, end=0, tracks=tracks, returns=[], main=strip("Main"))
-                    output = folder / "aligned.wav"
                     expected = np.zeros((192, 2))
                     expected[79] = .625
                     for kind in ("pedal_hq", "dynamic_tube_hq"):
                         with self.subTest(kind=kind):
                             tracks[1]["effects"] = [dict(kind=kind, controls=dict(wet=0))]
-                            render(song, output, rate, frames=192)
-                            audio = sf.read(output)[0]
+                            audio = render_audio(song, rate, frames=192)
                             np.testing.assert_array_equal(np.nonzero(audio), np.nonzero(expected))
                             np.testing.assert_allclose(audio, expected, atol=2e-7, rtol=0)

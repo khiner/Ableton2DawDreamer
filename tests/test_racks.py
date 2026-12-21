@@ -17,12 +17,11 @@ from ableton2dawdreamer.runtime.instruments import mono_control_buffer
 from ableton2dawdreamer.runtime.macros import mapped, prepare
 from ableton2dawdreamer.runtime.midi import apply_midi
 from ableton2dawdreamer.runtime.racks import branches, selector_gain
-from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
 from tests.live_set_xml import envelope, field, rack, read, saved_device, set_value, signal_set
 from tests.test_device_routing import MovedProjectTest
 from tests.test_conversion import write_live_set
-from tests.test_render import render_cli
+from tests.test_render import render_audio, render_cli
 
 SET = FIXTURES / "devices/Nested Racks.als"
 
@@ -45,11 +44,9 @@ def render_tree(tree, note=None, seconds=None):
         song = parse(path)
         if note is not None:
             song["tracks"][0]["notes"] = [note]
-        output = path.with_suffix(".wav")
         for rate in (44100, 48000):
             options = {"frames": seconds*rate} if seconds is not None else {"tail": 0}
-            render(song, output, rate, **options)
-            yield rate, sf.read(output)[0], song["tracks"][0]
+            yield rate, render_audio(song, rate, **options), song["tracks"][0]
 
 
 class Racks(unittest.TestCase):
@@ -160,18 +157,31 @@ class Racks(unittest.TestCase):
         # The rack transposes A3 to A4. Live keeps the phase of the releasing
         # oscillator across these off-grid attacks, measured 25–100 ms in.
         song["tracks"][0]["notes"] = [(57, 127, beat, .232) for beat in starts]
-        with tempfile.TemporaryDirectory() as folder:
-            output = Path(folder)/"trill.wav"
-            for rate, expected in [(44100, [-.537, -.128, .280, -2.589, -2.117, -1.709]),
-                                   (48000, [-1.141, -.934, -.726, 2.497, 2.762, 2.969])]:
-                render(song, output, rate, frames=2*rate)
-                x = sf.read(output)[0][:, 0]
-                render(song, output, rate, frames=rate)
-                np.testing.assert_array_equal(sf.read(output)[0][:, 0], x[:rate])
-                window = np.arange(int(.075*rate))
-                carrier = np.exp(-2j*np.pi*440*window/rate)
-                phases = [np.angle(x[int((t/2+.025)*rate)+window] @ carrier) for t in starts]
-                np.testing.assert_allclose(phases, expected, atol=.05)
+        for rate, expected in [(44100, [-.537, -.128, .280, -2.589, -2.117, -1.709]),
+                               (48000, [-1.141, -.934, -.726, 2.497, 2.762, 2.969])]:
+            x = render_audio(song, rate, frames=2*rate)[:, 0]
+            np.testing.assert_array_equal(render_audio(song, rate, frames=rate)[:, 0], x[:rate])
+            window = np.arange(int(.075*rate))
+            carrier = np.exp(-2j*np.pi*440*window/rate)
+            phases = [np.angle(x[int((t/2+.025)*rate)+window] @ carrier) for t in starts]
+            np.testing.assert_allclose(phases, expected, atol=.05)
+
+    def test_analog_idle_voices_resume_after_eight_attacks(self):
+        song = parse(SET)
+        track = song["tracks"][0]
+        track["instrument"] = track["instrument"]["chains"][0]["instrument"]
+        track["notes"] = [(36 + 2*(i % 3), 86, .25 + 1.24*i, .61) for i in range(12)]
+        for rate in (44100, 48000):
+            x = render_audio(song, rate, frames=8*rate)[:, 0]
+            # Live keeps all four attacks per key at the same level. At 48 kHz
+            # each C2 advances 57 degrees, including the silent part of its cycle.
+            notes = np.stack([x[round(t*rate/2) + np.arange(rate//5)] for _, _, t, _ in track["notes"]])
+            levels = notes.std(axis=1).reshape(4, 3)
+            self.assertGreater(levels.min(), .001)
+            np.testing.assert_allclose(levels / levels[0], 1, atol=.05)
+            if rate == 48000:
+                c = notes[::3] @ np.exp(-2j*np.pi*65.37*np.arange(rate//5)/rate)
+                np.testing.assert_allclose(np.angle(c[1:]/c[:-1], deg=True), 57, atol=4)
 
     def test_analog_steep_bandpass(self):
         tree = isolated_analog(FilterType=3, FilterQFactor=.6, FilterCutoffFrequency=.5,
@@ -197,8 +207,7 @@ class Racks(unittest.TestCase):
             self.assertEqual(control["lfoHz2"], 2)
             track["notes"] = [(57, 90, 0, 1), (64, 95, .25, .75)]
             song["end"] = 1
-            render(song, path.with_suffix(".wav"), 48000)
-            audio, _ = sf.read(path.with_suffix(".wav"))
+            audio = render_audio(song, 48000)
             self.assertGreater(np.std(audio[:, 0]-audio[:, 1]), .001)
             self.assertGreater(abs(audio[27000:30000]).max(), .001)
             self.assertLess(abs(audio[-10:]).max(), .001)

@@ -22,6 +22,13 @@ def convert_cli(source, project, *, cwd=None):
     subprocess.run([sys.executable, ROOT / "convert.py", source, project], cwd=cwd, check=True)
 
 
+def render_audio(song, rate, *, dtype="float64", **options):
+    with tempfile.TemporaryDirectory() as folder:
+        output = Path(folder) / "mix.wav"
+        render(song, output, rate, **options)
+        return sf.read(output, dtype=dtype)[0]
+
+
 def render_cli(project, output, rate, *options, cwd=None):
     subprocess.run(
         [sys.executable, project / "render.py", output, "--rate", str(rate), *options],

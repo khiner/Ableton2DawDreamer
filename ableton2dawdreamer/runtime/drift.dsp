@@ -33,9 +33,9 @@ ampEnvelope(gateSignal,resetPhase) = advance ~ (_,_) with {
     };
 };
 
-driftVoice(freq,gain,gateSignal,resetPhase) =
-    ampEnvelope(gateSignal,resetPhase) : tone(freq,gain,gateSignal,resetPhase);
-tone(freq,gain,gateSignal,resetPhase,gate,env) = voice*active,active with {
+driftVoice(freq,gain,gateSignal,resetPhase,initialPhase) =
+    ampEnvelope(gateSignal,resetPhase) : tone(freq,gain,gateSignal,resetPhase,initialPhase);
+tone(freq,gain,gateSignal,resetPhase,initialPhase,gate,env) = voice*active,active with {
     noteTrigger = (gate>gate')|(gateSignal>1);
     master = hslider("master",1,0,64,.00001);
     transpose = hslider("transpose",0,-48,48,.001);
@@ -43,11 +43,13 @@ tone(freq,gain,gateSignal,resetPhase,gate,env) = voice*active,active with {
     sensitivity = nentry("sensitivity",0,0,1,0.001);
     tune = transpose+nentry("tune",0,-72,84,1);
     f = min(0.45*ma.SR,freq*pow(2,(tune+pitchOffset)/12));
-    // Integrate phase in radians and reset at note-on.
+    // A negative initial phase continues the running oscillator.
     step = 2*ma.PI*f/ma.SR;
     runPhase = resetPhase | active;
     phaseStep = step*runPhase';
-    advance(prev) = select2(resetPhase*noteTrigger,prev+phaseStep-2*ma.PI*(prev+phaseStep>=2*ma.PI),0);
+    restart = (initialPhase>=0) | (resetPhase*noteTrigger);
+    advance(prev) = select2(restart,prev+phaseStep-2*ma.PI*(prev+phaseStep>=2*ma.PI),
+                             2*ma.PI*max(0,initialPhase));
     phase = ma.frac((advance ~ _)/(2*ma.PI)+2.2*f/ma.SR);
     saw = bandlimitedSaw(ma.frac(phase+0.5),f/ma.SR);
     tri = triangleAt(phase);
@@ -219,16 +221,16 @@ tone(freq,gain,gateSignal,resetPhase,gate,env) = voice*active,active with {
     active = gate | (env > releaseLimit(resetPhase));
 };
 polyPhaseReset = checkbox("polyPhaseReset");
-process = driftVoice(freq,gain,gate,polyPhaseReset);
+process = driftVoice(freq,gain,gate,polyPhaseReset,-1);
 effect = _,! <: _,_;
 
 // Each stacked layer has independent oscillator, filter, and envelope state.
 voiceDepth = nentry("voiceDepth",0,0,1,0.0001);
 stackPhaseReset = checkbox("stackPhaseReset");
-sumVoice(f,v,g) = driftVoice(f,v,g,stackPhaseReset) : _,!;
+sumVoice(f,v,g) = driftVoice(f,v,g,stackPhaseReset,-1) : _,!;
 pitched(f,v,g,semitones) = sumVoice(f*pow(2,semitones/12),v,g);
 monoPhaseReset = checkbox("monoPhaseReset");
-monoLayer(f,v,g) = driftVoice(f,v,g,monoPhaseReset) : _,!;
+monoLayer(f,v,g) = driftVoice(f,v,g,monoPhaseReset,-1) : _,!;
 monoStack(f,v,g) = (1+0.66*voiceDepth)*(
       (1-0.65*voiceDepth)*monoLayer(f,v,g)
       + 2.04*voiceDepth*monoLayer(f*0.5,v,g)

@@ -4,20 +4,28 @@ from operator import itemgetter
 from typing import NamedTuple
 
 from .parameters import envelope_value
-from .physical import STRIKE_SYNTHS
+from .physical import STRIKE_SYNTHS, SYNTHS
 
-SCHEDULE_RECYCLED = {"operator_fm", *STRIKE_SYNTHS}
-ALLOCATED = {"operator", *SCHEDULE_RECYCLED}
-FIXED_VOICES = {"analog", *SCHEDULE_RECYCLED}
-RETRIGGER_IN_PLACE = {"drift", "analog"}
+ALLOCATED = {"operator", "operator_fm", *STRIKE_SYNTHS}
+FIXED_VOICES = SYNTHS | {"operator_fm"}
+RETRIGGER_IN_PLACE = {"drift", "analog", "electric", "tension"}
+
+
+def attack_order(notes):
+    return sorted(notes, key=itemgetter(2))
+
+
+def timed_notes(notes, frame):
+    """Convert beat spans to nonempty, half-open frame intervals."""
+    for key, velocity, start, duration in notes:
+        begin = frame(start)
+        yield key, velocity, begin, max(begin + 1, frame(start + duration))
 
 
 def mono_events(notes, frame, priority):
     """Resolve each frame as a unit so simultaneous releases never retune a note."""
     changes = {}
-    for i, (key, velocity, start, duration) in enumerate(notes):
-        begin = frame(start)
-        end = max(begin + 1, frame(start + duration))
+    for i, (key, velocity, begin, end) in enumerate(timed_notes(notes, frame)):
         changes.setdefault(begin, ([], []))[1].append((i, key, velocity))
         changes.setdefault(end, ([], []))[0].append(i)
     held = {}
@@ -45,6 +53,7 @@ class Trigger(NamedTuple):
     stolen: bool
     free: int
     keep_phase: bool
+    initial_phase: float = -1
 
 
 def active_carriers(controls):
@@ -74,6 +83,9 @@ def moving_release(lane, off, tempo, scale, cutoff, bound):
 def release_occupancy(device, key, velocity, duration, bound, off, tempo):
     """Calculate when a flat carrier becomes available for another attack."""
     c = device["controls"]
+    if device["kind"] == "drift":
+        # The render tail reserves twice the longest envelope release.
+        return bound / 2
     if device["kind"] == "operator":
         return min(bound, c["release"])
     if device["kind"] != "operator_fm":
@@ -112,55 +124,77 @@ def allocate(device, notes, tempo, rate, release):
         return []
     scale = 60 * rate / tempo
     slots = []
-    # A native FM voice kept alive across quiet envelope stages can lose the
-    # next attack after the allocator reuses it. Drive recycled voices directly.
-    explicit = kind in SCHEDULE_RECYCLED and len(notes) > device["voices"]
+    # Native fixed voices can lose attacks once every slot has been used.
+    explicit = kind in FIXED_VOICES and len(notes) > device["voices"]
+    analog = kind == "analog"
+    free_running = kind == "drift" and not device["controls"].get("polyPhaseReset")
+    bank_start = bank_index = 0
     retrigger = device.get("retrigger", True)
-    for key, velocity, start, duration in sorted(notes, key=lambda n: n[2]):
-        begin = round(start * scale)
-        end = max(begin + 1, round((start + duration) * scale))
-        same = next((s for s in reversed(slots) if s[-1].pitch == key and s[-1].free > begin), None)
-        if same is not None and (retrigger or same[-1].end > begin):
+    for key, velocity, begin, end in timed_notes(attack_order(notes), lambda beat: round(beat * scale)):
+        # Analog retains each key's oscillator phase even after it falls silent.
+        same = next((s for s in reversed(slots)
+                     if s[-1].pitch == key and (analog or s[-1].free > begin)), None)
+        if same and (retrigger or same[-1].end > begin):
             explicit = True
-        slot = same if same and retrigger else next((s for s in slots if s[-1].free <= begin), None)
+        slot = same if retrigger else None
+        if not slot and not analog:
+            slot = next((s for s in slots if s[-1].free <= begin), None)
         if slot is None:
             if len(slots) < device["voices"]:
                 slot = []
                 slots.append(slot)
             else:
-                slot = min(slots, key=lambda s: (s[-1].end > begin, s[-1].start))
+                slot = min(slots, key=lambda s: (s[-1].free > begin, s[-1].end > begin, s[-1].start))
         # A new strike on a releasing key reuses the voice without a steal fade.
         repeat_key = reuse and slot is same
         delayed = bool(slot and slot[-1].free > begin and not repeat_key)
         if repeat_key and slot[-1].start + 1 < begin <= slot[-1].end:
             # Leave a low gate before a repeated attack, even if notes overlap.
             slot[-1] = slot[-1]._replace(end=begin-1)
+        phase = -1
+        if free_running and not repeat_key:
+            # Drift starts oscillators in banks of four. Unplayed voices run
+            # at A4 from the first attack in a bank. Silence pauses the bank.
+            overlapping = any(s and s[-1].free > begin for s in slots)
+            bank_index = (bank_index + 1) % 4 if overlapping else 0
+            if bank_index == 0:
+                bank_start = begin
+            if overlapping:
+                explicit = True
+                phase = (begin - bank_start) * 440 / rate % 1
         tail = release_occupancy(device, key, velocity, (end - begin) / rate, release, end / scale, tempo)
         slot.append(Trigger(key, velocity, begin, end, delayed, end + round(rate*tail),
-                            keep_phase=repeat_key and kind == "analog"))
+                            keep_phase=analog and bool(slot) and not delayed, initial_phase=phase))
     return slots if explicit else []
 
 
-def control_buffer(slot, rate, release, limit_frames=None):
+def control_buffer(slot, rate, release, limit_frames=None, *, drift=False, glide=None):
     import numpy as np
 
     final = max(note.end for note in slot) + round(rate * release) + 2
     if limit_frames is not None:
         final = min(final, limit_frames)
     fade = round(.001 * rate)
-    lanes = np.zeros((4, final), dtype=np.float32)
+    lanes = np.zeros((5 if drift or glide is not None else 4, final), dtype=np.float32)
     lanes[3] = 1
+    if drift:
+        lanes[4] = -1
+    elif glide is not None:
+        prior = glide[0, :final]
+        lanes[4, :len(prior)] = prior
     for i, note in enumerate(slot):
         if note.start >= final:
             break
         onset = note.start + (fade if note.stolen else 0)
         following = slot[i+1] if i+1 < len(slot) else None
-        stop = following.start if following else final
+        stop = min(final, following.start) if following else final
         if stop <= onset:
             continue
         lanes[0, onset:stop] = 440 * 2**((note.pitch-69)/12)
         lanes[1, onset:stop] = note.velocity / 127
         lanes[2, onset:min(note.end, stop)] = 1
+        if drift:
+            lanes[4, onset] = note.initial_phase
         if note.keep_phase:
             lanes[2, onset] = 2  # Retrigger the envelopes only.
         if stop < final and following.stolen:

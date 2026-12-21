@@ -8,11 +8,16 @@ import soundfile as sf
 
 from ableton2dawdreamer.instruments import ELECTRIC_KNOBS
 from ableton2dawdreamer.runtime.impulse import filter_audio, playback, strike
-from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
 from tests.live_set_xml import envelope, field, rack, read, saved_device
 from tests.test_device_routing import moved_project
-from tests.test_render import render_cli
+from tests.test_render import render_audio, render_cli
+
+
+def middle_c_bins(rate, start, stop):
+    t = np.arange(round(start*rate), round(stop*rate))
+    bins = np.exp(-2j*np.pi*261.625565/rate*np.outer([1, 2], t))*np.hanning(len(t))
+    return t, bins
 
 
 def kit():
@@ -40,10 +45,6 @@ class DeviceTests(unittest.TestCase):
         self.devices = self.track.find("DeviceChain/DeviceChain/Devices")
         self.output = self.folder / "mix.wav"
 
-    def audio(self, song, rate, **options):
-        render(song, self.output, rate, **options)
-        return sf.read(self.output)[0]
-
     def test_parallel_audio_rack_on_main(self):
         utility = self.devices[1]
         self.devices.remove(utility)
@@ -56,7 +57,7 @@ class DeviceTests(unittest.TestCase):
         project, song = moved_project(self.folder, self.tree)
         song["main"]["effects"].clear()
         for rate in (44100, 48000):
-            dry = self.audio(song, rate, tail=0)
+            dry = render_audio(song, rate, tail=0)
             stems = self.folder / str(rate)
             render_cli(project, self.output, rate, "--tail", "0", "--mix-stems", stems)
             wet = sf.read(self.output)[0]
@@ -83,19 +84,34 @@ class DeviceTests(unittest.TestCase):
         patch = track["instrument"]
         patch["automation"].clear()
         track["midi_controllers"] = {"pitch_bend": [[0, 1], [2, 1]]}
-        bent = self.audio(song, 48000, tail=.1)
+        bent = render_audio(song, 48000, tail=.1)
         for section in np.split(bent[:48000, 0], 2):
             self.assertAlmostEqual(np.argmax(abs(np.fft.rfft(section)))*2, 880, delta=2)
 
-    def test_electric_pickup_harmonics(self):
-        self.piano(Polyphony=30, PitchBendRange=1/6)
+    def piano_song(self, notes, **settings):
+        self.piano(Polyphony=30, PitchBendRange=1/6, **settings)
         _, song = moved_project(self.folder, self.tree)
+        song["tracks"][0].update(notes=notes, sends={})
+        return song
+
+    def test_electric_repeated_strike_phase(self):
+        song = self.piano_song([(60, 90, .25, 1.5), (60, 90, 2.25, 1.5)], ForkTineVolume=0)
+        # At 44.1 kHz Live's 44-frame tick puts the second strike 12 frames early.
+        for rate, starts in [(44100, (5532, 49620)), (48000, (6032, 54032))]:
+            x = render_audio(song, rate, frames=2*rate)[:, 0]
+            t, bins = middle_c_bins(rate, .175, .295)
+            first, second = bins @ x[t[:, None] + starts]
+            # Live's second partial trails twice the fundamental's phase by about 122 degrees.
+            self.assertAlmostEqual(np.angle(second[1]/second[0], deg=True), 0, delta=2)
+            self.assertAlmostEqual(np.angle(second[0]/first[0]**2, deg=True), -122, delta=20)
+
+    def test_electric_pickup_harmonics(self):
+        song = self.piano_song([(60, 127, .25, 2.5)])
         track = song["tracks"][0]
-        track.update(notes=[(60, 127, .25, 2.5)], sends={})
         for rate in (44100, 48000):
             for symmetry, peak, level in ((.5, 523, -22.27), (1, 261.5, -22.31)):
                 track["instrument"]["controls"]["pickupSymmetry"] = symmetry
-                x = self.audio(song, rate, frames=2*rate)[:, 0]
+                x = render_audio(song, rate, frames=2*rate)[:, 0]
                 self.assertAlmostEqual(np.argmax(abs(np.fft.rfft(x)))/2, peak, delta=.5)
                 self.assertAlmostEqual(20*np.log10(x.std()), level, delta=1.5)
                 if symmetry == .5:
@@ -108,12 +124,11 @@ class DeviceTests(unittest.TestCase):
         controls = track["instrument"]["controls"]
         controls.update(forkTineVolume=0, forkToneBarDecay=.25, pickupDistance=.8, pickupAmpIn=.52)
         for rate in (44100, 48000):
-            t = np.arange(round(.785*rate), round(.865*rate))
-            bins = np.exp(-2j*np.pi*261.625565/rate*np.outer([1, 2], t))*np.hanning(len(t))
+            t, bins = middle_c_bins(rate, .785, .865)
             for model, levels in enumerate([(-14.29, -9.23), (-8.19, -3.07)]):
                 for symmetry, level in zip((.125, .25), levels):
                     controls.update(pickupModel=model, pickupSymmetry=symmetry)
-                    first, second = abs(bins @ self.audio(song, rate, frames=rate)[t, 0])
+                    first, second = abs(bins @ render_audio(song, rate, frames=rate)[t, 0])
                     self.assertAlmostEqual(20*np.log10(first/second), level, delta=.75)
 
     def pads(self, audio):
@@ -138,7 +153,7 @@ class DeviceTests(unittest.TestCase):
                              (48000, [-29.38, -29.30, -26.36, -30.26, -30.91, -28.77, -34.07])]:
             for mode, expected in enumerate(levels):
                 controls["filter"] = mode
-                audio = self.audio(song, rate, frames=3*rate//2, root=project)
+                audio = render_audio(song, rate, frames=3*rate//2, root=project)
                 measured = 10*np.log10(np.mean(audio**2))
                 self.assertAlmostEqual(measured, expected, delta=.2 if rate == 44100 else .03)
 
@@ -194,7 +209,7 @@ class DeviceTests(unittest.TestCase):
         project, song = moved_project(self.folder, self.tree)
         song["tracks"][0].update(notes=[(71, 127, 0, 1)], sends={})
         for rate in (44100, 48000):
-            audio = self.audio(song, rate, root=project)[:, 0]
+            audio = render_audio(song, rate, root=project)[:, 0]
             # Remove the two-second exponential decay across adjacent windows.
             before, after = np.split(audio[rate//5:3*rate//10], 2)
             self.assertAlmostEqual(20*np.log10(after.std()/before.std()), -12-2.11, delta=.05)
@@ -208,7 +223,7 @@ class DeviceTests(unittest.TestCase):
         track["notes"] = [(71, 127, 0, .1), (72, 127, .5, .1)]
         track["sends"].clear()
         for rate in (44100, 48000):
-            audio = self.audio(song, rate, root=project)
+            audio = render_audio(song, rate, root=project)
             for i, freq in enumerate((440, 880)):
                 frames = audio[rate*i//4+rate//20:rate*(i+1)//4, 0]
                 spectrum = abs(np.fft.rfft(frames))

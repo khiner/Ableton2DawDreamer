@@ -2,7 +2,7 @@
 
 import math
 from random import Random
-from itertools import pairwise
+from itertools import groupby, pairwise
 from pathlib import Path
 from ctypes import c_float
 
@@ -10,6 +10,7 @@ from . import ROOT, dsp_file, operator_source, physical, racks, voice_schedule
 from .automation import control_values
 from .midi import UnboundedNoteEcho
 from .performance import HOST_CONTROLS
+from .parameters import LEVEL_STAGES
 
 
 def piecewise(value, points, outputs):
@@ -68,8 +69,7 @@ def repitch_sample(data, source_markers, warp_markers, start, begin, length, rat
 
 def operator_carrier_tail(controls, notes=None, lanes=None):
     """Bound audible envelopes over keys and velocities scheduled on the track."""
-    key_range = (0, 127)
-    velocity_range = (0, 127)
+    key_range = velocity_range = (0, 127)
     if notes:
         key_range = (min(n[0] for n in notes), max(n[0] for n in notes))
         velocity_range = (min(n[1] for n in notes), max(n[1] for n in notes))
@@ -161,14 +161,14 @@ def instrument_tail(device, root, lowest_pitch=0, *, notes=None, sample_rate=Non
         if controls.get("opPitchBTarget") == 23:
             depth = abs(controls.get("opPitchBDepth", 0))
             peak = max(abs(controls.get(f"opEnv{stage}Level0", 0))
-                       for stage in ("Attack", "Decay", "Sustain", "Release"))
+                       for stage in LEVEL_STAGES)
             matrix_time += depth*peak/48
         if controls.get("opLfoSecondaryTarget") == 23:
             depth = abs(controls.get("opLfoSecondaryDepth", 0))
             # Matrix and pitch-envelope routes can raise the live LFO amount to unity.
             amount = 1 if controls.get("opLfoDepth", 0) else 0
             peak = max(controls.get(f"opEnv{stage}Level2", 0)
-                       for stage in ("Attack", "Decay", "Sustain", "Release"))
+                       for stage in LEVEL_STAGES)
             matrix_time += depth*amount*peak
         scale = 2 ** (3 * matrix_time)
         release = device["release_seconds"]
@@ -242,12 +242,11 @@ def drum_trigger_buffer(notes, tempo, rate):
     def frame(beat):
         return math.ceil(math.nextafter(beat * frames_per_beat, -math.inf))
 
-    starts = [frame(note[2]) for note in notes]
-    if len(set(starts)) != len(starts):
-        raise ValueError("Drum Sampler triggers occupy the same output sample")
-    result = np.zeros((3, max(starts, default=0)+1), dtype=np.float32)
-    for begin, (pitch, velocity, start, duration) in zip(starts, notes, strict=True):
-        end = max(begin + 1, frame(start + duration))
+    hits = list(voice_schedule.timed_notes(notes, frame))
+    result = np.zeros((3, max((hit[2] for hit in hits), default=0)+1), dtype=np.float32)
+    for pitch, velocity, begin, end in hits:
+        if result[2, begin]:
+            raise ValueError("Drum Sampler triggers occupy the same output sample")
         result[:, begin] = 440 * 2 ** ((pitch-69)/12), velocity/127, end-begin
     return result
 
@@ -284,7 +283,7 @@ def validate_instrument_notes(device, notes, tempo=60, *, end_beat=None):
         for layer in device["sample_layers"]:
             validate_instrument_notes(layer, layer_notes(layer, notes), tempo)
         return
-    notes = sorted(notes, key=lambda n: n[2])
+    notes = voice_schedule.attack_order(notes)
     if kind in ("simpler", "drum_sampler") and "sample_dsp" not in device:
         for left, right in pairwise(notes):
             if left[2] == right[2]:
@@ -353,19 +352,18 @@ def poly_glide_buffer(notes, tempo, rate):
     import numpy as np
 
     scale = 60 * rate / tempo
-    by_onset = {}
-    for pitch, _, start, duration in notes:
-        by_onset.setdefault(start, []).append((pitch, start + duration))
-    onsets = sorted(by_onset)
-    frames = [max(0, round(beat*scale) - 1) for beat in onsets]
-    lane = np.zeros((1, max(frames, default=0) + 2), dtype=np.float32)
-    latest_pitch = 60
-    last_end = 0.
-    for beat, (frame, next_frame) in zip(onsets, pairwise([*frames, lane.shape[1]])):
-        if last_end > beat:
-            lane[0, frame:next_frame] = 440*2**((latest_pitch-69)/12)
-        latest_pitch = by_onset[beat][-1][0]
-        last_end = max(last_end, *(end for _, end in by_onset[beat]))
+    # A chord samples the prior pitch once, one frame before its attack.
+    changes = {0: 0}
+    previous, last_end = 60, 0
+    for beat, chord in groupby(voice_schedule.attack_order(notes), key=lambda note: note[2]):
+        frame = max(0, round(beat*scale) - 1)
+        changes[frame] = 440*2**((previous-69)/12) if last_end > beat else 0
+        for pitch, _, _, duration in chord:
+            previous = pitch
+            last_end = max(last_end, beat + duration)
+    lane = np.empty((1, max(changes) + 2), dtype=np.float32)
+    for start, stop in pairwise([*changes, lane.shape[1]]):
+        lane[0, start:stop] = changes[start]
     return lane
 
 
@@ -379,9 +377,8 @@ def sample_glide_buffers(notes, tempo, rate, settings, tail, *, retrigger_contro
     groups = []
     previous = None
     releases = {}
-    for pitch, velocity, start, duration in sorted(notes, key=lambda note: note[2]):
-        begin = round(start * sample_per_beat)
-        end = max(begin + 1, round((start + duration) * sample_per_beat))
+    ordered = voice_schedule.attack_order(notes)
+    for pitch, velocity, begin, end in voice_schedule.timed_notes(ordered, lambda b: round(b * sample_per_beat)):
         if retrigger_controls is not None:
             replacement = round(0.001 * rate) + 1
             if begin < releases.get(pitch, 0):
@@ -390,10 +387,8 @@ def sample_glide_buffers(notes, tempo, rate, settings, tail, *, retrigger_contro
             release = sample_retrigger_tail(retrigger_controls, velocity, (end-begin)/rate)
             releases[pitch] = end + round(release * rate)
         origin = previous[0] if settings["glide"] and previous and begin < previous[1] else pitch
-        for group in groups:
-            if group[-1][4] < begin:
-                break
-        else:
+        group = next((g for g in groups if g[-1][4] < begin), None)
+        if group is None:
             group = []
             groups.append(group)
         group.append((pitch, velocity, begin, end, end + tail_frames, origin))
@@ -406,6 +401,17 @@ def sample_glide_buffers(notes, tempo, rate, settings, tail, *, retrigger_contro
             lanes[1, begin:stop] = velocity/127
             lanes[2, begin:end] = 1
         yield lanes
+
+
+def voice_entry(device):
+    """Connect a stereo voice to native MIDI or to the scheduler's control lanes."""
+    glide = device.get("poly_glide")
+    if device.get("explicit_voice"):
+        call = "process(f,v,g,a,prior) = voiceGlide(f,v,g,prior)" if glide else "process(f,v,g,a) = voice(f,v,g)"
+        return call + " : *(a),*(a);"
+    if device.get("mono_schedule"):
+        return "process = voice;"
+    return "process(prior) = voiceGlide(freq,gain,gate,prior);" if glide else "process = voice(freq,gain,gate);"
 
 
 def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=False):
@@ -502,9 +508,7 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
             if slices is not None:
                 params["sliceSpeed"] = rate_ratio * 2 ** (device["transpose"] / 12) * warp_speed
             key = device["root_key"] - device["transpose"]
-            params.update(
-                rootHz=440 * 2 ** ((key - 69) / 12) * rate / sample_rate,
-            )
+            params["rootHz"] = 440 * 2 ** ((key - 69) / 12) * rate / sample_rate
         if sample_dsp == "sample":
             params.update(drum=int(kind == "drum_sampler"), edgeFrames=0.01 * sample_rate, sourceRate=sample_rate)
         kind = sample_dsp
@@ -515,8 +519,7 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
     explicit = device.get("explicit_voice")
     source = None
     if kind == "operator" and explicit:
-        source = dsp.read_text().replace("process = operatorVoice(freq,gain,gate);",
-                                         "process(f,v,g,a) = operatorVoice(f,v,g) : _,! : *(a) <: _,_;")
+        source = 'op = library("operator.dsp"); process(f,v,g,a) = op.operatorVoice(f,v,g) : _,! : *(a) <: _,_;'
     elif kind == "drift":
         # Let Faust eliminate the dependency graph for absent routes.
         disabled = [f"matrixAmount({slot}) = 0;\n    " for slot in range(1, 4)
@@ -529,19 +532,15 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
         elif drift_mode == "mono":
             entry = "process = monoStack <: _,_;"
         elif explicit:
-            entry = "process(f,v,g,a) = driftVoice(f,v,g,polyPhaseReset) : _,! : *(a) <: _,_;"
+            entry = "process(f,v,g,a,p) = driftVoice(f,v,g,polyPhaseReset,p) : _,! : *(a) <: _,_;"
         elif device.get("mono_schedule"):
-            entry = "process(f,v,g) = driftVoice(f,v,g,0) : _,! <: _,_;"
+            entry = "process(f,v,g) = driftVoice(f,v,g,0,-1) : _,! <: _,_;"
         if entry:
-            source = source.replace("process = driftVoice(freq,gain,gate,polyPhaseReset);", entry)
+            source = source.replace("process = driftVoice(freq,gain,gate,polyPhaseReset,-1);", entry)
     elif drum_triggers:
-        source = dsp.read_text()
-        start = source.index("process = trigger*freq")
-        finish = source.index("readHead(hz,vel,noteFrames)", start)
-        source = source[:start] + "process = readHead;\n" + source[finish:]
+        source = 'drum = library("sample.dsp"); process = drum.readHead;'
     elif kind == "sample_gate" and scheduled:
-        source = dsp.read_text().replace("process = playableVoice(freq,gain,gate,0) : *(voiceScale),*(voiceScale);",
-                                         "process(f,v,g) = playableVoice(f,v,g,1);")
+        source = 'sampler = library("sample_gate.dsp"); process(f,v,g) = sampler.playableVoice(f,v,g,1);'
     elif kind == "operator_fm":
         global_library = (ROOT / "operator_global.lib").read_text(encoding="utf-8")
         glide = device.get("poly_glide")
@@ -553,19 +552,12 @@ def make_instrument(engine, name, device, root, rate, *, neutral_unrouted_hosts=
         )
         source = dsp.read_text().replace('library("operator_global.lib")', f"environment {{\n{global_dsp}\n}}")
         entry = "process = voice(freq,gain,gate);"
-        if explicit:
-            signature, voice = ("f,v,g,a,prev", "voiceGlide(f,v,g,prev)") if glide else ("f,v,g,a", "voice(f,v,g)")
-            source = source.replace(entry, f"process({signature}) = {voice} : *(a),*(a);")
-        elif device.get("mono_schedule") or glide:
-            mono = device.get("mono_schedule")
-            if entry not in source:
-                raise ValueError(f"Operator DSP is missing its {'scheduled' if mono else 'polyphonic'} voice entry point")
-            scheduled_voice = ("process(f,v,g) = voice(f,v,g);" if mono else
-                               "process(previous) = voiceGlide(freq,gain,gate,previous);")
-            source = source.replace(entry, scheduled_voice, 1)
+        if entry not in source:
+            raise ValueError("Operator DSP is missing its voice entry point")
+        source = source.replace(entry, voice_entry(device))
         source = operator_source.specialize(source, params, device.get("automation", {}))
     elif kind in physical.SYNTHS:
-        source = physical.instrument_source(device, rate, name)
+        source = physical.instrument_source(device, rate, name) + voice_entry(device)
         params.clear()
     if source is not None:
         proc.set_dsp_string(source)
