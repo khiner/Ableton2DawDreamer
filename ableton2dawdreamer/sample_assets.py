@@ -62,7 +62,7 @@ def warp_markers(node, label):
 
 
 def snap_points(stream, frames):
-    """Read the boundary table shared by Simpler Snap and Beats loops."""
+    """Read the waveform boundaries shared by Simpler, Beats and Tones."""
     name = Path(stream.name).name
     header = stream.read(6)
     if len(header) != 6 or header[:2] != b"\x06I":
@@ -76,7 +76,7 @@ def snap_points(stream, frames):
     return points
 
 
-def beats_analysis(sample, info):
+def warp_analysis(sample, info):
     """Use optional Live 12 analysis only when both tables match this source."""
     try:
         with open(sample + ".asd", "rb") as stream:

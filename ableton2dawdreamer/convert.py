@@ -936,7 +936,7 @@ def convert(source, output, *, asset_root=None, seed=0):
 def add_source_options(parser):
     parser.add_argument("set", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--seed", type=int, default=0, help="seed for MIDI clip and Modulator randomness")
+    parser.add_argument("--seed", type=int, default=0, help="seed for clip and Modulator randomness")
 
 
 def main():

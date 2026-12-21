@@ -5,8 +5,8 @@ import math
 
 from .grooves import clip_groove
 from .live_xml import ArrangementClip, flag, integer, number, require
-from .runtime import TIME_TICKS
-from .sample_assets import beats_analysis, sample_file, warp_markers
+from .runtime import TIME_TICKS, noise_stream
+from .sample_assets import sample_file, warp_analysis, warp_markers
 
 
 AUDIO_ENVELOPES = {"VolumeModulationTarget": "gain", "TranspositionModulationTarget": "pitch"}
@@ -22,21 +22,37 @@ def freeze_clips(events, path, tempo):
     return clips
 
 
-def add_warp(clip, result, info, markers):
+def add_warp(clip, result, info, markers, seed):
     mode = number(clip, "WarpMode")
     result["warp_markers"] = markers
-    if mode == 3:
-        result["warp_mode"] = "repitch"
-        if "groove" not in result:
-            return
-    elif mode == 0:
+    if mode == 0:
         result["preserve"] = (4, 2, 1, .5, .25, .125, None)[integer(clip, "TransientResolution", 6)]
         result["transient_loop"] = ("off", "forward", "alternate")[integer(clip, "TransientLoopMode", 2)]
         result["transient_envelope"] = number(clip, "TransientEnvelope", 0, 100)
+    elif mode in (1, 2):
+        name = "Tones" if mode == 1 else "Texture"
+        result["warp_mode"] = name.lower()
+        result["grain_ms"] = number(clip, "Granularity" + name, 1, 500)
+        if mode == 2:
+            result["fluctuation"] = number(clip, "FluctuationTexture", 0, 100)
+            if result["fluctuation"]:
+                result["seed"] = noise_stream(str(seed))
+    elif mode == 3:
+        result["warp_mode"] = "repitch"
     else:
-        name = {1: "Tones", 2: "Texture", 4: "Complex", 6: "Complex Pro"}.get(mode, "unknown")
-        raise ValueError(f"AudioClip/WarpMode = {mode:g} ({name}) requires Beats or Re-Pitch")
-    result.update(beats_analysis(result["sample"], info))
+        name = {4: "Complex", 6: "Complex Pro"}.get(mode, "unknown")
+        raise ValueError(f"AudioClip/WarpMode = {mode:g} ({name}) requires Beats, Tones, Texture or Re-Pitch")
+    # Beats and Tones snap reads to waveform boundaries. Grooves use
+    # transient times in every mode, with clip edits taking precedence.
+    snaps = mode in (0, 1)
+    onsets = mode == 0 or "groove" in result
+    analysis = warp_analysis(result["sample"], info) if snaps or onsets else {}
+    if snaps and "snap_points" in analysis:
+        result["snap_points"] = analysis["snap_points"]
+    if not onsets:
+        return
+    if "onsets" in analysis:
+        result["onsets"] = analysis["onsets"]
     edits = clip.findall("Onsets/UserOnsets/*")
     if edits or flag(clip, "Onsets/HasUserOnsets"):
         try:
@@ -113,7 +129,7 @@ def append_audio_clip(clips, event, envelopes, set_path, tempo, grooves=None, se
         else:
             if groove:
                 result["groove"] = groove.audio(seed, loop["loop_start"])
-            add_warp(clip, result, info, markers)
+            add_warp(clip, result, info, markers, seed)
     if previous is not None:
         _suppress_split_fades(previous, result, tempo)
     clips.append(result)

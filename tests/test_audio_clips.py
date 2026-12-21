@@ -12,7 +12,7 @@ import numpy as np
 import soundfile as sf
 
 from ableton2dawdreamer.convert import ConversionError, parse
-from ableton2dawdreamer.runtime.audio_clips import track_audio
+from ableton2dawdreamer.runtime.audio_clips import pitched_read, resample, track_audio
 from tests import FIXTURES
 from tests.live_set_xml import clip_envelope, set_value, signal_set
 from tests.test_render import convert_cli, render_cli
@@ -21,6 +21,15 @@ from tests.test_conversion import EXAMPLE, read_live_set, write_live_set
 SETS = FIXTURES / "sets"
 EXPORTS = FIXTURES / "audio"
 RATES = (44100, 48000)
+
+
+def warped_set(*markers, **settings):
+    tree = signal_set(markers[-1][0], IsWarped=True, **settings)
+    nodes = tree.find(".//AudioClip/WarpMarkers")
+    nodes[:] = []
+    for i, (beat, seconds) in enumerate(markers):
+        ET.SubElement(nodes, "WarpMarker", Id=str(i), BeatTime=str(beat), SecTime=str(seconds))
+    return tree
 
 
 def rms(signal):
@@ -67,9 +76,10 @@ class AudioClipTests(unittest.TestCase):
         sample.unlink()
         for rate in RATES:
             yield rate, self.render(project, rate)[:, 0]
+        shutil.rmtree(project)
 
     def test_analysis_is_optional_and_edits_take_precedence(self):
-        tree = signal_set(1, IsWarped=True)
+        tree = warped_set((0, 0), (1, .25))
         clip = tree.find(".//AudioClip")
         for ext in (".wav", ".wav.asd"):
             shutil.copyfile(EXAMPLE.parent / "Samples" / ("Glass" + ext), self.root / ("Signal" + ext))
@@ -77,21 +87,30 @@ class AudioClipTests(unittest.TestCase):
         saved = self.settings(tree)
         self.assertEqual(saved["onsets"], [1 / 48000])
         self.assertEqual(saved["snap_points"][-1], .3)
+        set_value(clip, "WarpMode", 1)
+        tones = self.settings(tree)
+        self.assertEqual(tones["snap_points"], saved["snap_points"])
+        self.assertNotIn("onsets", tones)
+        set_value(clip, "WarpMode", 0)
         set_value(clip, "Onsets/HasUserOnsets", True)
         ET.SubElement(clip.find("Onsets/UserOnsets"), "OnsetEvent", Time=".1")
         self.assertEqual(self.settings(tree)["onsets"], [.1])
         (self.root / "Signal.wav.asd").write_bytes(b"incomplete")
         self.assertNotIn("snap_points", self.settings(tree))
+        set_value(clip, "WarpMode", 1)
+        estimated = self.settings(tree)
+        self.assertNotIn("snap_points", estimated)
+        for rate in RATES:
+            expected = track_audio([tones], self.root, rate, 120)[0]
+            self.assertGreater(np.max(abs(expected)), .01)
+            np.testing.assert_array_equal(track_audio([estimated], self.root, rate, 120)[0], expected)
 
     def test_beats_preserve_and_repetition(self):
         # Stretch a rising ramp to twice its duration. The second half of
         # each eighth note reveals which way the repeating head travels.
         sf.write(self.root / "Signal.wav", np.arange(96000) / 96000, 48000, subtype="FLOAT")
         for mode in range(3):
-            tree = signal_set(4, IsWarped=True, TransientResolution=3, TransientLoopMode=mode)
-            clip = tree.find(".//AudioClip")
-            for i, marker in enumerate(clip.find("WarpMarkers")):
-                marker.attrib.update(BeatTime=str(i*4), SecTime=str(i*1.25))
+            tree = warped_set((0, 0), (4, 1.25), TransientResolution=3, TransientLoopMode=mode)
             settings = self.settings(tree)
             for rate in RATES:
                 y = track_audio([settings], self.root, rate, 96)[0][0]
@@ -137,7 +156,7 @@ class AudioClipTests(unittest.TestCase):
                     self.assertAlmostEqual(source_frames(settings)[8] - 8 * 48000 / rate, frame, delta=.05)
 
     def test_edited_transients_follow_groove_timing_and_velocity(self):
-        tree = signal_set(4, IsWarped=True)
+        tree = warped_set((0, 0), (4, 2.5))
         groove = read_live_set(EXAMPLE).find(".//Grooves/Groove")
         tree.find("LiveSet/GroovePool/Grooves")[:] = [groove]
         set_value(tree.find("LiveSet/MainTrack"), "DeviceChain/Mixer/GlobalGrooveAmount", 100)
@@ -147,8 +166,6 @@ class AudioClipTests(unittest.TestCase):
         clip = tree.find(".//AudioClip")
         set_value(clip, "GrooveSettings/GrooveId", groove.get("Id"))
         set_value(clip, "Onsets/HasUserOnsets", True)
-        for i, marker in enumerate(clip.find("WarpMarkers")):
-            marker.attrib.update(BeatTime=str(i*4), SecTime=str(i*2.5))
         x = np.zeros(120000)
         for t in (.15625, .78125, 1.40625):
             ET.SubElement(clip.find("Onsets/UserOnsets"), "OnsetEvent", Time=str(t))
@@ -160,12 +177,114 @@ class AudioClipTests(unittest.TestCase):
             if rate == 48000:
                 self.assertAlmostEqual(20*np.log10(y.max() / .8), -70 * 27/127, delta=.01)
 
+    def test_hiq_filter_boundary(self):
+        # The first sample of a constant signal exposes the filter startup.
+        # Live switches at exactly 9/8 for pitch and just above it for file rates.
+        x = np.full((2, 128), .1, dtype=np.float32)
+        for read in (
+            [pitched_read(x, 0, step, 16) for step in (1.124999, 1.125)],
+            [resample(x, sr, 48000, 0, 16) for sr in (54000, 54001)],
+            [resample(x, sr, 44100, 0, 16) for sr in (49612, 49613)],
+        ):
+            np.testing.assert_allclose([y[0, 0] for y in read], [.1, .00139408], atol=1e-6)
+
+    def check_samples(self, clip, rate, times, expected, *, channel=0, tempo=120, atol=2e-6):
+        with self.subTest(mode=clip["warp_mode"], rate=rate, size=clip["grain_ms"]):
+            audio, _ = track_audio([clip], self.root, rate, tempo)
+            frames = np.rint(rate * np.asarray(times)).astype(int)
+            np.testing.assert_allclose(audio[channel, frames], expected, atol=atol)
+
+    def test_grain_boundaries_and_crossfades(self):
+        # Live 12.4.17, 65 ms grains, twofold stretch. The same rising
+        # ramp exposes Tones' snapped reads and Texture's power crossfade.
+        sf.write(self.root / "Signal.wav", .1 + .07*np.arange(96000)/48000, 48000, subtype="FLOAT")
+        tones = self.settings(warped_set((0, .5), (4, 1.5), WarpMode=1, GranularityTones=65))
+        tones["snap_points"] = [n/48000 for n in (0, 23799, 24625, 25465, 26877, 28155, 29427, 30663, 96000)]
+        texture = self.settings(warped_set((0, .5), (4, 1.5), WarpMode=2, GranularityTexture=65, FluctuationTexture=0))
+        times = [.032, .045, .083, .105, .13]
+        self.check_samples(tones, 44100, times, [.13716242, .13739173, .13880531, .13784003, .13917518])
+        self.check_samples(tones, 48000, times, [.13716264, .13739343, .13880582, .13784084, .13917539])
+        self.check_samples(texture, 44100, times, [.13723966, .13814920, .18557166, .19519293, .14068682])
+        self.check_samples(texture, 48000, times, [.13723999, .13815001, .18556330, .19520140, .14068750])
+
+        # Near normal speed the reader can pass several boundaries before the first overlap.
+        tones.update(grain_ms=12, warp_markers=[[0, .5], [4, 2.5]])
+        texture.update(grain_ms=37, warp_markers=[[0, .5], [4, 2.516]])
+        self.check_samples(tones, 44100, [.07, .12, .14], [.13990, .14340, .14480])
+        self.check_samples(texture, 44100, [.24, .26, .29], [.15180, .15983017, .18941195])
+
+    def test_transposed_tones_across_sample_rates(self):
+        # Noise sets the snap points. The right-channel ramp measures the
+        # source position after successive grain restarts in Live 12.4.17.
+        clip = dict(sample="ramp.wav", start=0, end=4, gain=1, offset=0, loop=False,
+                    loop_start=0, loop_end=4, fade_in=0, fade_out=0, warp_mode="tones",
+                    grain_ms=40, transpose=-5, warp_markers=[[0, .25], [4, .72]])
+        for source_rate, rate, expected in (
+            (44100, 48000, [.12001289, .12042804, .12552683, .13088208, .14171919, .14859274]),
+            (48000, 44100, [.12134658, .12149216, .12384667, .13110396, .14068690, .14727843]),
+        ):
+            t = np.arange(4 * source_rate) / source_rate
+            noise = np.random.default_rng(197).normal(0, .14, len(t))
+            sf.write(self.root / "ramp.wav", np.column_stack((noise, .1 + .07*t)), source_rate, subtype="FLOAT")
+            self.check_samples(clip, rate, [.141, .242, .477, .834, 1.474, 1.901], expected, channel=1)
+
+    def test_granular_loop_lead_in(self):
+        sf.write(self.root / "ramp.wav", .1 + .07*np.arange(44100)/44100, 44100, subtype="FLOAT")
+        for mode in ("tones", "texture"):
+            clip = dict(sample="ramp.wav", start=0, end=3, gain=1, offset=0, loop=True,
+                        loop_start=0, loop_end=2, fade_in=0, fade_out=0, warp_mode=mode,
+                        grain_ms=55, fluctuation=0, warp_markers=[[0, .12], [4, 1.52]])
+            # Live starts the second pass 4 ms early. At the wrap, the
+            # unpitched grain has advanced farther than the .56x marker map.
+            for rate, expected in ((44100, 5369), (48000, 5369.616)):
+                y = track_audio([clip], self.root, rate, 96)[0][0]
+                self.assertAlmostEqual((float(y[round(1.25*rate)]) - .1) * 44100 / .07, expected, delta=.05)
+
+    def test_granular_pitch_ramp(self):
+        # Live 12.4.17, 326 Hz sine. Check phase through a step and two
+        # ramps, including the overlap between heads at different pitches.
+        signal = .2 * np.sin(2*np.pi*326*np.arange(96000)/48000)
+        sf.write(self.root / "tone.wav", signal, 48000, subtype="FLOAT")
+        clip = dict(sample="tone.wav", start=0, end=4, gain=1, offset=0, loop=False,
+                    loop_start=0, loop_end=4, fade_in=0, fade_out=0,
+                    fluctuation=0, warp_markers=[[0, .27], [4, 1.22]],
+                    envelopes={"pitch": {"points": [[-1, 0], [1, 0], [1, 7], [2, 7], [3, -3], [4, 0]]}})
+        times = [.44, .58, .85, .96, 1.09, 1.19, 1.36, 1.59]
+        for mode, size, rate, expected in (
+            ("tones", 15, 44100, [-.122714, -.032500, -.199461, .170896, .067723, .150289, .024037, -.193366]),
+            ("tones", 15, 48000, [-.144258, -.053090, -.152503, .091907, .179256, .198225, -.161557, -.119507]),
+            ("texture", 44, 44100, [-.008390, -.085878, .033336, .015428, -.117182, .068914, -.081595, .059961]),
+            ("texture", 44, 48000, [-.004841, -.084552, -.011606, .016089, -.120101, .095185, -.097756, .051113]),
+        ):
+            clip.update(warp_mode=mode, grain_ms=size)
+            self.check_samples(clip, rate, times, expected, tempo=150, atol=2e-5)
+
+    def test_granular_pitch_and_fluctuation(self):
+        x = .4 * np.sin(2*np.pi*200*np.arange(96000)/48000)
+        for mode in (1, 2):
+            tree = warped_set((0, 0), (4, 1.25), WarpMode=mode, GranularityTexture=40, FluctuationTexture=0)
+            target = tree.find(".//MainSequencer/TranspositionModulationTarget")
+            clip_envelope(tree.find(".//AudioClip"), target.get("Id"),
+                          [(0, 0), (1, 0), (1, 12), (2, 12)], loop=(0, 2, 0))
+            for rate, y in self.render_signal(tree, x):
+                for beat, hz in enumerate((200, 400, 200, 400)):
+                    section = beat_region(y, rate, 96, beat+.15, beat+.85)
+                    self.assertAlmostEqual(dominant_frequency(section, rate), hz, delta=1)
+
+        sf.write(self.root / "Signal.wav", x, 48000, subtype="FLOAT")
+        set_value(tree.find(".//AudioClip"), "FluctuationTexture", 80)
+        clip = self.settings(tree)
+
+        def render(settings):
+            return track_audio([settings], self.root, 48000, 96)[0]
+
+        first = render(clip)
+        np.testing.assert_array_equal(first, render(clip))
+        np.testing.assert_array_equal(first[0], first[1])
+        self.assertGreater(rms((first - render(dict(clip, fluctuation=0)))[0]), .05)
+
     def test_repitch_uses_local_marker_speed(self):
-        tree = signal_set(4, IsWarped=True, WarpMode=3, PitchCoarse=7)
-        markers = tree.find(".//AudioClip/WarpMarkers")
-        markers[:] = []
-        for i, (beat, seconds) in enumerate(((0, 0), (1, .3125), (2, 1.25), (4, 2.5))):
-            ET.SubElement(markers, "WarpMarker", Id=str(i), BeatTime=str(beat), SecTime=str(seconds))
+        tree = warped_set((0, 0), (1, .3125), (2, 1.25), (4, 2.5), WarpMode=3, PitchCoarse=7)
         signal = .5 * np.sin(2*np.pi*200*np.arange(120000)/48000)
         for rate, y in self.render_signal(tree, signal):
             for beat, hz in enumerate((100, 300, 200)):
@@ -173,14 +292,12 @@ class AudioClipTests(unittest.TestCase):
                                        hz, delta=.5)
 
     def test_clip_pitch_and_independent_gain_loop(self):
-        tree = signal_set(4, IsWarped=True, PitchCoarse=-2, PitchFine=50)
+        tree = warped_set((0, 0), (4, 2.5), PitchCoarse=-2, PitchFine=50)
         seq = tree.find(".//AudioTrack/DeviceChain/MainSequencer")
         events = seq.find("Sample/ArrangerAutomation/Events")
         clip = events[0]
         set_value(clip, "Loop/LoopOn", True)
         set_value(clip, "Loop/LoopEnd", 2)
-        for i, marker in enumerate(clip.find("WarpMarkers")):
-            marker.attrib.update(BeatTime=str(4*i), SecTime=str(2.5*i))
 
         clip_envelope(clip, seq.find("TranspositionModulationTarget").get("Id"),
                       [(0, 0), (1, 0), (1, 7), (2, 7)])
@@ -233,6 +350,8 @@ class AudioClipTests(unittest.TestCase):
         (self.root / assets).symlink_to(SETS / assets)
         for clip_name, field, value in (
             ("Beats loop", "TransientResolution", "7"),
+            ("Beats loop", "WarpMode", "4"),
+            ("Beats loop", "WarpMode", "6"),
             ("Trimmed chirp", "Fades/FadeInCurveSkew", "1.5"),
         ):
             with self.subTest(field=field):

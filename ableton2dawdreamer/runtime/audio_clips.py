@@ -48,6 +48,11 @@ def halfband_downsample(audio):
 # Hi-Q uses a 16-sample Kaiser-windowed sinc. Each trim picks its own phase.
 SINC_GRID = np.linspace(-8, 8, 4097)
 SINC = .95 * np.sinc(.95 * SINC_GRID) * np.kaiser(len(SINC_GRID), 5 * np.pi)
+# Hi-Q switches to a double-rate read at 9 source frames per 8 output
+# frames. Only the fixed sample-rate converter stays single-rate at equality.
+HALFBAND_THRESHOLD = 9 / 8
+SEMITONE = np.float32(2 ** (1 / 12))
+PHASE_UNIT = 1 << 32
 
 
 def resample(audio, source_rate, rate, offset, frames, speed=1):
@@ -61,7 +66,7 @@ def resample(audio, source_rate, rate, offset, frames, speed=1):
 
     # Large reductions interpolate at twice the destination rate before
     # decimation. The allpass state starts fresh at each clip boundary.
-    factor = 2 if source_rate > 1.25 * rate else 1
+    factor = 2 if source_rate > HALFBAND_THRESHOLD * rate else 1
     divisor = math.gcd(source_rate, rate * factor)
     up, down = rate * factor // divisor, source_rate // divisor
     silence = max(0, math.ceil(-offset))
@@ -101,7 +106,7 @@ def pitched_read(audio, start, step, frames):
         start, step = (start - left) / down, step / down
     # Live's reverse grain reads directly through the interpolator. Only
     # the forward pass incurs the halfband filter's group delay.
-    factor = 2 if step >= 1.25 else 1
+    factor = 2 if step >= HALFBAND_THRESHOLD else 1
     result = np.zeros((2, frames * factor), dtype=np.float32)
     taps = np.arange(-7, 9)
     # Bound the workspace for long clips. Pitch steps need arbitrary phases,
@@ -120,7 +125,7 @@ def pitched_read(audio, start, step, frames):
 
 def local_frames(settings, elapsed, frames_per_beat):
     """Map elapsed frames to the local clock of a clip or an independent envelope."""
-    positions = elapsed + settings["offset"] * frames_per_beat
+    positions = np.asarray(elapsed + settings["offset"] * frames_per_beat)
     end = settings["loop_end"] * frames_per_beat
     if not settings["loop"]:
         return np.minimum(positions, end)
@@ -174,8 +179,12 @@ def warp_map(clip, hits, source_rate, frames_per_beat, first, last, file_length,
     """Locate source and destination frames for each read head, including groove timing."""
     beats, seconds = np.asarray(clip["warp_markers"], dtype=float).T
     sources = seconds * source_rate
-    attacks = piecewise(hits, sources, beats)
+    mode = clip.get("warp_mode", "beats")
     groove = clip.get("groove")
+    granular = mode in ("tones", "texture")
+    if granular and not groove:
+        return WarpMap(sources, beats * frames_per_beat, np.ones(len(beats)))
+    attacks = piecewise(hits, sources, beats)
 
     if groove:
         # Quantization moves source anchors before groove timing bends the grid.
@@ -203,18 +212,23 @@ def warp_map(clip, hits, source_rate, frames_per_beat, first, last, file_length,
         return accents[np.maximum(0, attacks.searchsorted(times) - 1)]
 
     begin, end = first / frames_per_beat, last / frames_per_beat
-    if clip.get("warp_mode") == "repitch":
+    if mode != "beats" and groove:
+        knots = np.arange(math.floor(begin * divisions) - 2, math.ceil(end * divisions) + 3) / divisions
+        moved = swing(knots)
+        # A large global amount can move a division past its neighbor.
+        # Keep the later attack when two quantized events collide.
+        keep = np.r_[np.diff(np.minimum.accumulate(moved[::-1])[::-1]) > 0, True]
+        knots, moved = knots[keep], moved[keep]
+        if granular:
+            local = np.unique(np.concatenate((knots, beats, attacks)))
+            grid = piecewise(local, knots, moved)
+            return WarpMap(piecewise(local, beats, sources), grid * frames_per_beat,
+                           subdivision_levels(np.nextafter(local, np.inf)))
+    if mode == "repitch":
         # Re-Pitch repositions on eighth-beat ticks. Swing moves the read
         # position at each tick while the underlying marker slope sets pitch.
         grid = np.arange(begin, end, .125)
-        local = grid
-        if groove:
-            knots = np.arange(math.floor(begin * divisions) - 2, math.ceil(end * divisions) + 3) / divisions
-            moved = swing(knots)
-            # A large global amount can move a division past its neighbor.
-            # Keep the later attack when two quantized events collide.
-            keep = np.r_[np.diff(np.minimum.accumulate(moved[::-1])[::-1]) > 0, True]
-            local = np.interp(grid, moved[keep], knots[keep])
+        local = np.interp(grid, moved, knots) if groove else grid
         points = piecewise(local, beats, sources)
         speeds = np.diff(sources) / (np.diff(beats) * frames_per_beat)
         speeds = speeds[np.searchsorted(beats[1:-1], local + 1e-10)]
@@ -281,7 +295,7 @@ def repitch(audio, warp, first, last, source_rate):
     return result
 
 
-def mix_read(dest, audio, source, speed, gain, fade, elapsed=0, crossfade=True):
+def mix_read(dest, audio, source, speed, gain, fade, *, elapsed=0, blend="linear"):
     """Blend a new constant-speed read into the outgoing head's overlap."""
     length = dest.shape[1]
     if abs(speed - 1) < 1e-10 and abs(round(source) - source) < 1e-6:
@@ -290,12 +304,139 @@ def mix_read(dest, audio, source, speed, gain, fade, elapsed=0, crossfade=True):
         data = pitched_read(audio, source, speed, length)
     data *= gain
     count = min(length, fade - elapsed)
-    if count > 0:
+    if count > 0 and blend == "equal_power":
+        # Quadrature oscillator with staggered sine and cosine updates.
+        # Sample both phases directly, sharing the normalization at t=0.
+        angle = np.pi / (2 * (fade + 2))
+        phase = np.arange(count) * angle
+        scale = math.cos(angle / 2)
+        data[:, :count] *= np.sin(phase) / scale
+        dest[:, :count] *= np.cos(phase + angle / 2) / scale
+    elif count > 0:
         ramp = np.arange(elapsed, elapsed + count) / fade
         data[:, :count] *= ramp
-        if crossfade:
+        if blend == "linear":
             dest[:, :count] *= 1 - ramp
     dest += data
+
+
+def snap_boundaries(audio, source_rate):
+    """Find similar waveforms at successive rising crossings for Tones."""
+    from scipy.signal import correlate
+
+    x = audio[0]
+    width = max(1, int(.03 * source_rate))
+    points = [0]
+    while points[-1] + width < len(x):
+        start = points[-1]
+        block = x[start:start + 2*width].astype(float)
+        # Find the initial phase anywhere in the first window. Subsequent
+        # matches must advance by more than half a window.
+        first = width // 2 + 1 if start else 0
+        search = block[first:width+2]
+        candidates = first + np.flatnonzero((search[:-1] <= 0) & (search[1:] > 0))
+        hop = width
+        if len(candidates) and candidates[0] > 0:
+            if len(block) < 2*width:
+                block = np.pad(block, (0, 2*width - len(block)))
+            # Minimize squared distance without copying every candidate window.
+            dot = correlate(block, block[:width], mode="valid", method="fft")
+            energy = np.r_[0, np.cumsum(block * block)]
+            error = energy[width:] - energy[:-width] - 2 * dot
+            hop = candidates[np.argmin(error[candidates])]
+        points.append(start + hop)
+    return np.array([*points, len(x)])
+
+
+def grain_step(speed):
+    # The reader has 32 fractional bits. At 2x it takes two equal half steps.
+    phase = round(speed * PHASE_UNIT)
+    if speed >= HALFBAND_THRESHOLD:
+        phase -= phase % 2
+    return phase / PHASE_UNIT
+
+
+def grain_duration(span, speed, origin=0, *, read_step=None):
+    # Count whole output frames through the first source position at or
+    # beyond the boundary. A continuous read uses absolute positions. A
+    # restarted reader advances its own fixed-point phase from zero.
+    endpoint = origin + math.ceil(span / speed) * speed
+    return max(1, int((endpoint - origin) / (read_step or speed)))
+
+
+def granular_audio(audio, source_rate, warp, clip, first, last, speed_at, snaps, rng):
+    """Follow the warp map with grain centers. Pitch controls the read speed within each grain."""
+    texture = clip["warp_mode"] == "texture"
+    slopes = np.diff(warp.points) / np.diff(warp.grid)
+
+    def mapped(frame):
+        i = warp.grid[1:-1].searchsorted(frame)
+        return warp.points[i] + (frame - warp.grid[i]) * slopes[i]
+
+    def level(frame):
+        return warp.levels[max(0, warp.grid.searchsorted(frame, "right") - 1)]
+
+    output = np.zeros((2, last - first), dtype=np.float32)
+    start = first
+    source = round(mapped(first) * PHASE_UNIT) / PHASE_UNIT
+    speed = speed_at(first)
+    read_step = grain_step(speed)
+    if speed == 1:
+        source = math.floor(source)
+    minimum = source + int(.0075 * source_rate)
+    gain = level(first)
+    fade = 0
+    ms = clip["grain_ms"]
+    spread = clip.get("fluctuation", 0) / 100
+    if texture:
+        size = opening = max(1, int(ms * .001 * source_rate))
+    else:
+        size = min(100, max(12, ms)) * .001 * source_rate
+        # Play through the opening attack before the first full pitch period.
+        left = min(snaps.searchsorted(minimum), len(snaps) - 2)
+        opening = snaps[left + 1] - source
+
+    def emit(end):
+        mix_read(output[:, start-first:end-first], audio, source, read_step, gain, fade,
+                 blend="equal_power" if texture else "linear")
+
+    frame = first + grain_duration(opening, speed, source)
+    tolerance = int(.002 * source_rate)
+    while frame < last:
+        step = speed_at(frame)
+        accent = level(frame)
+        width = size * rng.uniform(1 - spread, 1 + spread) if rng else size
+        # The outgoing grain sets the time of the crossfade center.
+        # Back up from that point at the incoming pitch.
+        half = .5 * width / speed
+        target = max(minimum, mapped(frame + half) - half * step)
+        if texture:
+            head = math.floor(target + 1e-7)
+            span = width
+        else:
+            # Choose the last snap at or before the nearest source frame.
+            # Rounding down can repeat a full grain at a rate boundary.
+            target = round(target)
+            if target >= snaps[-1]:
+                break
+            index = max(left, snaps.searchsorted(target, "right") - 1)
+            head = snaps[index]
+            end = max(index + 1, snaps.searchsorted(head + width, "right") - 1)
+            span = snaps[end] - head
+        # Continue through nearby boundaries. Compare the incoming head to
+        # the far edge of the sample under the current fixed-point reader.
+        edge = source + (frame - start) * read_step + 1
+        if step == speed and accent == gain and abs(head - edge) <= tolerance:
+            frame += grain_duration(span, step, head)
+            continue
+
+        overlap = int(span / step) if texture else int(span / step / 2)
+        emit(frame + overlap)
+        start, source, speed, gain, fade = frame, head, step, accent, overlap
+        read_step = grain_step(speed)
+        frame += overlap + 1 if texture else grain_duration(span, step, read_step=read_step)
+    emit(last)
+    return output
 
 
 def repeat_bounds(snaps, source, limit, speed, turn):
@@ -348,7 +489,7 @@ def gated_fade(finish, stop, width, span, available, played):
     return min(stop, finish + elapsed) - width, width
 
 
-def beats_audio(audio, source_rate, warp, speeds, clip, first, last, rate):
+def beats_audio(audio, source_rate, warp, speeds, clip, first, last, rate, snaps):
     """Read at the slice's pitch. Loop only the tail that needs stretching."""
     points, grid = warp.points, warp.grid
     starts = np.rint(grid).astype(int)
@@ -362,7 +503,6 @@ def beats_audio(audio, source_rate, warp, speeds, clip, first, last, rate):
     envelope = clip.get("transient_envelope", 100)
     # The measured exponential time constant spans 15.5 to 620 ms.
     decay = rate * .0155 * 40 ** (envelope / 100)
-    snaps = np.rint(np.asarray(clip.get("snap_points", ())) * source_rate)
     edge = round(rate * .010)
 
     def grain(end, anchor, head, step):
@@ -371,7 +511,7 @@ def beats_audio(audio, source_rate, warp, speeds, clip, first, last, rate):
         if left < right:
             origin = head + (left - anchor) * step
             mix_read(output[:, left-first:right-first], audio, origin, step, warp.levels[i], fade,
-                     elapsed=left - begin, crossfade=mode != "off")
+                     elapsed=left - begin, blend="fade_in" if mode == "off" else "linear")
 
     tails = []
     begin, fade = max(first, starts[0]), 0
@@ -482,9 +622,13 @@ def beats_audio(audio, source_rate, warp, speeds, clip, first, last, rate):
     return output
 
 
-def mapped_audio(clip, audio, frames_per_beat, rate, frames, preroll, hits, source_rate):
+def mapped_audio(clip, audio, source_rate, frames_per_beat, rate, frames, preroll, hits, snaps):
     lanes = clip.get("envelopes", {})
-    tape = clip.get("warp_mode") == "repitch"
+    mode = clip.get("warp_mode", "beats")
+    tape = mode == "repitch"
+    granular = mode in ("tones", "texture")
+    # Keep one random sequence across loop passes.
+    rng = np.random.default_rng(clip.get("seed", 0)) if mode == "texture" and clip["fluctuation"] else None
     pitch = None if tape else lanes.get("pitch")
     transpose = clip.get("transpose", 0)
     # The first output sample may already be partway through a source frame.
@@ -499,17 +643,31 @@ def mapped_audio(clip, audio, frames_per_beat, rate, frames, preroll, hits, sour
         if tape:
             return repitch(audio, warp, first, last, source_rate)
         warp.grid += phase
-        grid = warp.grid[:-1]
-        pitches = transpose
-        if pitch:
-            # Beats samples the pitch envelope just inside each slice.
-            sample_at = grid + .075 * frames_per_beat
-            sample_at[grid < first + .005 * rate] = first + .1 * frames_per_beat
+
+        def pitch_at(position, stride=None):
+            if not pitch:
+                return transpose
             if "offset" in pitch:
-                sample_at = local_frames(pitch, sample_at - origin, frames_per_beat)
-            pitches = np.clip(transpose + sample_lane(pitch["points"], sample_at, frames_per_beat), -48, 48)
-        speeds = np.broadcast_to(np.exp2(pitches / 12) * source_rate / rate, grid.shape)
-        return beats_audio(audio, source_rate, warp, speeds, clip, first, last, rate)
+                position = local_frames(pitch, position - origin, frames_per_beat)
+            shift = sample_lane(pitch["points"], position, frames_per_beat, stride=stride)
+            return np.clip(transpose + shift, -48, 48)
+
+        if granular:
+            # Tones uses the outgoing grain's last frame, Texture the next
+            # grain's first. Both look ahead by a tenth of a beat.
+            def speed_at(frame):
+                if mode == "tones":
+                    frame -= 1
+                semitones = pitch_at(min(frame + .1 * frames_per_beat, last - 1), stride=200)
+                return (source_rate / rate) * float(SEMITONE ** np.float32(semitones))
+
+            return granular_audio(audio, source_rate, warp, clip, first, last, speed_at, snaps, rng)
+
+        # Beats samples the pitch envelope just inside each slice.
+        grid = warp.grid[:-1]
+        sample_at = np.where(grid < first + .005 * rate, first + .1 * frames_per_beat, grid + .075 * frames_per_beat)
+        speeds = np.broadcast_to(np.exp2(pitch_at(sample_at) / 12) * source_rate / rate, grid.shape)
+        return beats_audio(audio, source_rate, warp, speeds, clip, first, last, rate, snaps)
 
     offset = clip["offset"]
     if not tape:
@@ -523,14 +681,19 @@ def mapped_audio(clip, audio, frames_per_beat, rate, frames, preroll, hits, sour
         positions = positions_for(clip)
         end = math.ceil(clip["loop_end"] * frames_per_beat)
         indices = np.minimum(np.floor(positions + .5 + 1e-8).astype(np.int64), end - 1)
-        # Linked pitch repeats with the audio. Only an independent pitch
-        # envelope needs a separate stretch for each pass through the loop.
-        runs = split_loops(indices) if pitch and "offset" in pitch else [indices]
+        # Granular modes start the next read before the wrap. Tape and
+        # Beats can reuse the loop unless pitch has an independent clock.
+        span = (clip["loop_end"] - clip["loop_start"]) * frames_per_beat
+        runs = split_loops(indices) if granular or (pitch and "offset" in pitch) else [indices]
         output = np.empty((2, frames), dtype=np.float32)
         cursor = 0
         for run in runs:
-            first = run.min()
+            overlap = min(cursor, int(.004 * rate), int(span)) if granular else 0
+            first = run.min() - overlap
             chunk = render(first, run.max() + 1, run[0] - cursor + preroll)
+            if overlap:
+                tail = output[:, cursor-overlap:cursor]
+                tail += (chunk[:, :overlap] - tail) * fade(overlap, None)
             np.take(chunk, run - first, axis=1, out=output[:, cursor:cursor+len(run)])
             cursor += len(run)
     else:
@@ -603,8 +766,8 @@ def track_audio(clips, root, rate, tempo):
         return load_sample(root / path)
 
     @cache
-    def sample_attacks(path):
-        return attacks(*sample(path))
+    def analyze(path, detector):
+        return detector(*sample(path))
 
     for clip, stop in schedule:
         entry = clip["start"] - clip.get("crossfade_in", 0)
@@ -617,13 +780,16 @@ def track_audio(clips, root, rate, tempo):
         frames = stop - start
         if "warp_markers" in clip:
             preroll = timeline_frame(clip["start"], frames_per_beat) - start
-            if "onsets" in clip:
-                hits = np.asarray(clip["onsets"]) * source_rate
-            elif clip.get("groove") or not (clip.get("preserve") or clip.get("warp_mode") == "repitch"):
-                hits = sample_attacks(path)
+            mode = clip.get("warp_mode", "beats")
+            if mode == "tones" and "snap_points" not in clip:
+                snaps = analyze(path, snap_boundaries)
             else:
-                hits = np.empty(0)
-            audio = mapped_audio(clip, source, frames_per_beat, rate, frames, preroll, hits, source_rate)
+                snaps = np.rint(np.asarray(clip.get("snap_points", ())) * source_rate)
+            if "onsets" not in clip and (clip.get("groove") or (mode == "beats" and not clip.get("preserve"))):
+                hits = analyze(path, attacks)
+            else:
+                hits = np.asarray(clip.get("onsets", ())) * source_rate
+            audio = mapped_audio(clip, source, source_rate, frames_per_beat, rate, frames, preroll, hits, snaps)
         else:
             # Unwarped clip envelopes are dormant. Transpose changes the source
             # increment, including the distance covered during crossfade preroll.

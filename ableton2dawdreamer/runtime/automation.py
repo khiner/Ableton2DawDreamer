@@ -204,12 +204,17 @@ def split_loops(positions):
     return np.split(positions, np.flatnonzero(np.diff(positions) < 0) + 1)
 
 
-def sample_lane(points, positions, frames_per_beat=1, *, discrete=False, log=False):
+def sample_lane(points, positions, frames_per_beat=1, *, discrete=False, log=False, stride=None):
     """Read an envelope at beat or frame positions, including loop wraps."""
     times = np.array([p[0] for p in points]) * frames_per_beat
     values = np.array([p[1] for p in points])
     if discrete:
         return values[np.maximum(0, times.searchsorted(positions, side="right")-1)]
+    if stride:
+        # Each ramp restarts its control clock at the first frame of its knot.
+        knots = np.ceil(np.round(times, 8))
+        index = np.maximum(0, knots.searchsorted(positions, side="right") - 1)
+        positions = times[index] + np.floor((positions - knots[index]) / stride) * stride
     if any(len(p) > 2 for p in points):
         # Curve inversion needs increasing positions within each pass.
         runs = split_loops(np.atleast_1d(positions))
