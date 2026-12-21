@@ -19,24 +19,28 @@ def modes(shape, quality, aspect_ratio):
     count = (4, 16, 30, 70)[quality]
     if shape in (3, 4):
         # Rectangular membrane (linear dispersion) or plate (quadratic).
-        aspect = 20 ** knob(aspect_ratio)
+        # A long membrane has fewer rows in its mode grid.
+        aspect = 20 ** (math.floor(127*aspect_ratio+.5)/127)
+        columns = 1 + int(math.sqrt(count * aspect))
+        rows = 1 + int(math.sqrt(count / aspect))
         pairs = sorted((x*x + (aspect*y)**2, x, y)
-                       for x in range(1, count+1) for y in range(1, math.isqrt(count)+1))
+                       for x in range(1, columns+1) for y in range(1, rows+1))
         for square, x, y in pairs[:count]:
             yield (square / (1+aspect**2)) ** (.5 if shape == 3 else 1), x, y
-    else:
-        # A free beam has cosh(k) cos(k) = 1. Live uses the first three
-        # roots rounded to three decimals, then half-integer multiples of pi.
-        bar = (1, 3.96, 10.669, 19.17, 27.005)
-        for n in range(1, count+1):
-            if shape == 2:
-                ratio = n
-            elif shape == 1 and n <= len(bar):
-                ratio = bar[n-1]
-            else:
-                k = (4.730, 7.853, 10.996)[n-1] if n <= 3 else math.pi*(n+.5)
-                ratio = (k/4.730)**2 * (2 if shape == 1 else 1)
-            yield ratio, n, 0
+        return
+
+    # Strings have integer harmonics. Beams and bars use the roots of
+    # cosh(k) cos(k) = 1, with the bar's first few modes tuned separately.
+    bar = (1, 3.96, 10.669, 19.17, 27.005)
+    roots = (4.730, 7.853, 10.996)
+    for n in range(1, count+1):
+        if shape == 2:
+            yield n, n, 0
+        elif shape == 1 and n <= len(bar):
+            yield bar[n-1], n, 0
+        else:
+            k = roots[n-1] if n <= len(roots) else math.pi*(n+.5)
+            yield (k/roots[0])**2 * (2 if shape == 1 else 1), n, 0
 
 
 def _geometry(controls, *suffixes):
@@ -99,26 +103,24 @@ def collision_tail(c, note=None):
     noise = .005 * 2000**c["noiseRelease"] if c["noiseOn"] else 0
     if note is not None:
         key, velocity, held = note
-        if noise:  # Continuous excitation keeps the body active until note-off.
+        if noise:  # Continuous excitation until note-off.
             return held + collision_tail(c)
-    durations = []
-    for i in ("1", "2"):
-        if not c["enabled"+i]:
-            continue
+
+    def duration(i):
         k, v = c["keyDecay"+i], c["velDecay"+i]
-        offset = ((key-60)*k + (velocity-68)*v)/635 if note is not None else (abs(k)+abs(v))/5
+        offset = (abs(k)+abs(v))/5 if note is None else ((key-60)*k + (velocity-68)*v)/635
         decay = min(1, max(0, c["decay"+i] + offset))
         release = decay * (1-c["release"+i])
         shape = c["shape"+i]
-        if note is not None:
-            # At note-off, finish the remaining fraction of the 70 dB decay
-            # at the faster release rate.
-            sustain = (8/162) * decay_scale(decay, shape)
-            elapsed = min(held, sustain)
-            remaining = 1 - elapsed/sustain
-            durations.append(elapsed + remaining*((8/162)*decay_scale(release, shape)))
-        else:
-            durations.append(ringout(release, shape))
+        if note is None:
+            return ringout(release, shape)
+        # At note-off, finish the remaining fraction of the 70 dB decay
+        # at the faster release rate.
+        sustain = (8/162) * decay_scale(decay, shape)
+        elapsed = min(held, sustain)
+        return elapsed + (1 - elapsed/sustain)*((8/162)*decay_scale(release, shape))
+
+    durations = (duration(i) for i in ("1", "2") if c["enabled"+i])
     return noise + (max(durations, default=0) if c["parallel"] else sum(durations))
 
 

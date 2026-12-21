@@ -115,6 +115,19 @@ class EffectTests(unittest.TestCase):
         self.assertGreater(np.abs(wet[48:96]).max(), .15)
         self.assertLess(np.abs(wet[-480:]).max(), .001)
 
+    def test_reverb_reflections_and_decay(self):
+        for rate in RATES:
+            x = impulse(rate, .3, -.3)
+            start = rate//8
+            x[start, 0] = .3
+            y = process("reverb", x, rate, predelay=.0025, decay=1.2, wet=1)
+            self.assertLess(np.max(np.abs(y[:start])), 1e-7)
+            room = y[start:]
+            peaks = np.argmax(np.abs(room[:int(.007*rate)]), axis=0)
+            np.testing.assert_allclose(peaks, np.array([294, 124])*rate/48000, atol=2)
+            energy = np.cumsum((room**2).sum(axis=1))
+            self.assertAlmostEqual(np.searchsorted(energy, .99*energy[-1])/rate, .389, delta=.035)
+
     def test_freeze_tail_and_cut(self):
         for kind, controls in (
             ("delay", dict(wet=1, seconds=.1, seconds_right=.1, feedback=.4)),

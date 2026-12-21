@@ -4,6 +4,7 @@ from bisect import bisect_left, bisect_right
 from itertools import pairwise
 import math
 
+DYNAMICS = {"compressor", "compressor_sidechain", "gate", "gate_sidechain"}
 DELAY_SIXTEENTHS = (1, 2, 3, 4, 5, 6, 8, 16)
 
 
@@ -15,7 +16,7 @@ class ModulationLane(list):
 EXTERNAL_BYPASS = {
     "utility", "auto_filter", "auto_filter_sidechain", "eq8", "eq8_os", "eq_three", "channel_eq", "redux",
     "chorus_ensemble", "delay", "filter_delay", "filter_delay_multi", "reverb", "auto_pan", "flanger",
-    "compressor", "compressor_sidechain", "gate", "gate_sidechain", "limiter", "shifter", "shifter_midi",
+    *DYNAMICS, "limiter", "shifter", "shifter_midi",
     "overdrive", "saturator", "corpus",
 }
 

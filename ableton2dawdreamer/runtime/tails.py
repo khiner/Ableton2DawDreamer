@@ -9,8 +9,10 @@ import numpy as np
 
 from . import eq8_source, physical
 from .automation import control_values
-from .parameters import DELAY_SIXTEENTHS
+from .parameters import DELAY_SIXTEENTHS, DYNAMICS
 
+
+_FIXED_LATENCY = {"eq8_os": 16, "pedal_hq": 64, "corpus": 64, "dynamic_tube_hq": 4}
 
 # Q curves measured from EQ Eight and Auto Filter. test_filter_curves checks
 # interpolation against the Faust implementation at and between the knots.
@@ -251,22 +253,25 @@ def _echo_tail(values, beat):
     if feedback >= 1:
         raise ValueError("Echo feedback at or above 100% requires an explicit --tail")
 
-    def longest(i):
+    def base_time(i):
         sync = set(values(f"sync{i}"))
         seconds = max(values(f"seconds{i}")) if 0 in sync else 0
         if 1 in sync:
             straight = 4 * 2**max(values(f"division{i}"))
             grids = (straight, straight*2/3, straight*1.5, max(values(f"sixteenths{i}"))/4)
             seconds = max(seconds, beat * max(grids[int(grid)] for grid in values(f"grid{i}")))
-        return seconds * (1 + max(values(f"offset{i}")))
+        return seconds
 
-    left = longest(0)
-    right = max(left if linked else longest(1) for linked in values("linked"))
+    # Linking shares the time before each head's independent offset.
+    left = base_time(0)
+    right = max(left if linked else base_time(1) for linked in set(values("linked")))
+    left *= 1 + max(values("offset0"))
+    right *= 1 + max(values("offset1"))
     cycle = left + right if 1 in values("mode") else max(left, right)
     depth = max(values("time_amount"))**3 * (4 if any(values("times_four")) else 1)
-    tail = cycle * 2**depth
     if any(values("wobble")):
-        tail *= 1 + max(values("wobble_amount"))
+        depth += 2 * max(values("wobble_amount"))**3
+    tail = cycle * 2**depth
     if any(values("filter_on")):
         tail += .25
     tail *= _audible_taps(feedback)
@@ -285,23 +290,19 @@ def effect_latency(effect, rate):
     kind = effect["kind"]
     if kind == "redux" and not effect["controls"].get("eco"):
         return 60  # Two 30-frame sinc kernels, for capture and reconstruction.
-    if kind == "eq8_os" or (kind == "saturator" and effect["controls"].get("hq")):
+    if kind == "saturator" and effect["controls"].get("hq"):
         return 16
     if kind.startswith("glue") and kind.endswith("_os"):
         return 32
-    if kind == "pedal_hq":
-        return 64
-    if kind == "dynamic_tube_hq":
-        return 4
     if kind == "erosion":
         return int(.002 * rate)
-    if kind in ("compressor", "compressor_sidechain", "gate", "gate_sidechain"):
+    if kind in DYNAMICS:
         return round(rate * effect["controls"].get("lookahead_ms", 0) / 1000)
     if kind == "limiter":
         c = effect["controls"]
         lookahead = int(.0015 * (2 ** c.get("lookahead", 0)) * rate + .5)
         return lookahead + 7 * (c.get("mode", 0) == 2)
-    return 0
+    return _FIXED_LATENCY.get(kind, 0)
 
 
 def effect_tail(effect, rate):
@@ -328,11 +329,11 @@ def effect_tail(effect, rate):
         beat = c["beat_seconds"]
         if kind == "echo":
             return _echo_tail(values, beat)
-        delay = max(values("milliseconds")) / 1000
-        if any(values("sync")):
-            delay = max(DELAY_SIXTEENTHS[int(v)] for v in values("division")) * beat/4 * (1+max(values("offset")))
-            if 0 in values("sync"):
-                delay = max(delay, max(values("milliseconds")) / 1000)
+        sync = set(values("sync"))
+        delay = max(values("milliseconds")) / 1000 if 0 in sync else 0
+        if any(sync):
+            grid = max(DELAY_SIXTEENTHS[int(v)] for v in values("division"))
+            delay = max(delay, grid * beat/4 * (1+max(values("offset"))))
         shift = max(abs(1-2**(p/12)) for p in values("pitch")) + .001*max(values("random_pitch"))
         span = delay + max(values("spray_ms"))/1000 + shift/(2*min(values("frequency_hz")))
         return (span + 3/rate) * _audible_taps(max(values("feedback")))
@@ -490,13 +491,10 @@ def effect_tail(effect, rate):
                     extrema[key] = {min(values(key)), max(values(key))}
         return max(_tonal_frames(kind, c | dict(zip(extrema, settings)), rate, lanes)
                    for settings in product(*extrema.values())) / rate
-    if kind not in {"delay", "chorus_ensemble", "reverb"}:
-        return 0.0
-    if not c["wet"] and not any(point[1] for point in lanes.get("wet", ())):
+    if kind not in {"delay", "chorus_ensemble", "reverb"} or not any(values("wet")):
         return 0.0
     if kind == "delay":
-        freeze_lane = lanes.get("freeze", ())
-        if c.get("freeze") or any(point[1] for point in freeze_lane):
+        if any(values("freeze")):
             raise ValueError("Delay Freeze requires an explicit --tail to cover the held audio")
         feedback = max(values("feedback"))
         seconds = max(*values("seconds"), *values("seconds_right"))
@@ -506,10 +504,8 @@ def effect_tail(effect, rate):
             seconds = max(seconds, min(5, duration/1000))
         if not 0 <= feedback <= 0.95 or not 0.001 <= seconds <= 5:
             raise ValueError(f"delay feedback={feedback}, seconds={seconds} outside DSP range")
-        # Count the initial tap plus all repeats at or above -80 dB relative to it.
-        taps = _audible_taps(feedback)
-        time_amount = max(values("time_amount"))
-        frames = math.ceil(min(5, seconds * 2 ** (time_amount ** 3)) * rate)
+        time_depth = max(values("time_amount"))**3
+        frames = math.ceil(min(5, seconds * 2**time_depth) * rate)
         if any(values("filter_on")):
             width = max(values("filter_width", 9))
             depth = max(values("filter_amount"))
@@ -524,7 +520,7 @@ def effect_tail(effect, rate):
             transition = max((1.4, .05, 0)[int(mode)] for mode in values("transition"))
         if any(values("ping_pong")):
             frames *= 2
-        return (taps * frames + 1) / rate + transition
+        return (_audible_taps(feedback) * frames + 1) / rate + transition
     if kind == "chorus_ensemble":
         depth_squared = max(values("amount")) ** 2
         delays = (
@@ -542,13 +538,13 @@ def effect_tail(effect, rate):
             frames += math.ceil(math.log(1e4) * rate / (2 * math.pi * 5))
         return frames / rate
 
+    if c.get("freeze") and c.get("freeze_cut") and not lanes:
+        return 0.0
     if c.get("freeze"):
-        if c.get("freeze_cut") and not lanes:
-            return 0.0
         raise ValueError("Reverb Freeze requires an explicit --tail")
     if "freeze" in lanes:
         raise ValueError("automated Reverb Freeze requires an explicit --tail")
     scale = (max(values("room_size", 3)) / 3) ** (1 / 3)
-    spacing = max(values("spacing", 0.375))
-    geometry = max(0.1, 0.1 * scale, 0.04109 * scale * (1 + 0.35 * (spacing - 0.375)))
+    # The longest reflection and diffusion paths fit within 100 ms per unit of scale.
+    geometry = .1 * max(1, scale)
     return max(values("predelay")) + geometry + max(values("decay")) * 80 / 60

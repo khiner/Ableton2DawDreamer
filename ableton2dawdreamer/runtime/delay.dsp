@@ -60,28 +60,22 @@ movingCenter = center*pow(2,2*filterAmount*wave);
 band = fi.highpass(2,min(.49*ma.SR,max(50,movingCenter*pow(2,-width/2))))
      : fi.lowpass(2,min(min(.49*ma.SR,18000),movingCenter*pow(2,width/2)));
 transition = nentry("transition",0,0,2,1);
-maximum = 262144;
 
 tape = library("delay_clock.lib");
 timeDepth = timeAmount*timeAmount*timeAmount;
-delayLimit = min(maximum-3,ma.SR*5-1);
-boundedDelay(d) = max(0,min(delayLimit,d));
-warpedDelay = tape.warpedDelay(maximum,boundedDelay,timeDepth);
-
-tap(frames) = de.fdelay3(maximum,boundedDelay(frames));
+boundedDelay(d) = max(0,min(min(tape.capacity-3,ma.SR*5-1),d));
+tap(frames) = de.fdelay3(tape.capacity,boundedDelay(frames));
 directDelay(origin,time) = tap(ma.SR*time-1);
 transitionDelay(origin, time, input) = ba.selectn(3, transition, repitch, fade, jump) with {
     frames = ma.SR*time-1;
     age = max(0,ba.time-origin);
     timeWave = waveAt(phaseAt(age));
     jumpRatio = pow(2,timeDepth*(2*(timeWave>=0)-1));
-    modulatedDelay(base) = select2(transition==2,warpedDelay(base,timeWave),base*jumpRatio);
+    readTime = tape.readTime(boundedDelay,timeDepth,timeDepth*timeWave);
+    drift(base) = select2(transition==2,readTime(base),base*jumpRatio) - base;
     readTap(t) = tap(t,input);
-    read(t) = readTap(t + modulation)
-    with {
-        // A saved Freeze starts with a nominal tap and no clock correction.
-        modulation = (modulatedDelay(t+1) - (t+1)) : ba.sAndH(1-freeze);
-    };
+    // A saved Freeze starts with a nominal tap and no clock correction.
+    read(t) = readTap(t + (drift(t+1) : ba.sAndH(1-freeze)));
     changed = (frames != frames') * (ba.time > 0);
     changes = changed : (+ ~ _);
     previous = frames' : ba.sAndH(changed);
@@ -125,9 +119,8 @@ transitionDelay(origin, time, input) = ba.selectn(3, transition, repitch, fade, 
         correction = (frames+1)*(pow(2,timeDepth*waveAt(phaseAt(max(0,at))))-1);
         held = correction : ba.sAndH(1-freeze);
     };
-    old = fadeTap(boundary-period);
     fadeProgress = offset/float(period) : ba.sAndH(1-freeze);
-    motion = old + fadeProgress*(fadeTap(boundary)-old);
+    motion = it.interpolate_linear(fadeProgress,fadeTap(boundary-period),fadeTap(boundary));
     fade = select2(timeAmount>0,staticFade,motion);
     jump = read(frames);
 };

@@ -26,10 +26,11 @@ voice(freq,gain,gate) = excite <: channel(1),channel(-1) : par(i,2,*(level(p.lev
     modulate(t) = host(t)+sum(i,2,signal(i+1,t));
 
     // A compliant impact has a longer contact time and attenuates high modes.
-    mallet = strength(volume)*(.137*u*exp(1-u))*(1-grain*grain+grain*color) with {
+    mallet = strength(volume)*(.147*u*exp(1-u))*(1-grain*grain+grain*color) with {
         volume = scaled(p.malletVolume,p.malletKeyToVolume,p.malletVelToVolume);
         stiffness = unit(scaled(p.malletStiffness,p.malletKeyToStiffness,p.malletVelToStiffness)+modulate(1));
-        tau = min(.016,.075*pow(2100,0-stiffness));
+        // Stiffness selects one of 128 exponentially spaced contact times.
+        tau = min(.016,.079*pow(2475,0-floor(model.steps(stiffness))/127));
         u = (age+.25/ma.SR)/tau;
         grain = unit(scaled(p.malletNoiseAmount,p.malletKeyToNoiseAmount,p.malletVelToNoiseAmount));
         color = no.noise : fi.lowpass(2,100*pow(180,p.malletNoiseColor));
@@ -59,9 +60,9 @@ voice(freq,gain,gate) = excite <: channel(1),channel(-1) : par(i,2,*(level(p.lev
         radius = unit(scaled(p.radius(i),p.keyRadius(i),p.velRadius(i)));
         opening = unit(p.opening(i)+velocity*p.velTubeOpening(i)+modulate(target+3));
         hit = unit(p.hit(i)+p.randomHit(i)*ba.sAndH(trigger,no.noise)+modulate(target+1));
-        sound(0) = model.solid(p.count(i),\(j).(p.geometry(i,j)),hz,decay,damp,stretch,p.brightness(i),hit,listen,x);
+        sound(0) = model.solid(p.count(i),\(j).(p.geometry(i,j)),hz,decay,damp,stretch,p.brightness(i),hit,listen,p.bleed(i),x);
         sound(1) = model.bore(p.shape(i),hz,decay,radius,opening,x);
-        output = sound(int(p.shape(i)>=5))+model.bleed(p.bleed(i),hz,x);
+        output = sound(int(p.shape(i)>=5));
     };
     // Pass excitation through each bank once, including in series.
     channel(side) = network(p.enabled(1),p.enabled(2),p.parallel) with {

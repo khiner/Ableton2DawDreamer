@@ -1,4 +1,5 @@
 import("stdfaust.lib");
+protection = library("peak_control.lib");
 level = ba.db2linear(hslider("gain_db",0,-24,24,.000001));
 ceiling = ba.db2linear(hslider("ceiling_db",-0.3,-24,0,.000001));
 release = hslider("release_ms",100,.01,3000.001,.000001)/1000;
@@ -27,12 +28,7 @@ limit(l,r) = channel(l,peakL),channel(r,peakR) with {
     channel(input,own) = select2(mode==1,limited,soft(limited)) with {
         limited = de.delay(1024,latency,input)*gain;
         peak = own + link*(linkedPeak-own);
-        required = min(1,ceiling*(1+.15*(mode==1))/max(peak,1e-12));
-        held = ba.slidingMax(span+1,512,1-required);
-        reduction(prev) = held+max(0,prev-held)*ba.tau2pole(release);
-        history = held : si.onePoleSwitching(.11,.22);
-        envelope = select2(auto,reduction ~ _,max(held,history));
-        smooth = ba.slidingMeanp(span/2+1,256);
-        gain = 1-(envelope : smooth : smooth : de.delay(512,max(0,ahead-span)));
+        gain = protection.gain(span,release,auto,ceiling*(1+.15*(mode==1)),peak)
+             : de.delay(512,max(0,ahead-span));
     };
 };

@@ -166,6 +166,16 @@ class EchoAndDynamicsTests(unittest.TestCase):
                 y, _ = sf.read(folder/"out.wav")
                 self.assertAlmostEqual(np.argmax(abs(y[:, 0]))/rate, 1.25+.12142, delta=1/rate)
 
+    def test_linked_echo_keeps_independent_tape_offsets(self):
+        # Live stereo ramp samples at three phases of the same wobble cycle.
+        for rate in RATES:
+            ramp = np.arange(3*rate) / (40*rate)
+            y = process("echo", np.column_stack((ramp, ramp)), rate, linked=1, seconds0=.5,
+                        offset1=.04125, wobble=1, wobble_amount=.234375, wobble_type=.1875, wet=1)
+            frames = np.rint(rate*np.array([1.1, 1.8, 2.68])).astype(int)
+            np.testing.assert_allclose(y[frames], [[.01502615, .01451122], [.03250029, .03198554],
+                                                  [.05438475, .05386873]], atol=2e-5)
+
     def test_echo_room_and_slow_wobble_decay(self):
         # Run beyond the delay buffer length to catch a drifting read head.
         for rate in RATES:

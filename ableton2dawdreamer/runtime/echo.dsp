@@ -21,9 +21,9 @@ position = ba.if(mixMode==2,.5-.5*cos(ma.PI*wet),wet);
 dryGain = ba.if(mixMode==0,1-wet,cos(position*ma.PI*.5)*(wet<1));
 wetGain = ba.if(mixMode==0,wet,sin(position*ma.PI*.5));
 
-// The offset also applies to unsynced times.
-time(i) = (1+offset)*ba.if(checkbox("sync%i"),beats*beat,free) with {
-    offset = hslider("offset%i",0,-.330001,.330001,.000001);
+// Linking copies the grid or free time. Each head retains its own offset.
+headTime(i) = (1+hslider("offset%i",0,-.330001,.330001,.000001))*ba.if(linked,time(0),time(i));
+time(i) = ba.if(checkbox("sync%i"),beats*beat,free) with {
     free = hslider("seconds%i",.25,.001,2.5,.000001);
     straight = 4*pow(2,nentry("division%i",-3,-6,0,1));
     sixteenths = nentry("sixteenths%i",3,1,16,1);
@@ -46,9 +46,36 @@ modulation(c,env) = (1-envMix)*wave+envMix*env with {
         2*ma.frac(p+.5)-1,1-2*ma.frac(p+.5),2*(p<.5)-1,hold)) : *(1-waiting) : si.smooth(ba.tau2pole(1/(2*ma.PI*30)));
 };
 timeDepth = pow(hslider("time_amount",0,0,1,.00001),3)*(1+3*checkbox("times_four"));
-wander = checkbox("wobble")*hslider("wobble_amount",0,0,1,.00001);
-speed = hslider("wobble_type",.5,0,1,.00001);
-flutter(c) = wander*(no.noise_env(313+c).noise : fi.svf.lp(2+18*speed,1/sqrt(2)));
+wowDepth = checkbox("wobble")*pow(hslider("wobble_amount",0,0,1,.00001),3);
+character = hslider("wobble_type",.5,0,1,.00001);
+// Wobble varies the tape speed for both heads. Represent each of the
+// four measured motor cycles by its dominant harmonics in octaves.
+profile(0) = -.0034 + partials(
+    (1,2,3,4,5,6,8,9,10,11,12,14,15,16,19,23),
+    (.2100,.0499,.2844,.1638,.0902,.0675,.0353,.0301,.0420,.0178,.0170,.0204,.0235,.0161,.0166,.0210),
+    (-1.0746,1.2571,.5941,1.7994,-.0431,-2.2103,-3.0773,2.1234,-2.1272,-2.9007,-1.4784,-.7059,-1.1438,-.8415,.5736,1.8445));
+profile(1) = -.0104 + partials(
+    (1,2,3,4,5,6,7,8,9,10,11,12,13,14,16,17),
+    (.2132,.1778,.2354,.2071,.1741,.1394,.0671,.0440,.0471,.0293,.0478,.0439,.0392,.0436,.0461,.0400),
+    (-.6669,1.7439,-2.3735,-.1696,1.9699,-2.3566,-.7674,.1570,2.1100,-2.3281,-.3379,2.5875,-1.7583,.1994,-2.9098,-.5187));
+profile(2) = -.0044 + partials(
+    (1,2,3,5,6,7,10,12,13,14,16,17,18,20,24,34),
+    (.1505,.0323,.0669,.0370,.1060,.0650,.2502,.0630,.0756,.1676,.1278,.1002,.0868,.0900,.1134,.1338),
+    (-2.6208,2.0908,-.7181,.6779,1.8399,-.3437,1.5398,-1.6678,1.9689,.4390,1.7035,-2.0927,2.7338,2.6493,2.8160,-1.2555));
+profile(3) = .0035 + partials(
+    (1,2,3,4,6,8,9,12,21,24,27,33,36,49,50,51),
+    (.0178,.0118,.0248,.0128,.0330,.0160,.0409,.0299,.0351,.0439,.0394,.0673,.0485,.0637,.0655,.0688),
+    (.1724,2.0707,-1.2990,-.8165,-2.7558,1.4322,1.2603,-3.0194,.8922,-.1515,-1.8607,3.1227,-1.1128,1.5230,-2.6486,2.2061));
+tableSize = 4096;
+partials(freq,amp,angle) = sum(i,16,harmonic(ba.take(i+1,freq),ba.take(i+1,amp),ba.take(i+1,angle))) with {
+    harmonic(n,a,p) = a*cos(n*(2*ma.PI*ba.time/tableSize)+p);
+};
+wow = sum(i,4,weight(i)*rdtable(tableSize,profile(i),position)) with {
+    weight(i) = cos(.5*ma.PI*min(1,abs(3*character-i)));
+    cycle = int(3.84*ma.SR+.5);
+    tick = (+(1-waiting) : %(cycle)) ~ _;
+    position = int(float(tableSize)*tick/cycle);
+};
 
 filterOn = checkbox("filter_on");
 filterDepth = hslider("filter_amount",0,0,1,.00001);
@@ -68,13 +95,13 @@ band(mod,x) = ba.if(filterOn,filtered,x) with {
     filtered = x : fi.svf.hp(cutoff(hp),q(hpRes)) : fi.svf.lp(cutoff(lp),q(lpRes));
 };
 
-capacity = 262144;
-bounded(d) = min(capacity-4,max(1,d));
-readHead(base,mod,c,x) = it.interpolate_linear(blend,tap(first),tap(current)) with {
+bounded(d) = min(tape.capacity-4,max(1,d));
+readHead(base,mod,x) = it.interpolate_linear(blend,tap(first),tap(current)) with {
     initial = base : ba.sAndH(ba.time==0);
     smooth = initial+((base-initial) : si.smooth(ba.tau2pole(.2*smoothing)));
-    motion = tape.warpedDelay(capacity,bounded,timeDepth,base,mod)-base+base*flutter(c);
-    tap(t) = de.fdelay3(capacity,bounded(t+motion-1),x);
+    octaves = timeDepth*mod + wowDepth*wow;
+    drift = tape.readTime(bounded,timeDepth+2*wowDepth,octaves,base)-base;
+    tap(t) = de.fdelay3(tape.capacity,bounded(t+drift-1),x);
     blend = ba.if(repitch,0,age/float(period));
     period = int(.025*ma.SR);
     age = ba.time%period;
@@ -142,8 +169,8 @@ process(l,r) = inputL,inputR : (loop ~ sends) : !,!,!,!,mem,mem : decode with {
     inputR = gain*ba.selectn(3,mode,(r,0,.5*(l-r)));
     sends(a,b,u,v) = feedback*ba.if(ping,feedback*b,a),ba.if(ping,a,feedback*b),u,v;
     loop(a,b,u,v,x,y) = pair(left,right) with {
-        left = path(0,time(0),a,x,u);
-        right = path(1,ba.if(linked,time(0),time(1)),b,y,v);
+        left = path(0,a,x,u);
+        right = path(1,b,y,v);
         pair(l,r) = send(l,u),send(r,v),plate(0,p,q),plate(1,q,p),wetTap(l,u),wetTap(r,v) with {
             p = ba.if(location==0,x,l);
             q = ba.if(location==0,y,r);
@@ -154,7 +181,7 @@ process(l,r) = inputL,inputR : (loop ~ sends) : !,!,!,!,mem,mem : decode with {
     // extra path as either the plate or the delay approaches unity gain.
     limit = min(1,.2*(1-retain)*max(0,1-abs(feedback))/max(.000001,room*abs(feedback)));
     send(tap,late) = loopTrim*ba.if(location==2,tap+limit*late,tap);
-    path(c,d,prev,x,late) = band(mod,readHead(d*ma.SR,mod,c,write)) with {
+    path(c,prev,x,late) = band(mod,readHead(headTime(c)*ma.SR,mod,write)) with {
         mod = modulation(c,env);
         write = clip(x+prev+hiss(c)+ba.if(location==0,late,0));
     };

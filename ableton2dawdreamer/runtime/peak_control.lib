@@ -1,0 +1,12 @@
+import("stdfaust.lib");
+
+// Hold the maximum gain reduction over the lookahead, then round its
+// corners with two box filters. The gain reaches its target at the peak.
+gain(span,release,auto,ceiling,peak) = 1-(envelope : smooth : smooth) with {
+    required = min(1,ceiling/max(peak,1e-12));
+    held = ba.slidingMax(span+1,512,1-required);
+    reduction(prev) = held+max(0,prev-held)*ba.tau2pole(release);
+    history = held : si.onePoleSwitching(.11,.22);
+    envelope = select2(auto,reduction ~ _,max(held,history));
+    smooth = ba.slidingMeanp(span/2+1,256);
+};

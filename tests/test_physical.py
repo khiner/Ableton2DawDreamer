@@ -77,6 +77,20 @@ class PhysicalTests(unittest.TestCase):
         track["effects"].append(effect)
         return self.mix(rate, track, *sources)[:, 0]
 
+    def test_corpus_linked_peak_and_latency(self):
+        membrane = corpus(insert(ResonanceType=3, Frequency=28/126, Detune=1, Decay=71/126,
+                                 FreqDamping=62/126, AmpFreq=-46/126, Inharmonics=.125,
+                                 Ratio=1, ExcitationX=1, ListeningXL=80/126, ListeningXR=94/126,
+                                 Drive=1, Bleed=1), 120)
+        for rate in (44100, 48000):
+            x = np.zeros((rate, 2))
+            x[6000] = [.63, -.23]
+            track = audio_track(self.folder, "Input", rate, x)
+            track["effects"].append(membrane)
+            y = self.mix(rate, track)
+            self.assertEqual(np.argmax(abs(y[:, 0])), 6000)
+            np.testing.assert_allclose(y[6000], [1, -.412688], atol=.02)
+
     def test_nested_instrument_and_midi_keyed_insert(self):
         tree = read(FIXTURES / "devices/Nested Racks.als")
         track = tree.find(".//MidiTrack")

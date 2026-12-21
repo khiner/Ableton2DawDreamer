@@ -37,22 +37,28 @@ projection(n,size,span,position) = a + ma.frac(point)*(b-a) with {
     a = sin(angle*floor(point));
     b = sin(angle*(floor(point)+1));
 };
-solid(count,geometry,hz,decay,material,stretch,brightness,hit,listen,x) =
-    sum(i,count,geometry(i) : partial) with {
-    partial(mult,n,m) = mode(f,attenuation,strike*x)*pickup with {
-        harmonic = pow(mult,1+stretch*stretch*stretch);
-        f = hz*harmonic;
-        // Damping tilts about the low or high end of the overtone series.
-        slope = pow(max(1,32/harmonic),max(0,material))*pow(harmonic,max(0,0-material));
-        response = 1+.27*sin(2*ma.PI*min(.5,f/ma.SR));
-        attenuation = decay*slope*response;
+solid(count,geometry,hz,decay,material,stretch,brightness,hit,listen,bleed,x) =
+    sum(i,count,bank(i) : pickup) + (bank(count-1) : leakage) with {
+    // Each partial and the high-pass above the last one share tuning,
+    // attenuation and spectral tilt.
+    response(f) = 1+.27*sin(2*ma.PI*min(.5,f/ma.SR));
+    bank(i) = geometry(i) : tune;
+    tune(mult,n,m) = f,loss,level,n,m with {
+        h = pow(mult,1+stretch*stretch*stretch);
+        f = hz*h;
+        loss = decay*response(f)*pow(max(1,32/h),max(0,material))*pow(h,max(0,0-material));
+        level = (f < (5.0/12)*ma.SR)*pow(h/4,brightness);
+    };
+    leakage(f,loss,level,n,m) = amount*level*(466/f)*fi.svf.hp(corner,q,x) with {
+        corner = min(.45*ma.SR,f);
+        q = max(.1,ma.PI*corner/(32*loss));
+        amount = (pow(100,bleed)-1)/99;
+    };
+    pickup(f,loss,level,n,m) = mode(f,loss,contact(.9,hit)*x)*gain with {
         size = 1+select2(m>0,count,ceil(sqrt(count)));
         contact(span,x) = projection(n,size,span,x)*
                           select2(m>0,1,projection(m,size,span,.25));
-        strike = contact(.9,hit);
-        tilt = pow(harmonic/4,brightness);
-        level = (744.0/ma.SR)*response*tilt;
-        pickup = (f < (5.0/12)*ma.SR)*level*contact(.98,listen);
+        gain = (744.0/ma.SR)*response(f)*level*contact(.98,listen);
     };
 };
 
@@ -84,6 +90,3 @@ lfo(wave,hz,offset,t) = ba.selectn(7,wave,(
     held = ba.sAndH((z<z')|(t==0),no.noise);
     rounded = held : si.smooth(exp(0-4*hz/ma.SR));
 };
-
-// Residual high-frequency excitation outside the modal bank.
-bleed(amount,hz,x) = (x : fi.svf.hp(min(.46*ma.SR,70*hz),36))*.026*(pow(100,amount)-1)/99;

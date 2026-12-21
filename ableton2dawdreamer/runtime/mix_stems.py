@@ -13,6 +13,7 @@ import numpy as np
 import soundfile as sf
 
 from .automation import control_values
+from .parameters import DYNAMICS
 
 if TYPE_CHECKING:
     from .render import Signal
@@ -22,7 +23,6 @@ if TYPE_CHECKING:
 # through separate float32 Faust instances and serializing individual stems.
 ATOL = 1e-5
 RTOL = 2e-5
-_DYNAMICS = {"compressor", "compressor_sidechain", "gate", "gate_sidechain"}
 
 
 class Stage(NamedTuple):
@@ -83,11 +83,11 @@ def _linear(stage):
     # Signal-independent coefficients can still vary with time or automation.
     kind, c, lanes, *_ = stage
     lanes = lanes or {}
-    if kind in {"mixer", "chain_mixer", "send", "activator", "track_delay", "utility", "eq8", "eq8_os", "eq_three", "channel_eq", "reverb", "resonators", "erosion", "corpus", "cabinet"}:
+    if kind in {"mixer", "chain_mixer", "send", "activator", "track_delay", "utility", "eq8", "eq8_os", "eq_three", "channel_eq", "reverb", "resonators", "erosion", "cabinet"}:
         return True
     if kind == "delay":
         # Freeze and modulation can change the first-signal-dependent clock.
-        return not any(c.get(k) or any(p[1] for p in lanes.get(k, ())) for k in ("freeze", "time_amount"))
+        return not any(control_values(c, lanes, "freeze")) and not any(control_values(c, lanes, "time_amount"))
     if kind in {"filter_delay", "filter_delay_multi"}:
         return not any(k.startswith(("milliseconds", "sync_division", "sync_offset")) for k in lanes)
     if kind == "chorus_ensemble":
@@ -177,7 +177,7 @@ class Attribution:
         nodes = [(program, [])]
         sidechain = len(stage.inputs) > 1
         dsp_source = stage.dsp_source
-        if stage.kind in _DYNAMICS:
+        if stage.kind in DYNAMICS:
             # Replay dynamics against the aligned full program and optional external key.
             dynamics = f"dyn.{stage.kind.removesuffix('_sidechain')}"
             process = f"process = {dynamics};" if not sidechain else (
@@ -191,7 +191,7 @@ class Attribution:
             process = (f"process = {call};" if sidechain
                        else f"process(l,r,pl,pr) = {call}(l,r,pl,pr,0,0);")
             dsp_source = f'dyn = library("{library}.lib"); {process}'
-        fixed = stage.inputs if fixed_gain or stage.kind in _DYNAMICS else stage.inputs[1:]
+        fixed = stage.inputs if fixed_gain or stage.kind in DYNAMICS else stage.inputs[1:]
         for i, source in enumerate(fixed):
             nodes.append((host.make_playback_processor(f"control-{i}", self._aligned(source, latency)), []))
         effect = self.make_effect(host, stage.output.processor.get_name(), stage.kind, len(nodes),
@@ -243,7 +243,7 @@ class Attribution:
         clip_lane = (stage.automation or {}).get("soft_clip")
         clip_active = any(point[1] for point in clip_lane) if clip_lane else stage.controls.get("soft_clip")
         fixed_gain = stage.kind.startswith("multiband") or (stage.kind.startswith("glue") and not clip_active)
-        separable = stage.kind in _DYNAMICS or fixed_gain or _linear(stage)
+        separable = stage.kind in DYNAMICS or fixed_gain or _linear(stage)
         result, order, baseline = {}, [], reference
         if parts:
             zero = np.zeros_like(reference)

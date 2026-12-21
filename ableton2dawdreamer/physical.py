@@ -27,15 +27,20 @@ CORPUS = automation_targets(body_parameters(True)) | dict(
     Detune="detune", FilterMidFreq="center", FilterBandWidth="bandwidth", LfoSpin="spin", LfoPhase="phase",
     LfoOffset="offset", LfoAmount="depth")
 
-EXCITERS = (("Mallet", ("Volume", "Stiffness", "NoiseAmount"), ("NoiseColor",)),
-            ("Noise", ("Volume", "Freq"), ("Q", "Attack", "Decay", "Sustain", "Release")))
-COLLISION = {"Volume": "level", "Noise/EnvToFreq": "noiseSweep"}
-for name, modulated, fixed in EXCITERS:
+# The same saved excitation controls accept Arrangement automation.
+EXCITERS = {}
+for name, modulated, fixed in (("Mallet", ("Volume", "Stiffness", "NoiseAmount"), ("NoiseColor",)),
+                               ("Noise", ("Volume", "Freq"), ("Q", "Attack", "Decay", "Sustain", "Release"))):
+    prefix = name.lower()
+    EXCITERS[prefix+"On"] = Parameter(name+"/OnOff", flag)
     for field in (*modulated, *fixed):
-        COLLISION[name+"/"+field] = name.lower()+field
+        EXCITERS[prefix+field] = Parameter(name+"/"+field, number, 0, 1)
     for field in modulated:
         for route in ("KeyTo"+field, "VelTo"+field):
-            COLLISION[name+"/"+route] = name.lower()+route
+            EXCITERS[prefix+route] = Parameter(name+"/"+route, number, -5, 5)
+
+COLLISION = {"Volume": "level", "Noise/EnvToFreq": "noiseSweep"}
+COLLISION.update({p.path: key for key, p in EXCITERS.items() if p.reader is number})
 for index in ("1", "2"):
     for path, control in (automation_targets(body_parameters()) | dict(
             Volume="volume", Pan="pan", KeyToTranspose="tuning", StartTranspose="pitchEnv",
@@ -81,14 +86,7 @@ def collision(dev, tempo):
             path = f"{source}Target{slot}"
             c[path] = integer(dev, path+"/Target", 17)
             c[f"{source}Amount{slot}"] = number(dev, path+"/Amount", -5, 5)
-    for name, modulated, fixed in EXCITERS:
-        prefix = name.lower()
-        c[prefix+"On"] = flag(dev, name+"/OnOff")
-        for field in (*modulated, *fixed):
-            c[prefix+field] = number(dev, name+"/"+field, 0, 1)
-        for field in modulated:
-            for route in ("KeyTo"+field, "VelTo"+field):
-                c[prefix+route] = number(dev, name+"/"+route, -5, 5)
+    c.update(read_controls(dev, EXCITERS))
     c["noiseMode"] = integer(dev, "Noise/FilterType", 3)
     c["noiseSweep"] = number(dev, "Noise/EnvToFreq", -5, 5)
     for i in ("1", "2"):
