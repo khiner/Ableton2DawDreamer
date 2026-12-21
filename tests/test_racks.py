@@ -183,6 +183,23 @@ class Racks(unittest.TestCase):
                 c = notes[::3] @ np.exp(-2j*np.pi*65.37*np.arange(rate//5)/rate)
                 np.testing.assert_allclose(np.angle(c[1:]/c[:-1], deg=True), 57, atol=4)
 
+    def test_analog_tick_clock_pauses_between_notes(self):
+        song = parse(SET)
+        track = song["tracks"][0]
+        instrument = track["instrument"]["chains"][0]["instrument"]
+        instrument["controls"].update(wave1=0, filterOn1=0)
+        starts = .125 + .783*np.arange(6)
+        track.update(instrument=instrument, notes=[(60, 100, 2*t, .31) for t in starts])
+        # Live's 44- and 48-frame clocks skip different numbers of idle blocks.
+        for rate, expected in [(44100, [-38, 109, -45, -71, -132, 74]),
+                               (48000, [-60, 59, -89, -2, -149, -62])]:
+            x = render_audio(song, rate, frames=5*rate)[:, 0]
+            for t, target in zip(starts, expected):
+                i = round((t+.025)*rate) + np.arange(round(.07*rate))
+                carrier = np.exp(-2j*np.pi*261.625565*(i/rate-t))
+                phase = np.angle(x[i] @ (np.hanning(len(i))*carrier), deg=True)
+                self.assertAlmostEqual(phase, target, delta=3)
+
     def test_analog_steep_bandpass(self):
         tree = isolated_analog(FilterType=3, FilterQFactor=.6, FilterCutoffFrequency=.5,
                                FilterEnvCutoffMod=0, FilterDrive=0)

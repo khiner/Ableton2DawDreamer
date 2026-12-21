@@ -105,6 +105,16 @@ class DeviceTests(unittest.TestCase):
             self.assertAlmostEqual(np.angle(second[1]/second[0], deg=True), 0, delta=2)
             self.assertAlmostEqual(np.angle(second[0]/first[0]**2, deg=True), -122, delta=20)
 
+    def test_electric_bass_at_full_pickup_offset(self):
+        song = self.piano_song([(36, 90, .25, 1.5)], ForkTineVolume=0, PickupSymmetry=1)
+        for rate in (44100, 48000):
+            x = render_audio(song, rate, frames=rate)[:, 0]
+            i = round(.36*rate) + np.arange(round(.32*rate))
+            bins = np.exp(-2j*np.pi*65.406/rate*np.outer([1, 2, 3], i))
+            harmonics = abs(bins @ (np.hanning(len(i))*x[i]))
+            # The low fork stays on one side of the pole at full offset.
+            np.testing.assert_allclose(20*np.log10(harmonics[1:]/harmonics[0]), [-30.4, -23.7], atol=3)
+
     def test_electric_pickup_harmonics(self):
         song = self.piano_song([(60, 127, .25, 2.5)])
         track = song["tracks"][0]

@@ -10,7 +10,7 @@ triangleAt(phase) = 1-4*abs(ma.frac(phase+0.25)-0.5);
 bandlimitedSaw(ramp,step) = 2*ramp-1-os.polyblep(step,ramp);
 saturatedSine(sine) = ma.tanh(2*sine)/ma.tanh(2);
 
-releaseLimit(resetPhase) = select2(resetPhase,0.0009925,0.001);
+releaseLimit = .001;
 // A resetting oscillator fades an unfinished release before restarting.
 // A free-running one attacks from the current envelope level.
 ampEnvelope(gateSignal,resetPhase) = advance ~ (_,_) with {
@@ -19,7 +19,7 @@ ampEnvelope(gateSignal,resetPhase) = advance ~ (_,_) with {
     sustain = nentry("sustain",0.7,0,1,0.00001);
     release = nentry("release",0.6,0,60,0.00001);
     advance(held,last) = down,level with {
-        ringing = last>releaseLimit(resetPhase);
+        ringing = last>releaseLimit;
         fading = resetPhase & (gateSignal>0) & (held==0) & ringing;
         down = (gateSignal>0) & (fading==0);
         rising = down>held;
@@ -27,9 +27,12 @@ ampEnvelope(gateSignal,resetPhase) = advance ~ (_,_) with {
         frames = max(1,ba.sAndH(rising,attack)*ma.SR);
         elapsed = down : +~(*(down));
         ramp = start + (1-start)*min(1,elapsed/frames);
-        tau = select2(down,select2(fading,release,0.001)/6.913,decay/log(1000));
+        tau = select2(down,select2(fading,release,0.001),decay)/log(1000);
         target = down*sustain;
-        level = select2(down & (elapsed-1<frames),target+ba.tau2pole(tau)*(last-target),ramp);
+        // Integrate the change directly. Rounding a pole near one shifts
+        // the frame at which a free-running oscillator goes to sleep.
+        delta = (target-last)/max(1,.5+tau*ma.SR);
+        level = select2(down & (elapsed-1<frames),last+delta,ramp);
     };
 };
 
@@ -45,8 +48,8 @@ tone(freq,gain,gateSignal,resetPhase,initialPhase,gate,env) = voice*active,activ
     f = min(0.45*ma.SR,freq*pow(2,(tune+pitchOffset)/12));
     // A negative initial phase continues the running oscillator.
     step = 2*ma.PI*f/ma.SR;
-    runPhase = resetPhase | active;
-    phaseStep = step*runPhase';
+    runPhase = resetPhase | active | active';
+    phaseStep = (step*runPhase)';
     restart = (initialPhase>=0) | (resetPhase*noteTrigger);
     advance(prev) = select2(restart,prev+phaseStep-2*ma.PI*(prev+phaseStep>=2*ma.PI),
                              2*ma.PI*max(0,initialPhase));
@@ -218,7 +221,7 @@ tone(freq,gain,gateSignal,resetPhase,initialPhase,gate,env) = voice*active,activ
     velocity = 1-sensitivity+sensitivity*gain;
     voice = (osc1Filtered*(0.58*level*velocity*env)
             + (additionalFiltered+additionalBypass)*(0.58*(velocity*env)))*matrixGain(10);
-    active = gate | (env > releaseLimit(resetPhase));
+    active = gate | (env > releaseLimit);
 };
 polyPhaseReset = checkbox("polyPhaseReset");
 process = driftVoice(freq,gain,gate,polyPhaseReset,-1);

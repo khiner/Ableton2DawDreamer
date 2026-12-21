@@ -51,6 +51,8 @@ class EchoAndDynamicsTests(unittest.TestCase):
             x = np.zeros((rate, 2))
             x[rate//100] = (.4, .2)
             settings = parse_effect(saved_device("GrainDelay", GRAIN), 120)["controls"]
+            y = process("grain_delay", x, rate, **(settings | dict(wet=.25)))
+            np.testing.assert_allclose(y[[rate//100, 9*rate//100], 0], [.341421, .058579], atol=2e-5)
             y = process("grain_delay", x, rate, **(settings | dict(feedback=.5)))
             for channel, amplitude in enumerate((.1, .2)):
                 i = round(.17*rate)
@@ -60,6 +62,15 @@ class EchoAndDynamicsTests(unittest.TestCase):
             np.testing.assert_allclose(np.argmax(abs(y), axis=0), np.array([.080, .105])*rate, atol=2)
             y = process("grain_delay", x, rate, **(settings | dict(sync=1, offset=.25)))
             self.assertAlmostEqual(np.argmax(abs(y[:, 0]))/rate, .01+.375*1.25, delta=1/rate)
+
+    def test_grain_clock(self):
+        # Live read positions on a ramp, in frames from the clip's first sample.
+        for rate, expected in [(44100, [27561.99, 49611.79, 71661.58]),
+                               (48000, [30000.25, 54000.55, 78000.85])]:
+            ramp = np.arange(2*rate)/rate
+            audio = process("grain_delay", np.column_stack((ramp, ramp)), rate,
+                            frequency_hz=1, pitch=5.25, sync=1, beat_seconds=.5)
+            np.testing.assert_allclose(audio[3*rate//4::rate//2, 0]*rate, expected, atol=.05)
 
     def test_grain_randomization(self):
         for rate in RATES:

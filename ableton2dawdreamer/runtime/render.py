@@ -443,11 +443,11 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         key, instrument, notes, note_end = part
         kind = instrument["kind"]
         first_note = min((n[2] for n in notes), default=0.)
-        if kind in physical.STRIKE_SYNTHS:
+        if kind in physical.SYNTHS:
             notes = physical.strike_notes(notes, sample_rate, tempo, instrument)
-        if kind in physical.SYNTHS and not instrument.get("mono_schedule"):
-            # Never allocate more independent synth voices than note attacks.
-            instrument = dict(instrument, voices=min(instrument["voices"], max(1, len(notes))))
+            if not instrument.get("mono_schedule"):
+                # Never allocate more independent synth voices than note attacks.
+                instrument = dict(instrument, voices=min(instrument["voices"], max(1, len(notes))))
         controls = instrument["controls"]
         if kind == "drift" and notes and (controls.get("driftDepth") or controls.get("lfoShape") in (5, 6)):
             count = math.ceil((note_end + release)*sample_rate) + 1
@@ -502,8 +502,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             limit = None if render_limit is None else math.ceil(render_limit * sample_rate)
             buffers = (voice_schedule.control_buffer(slot, sample_rate, release, limit,
                                                      drift=kind == "drift", glide=glide) for slot in slots)
-            return voice_bank(buffers, "voice", explicit_voice=True,
-                              first_frame=round(first_note * 60 * sample_rate / tempo))
+            return voice_bank(buffers, "voice", explicit_voice=True)
         processor = voice(key)
         inputs = 3 if scheduled else int(glide is not None)
         if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (inputs, 2):

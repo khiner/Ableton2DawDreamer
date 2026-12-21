@@ -46,6 +46,20 @@ class DriftMeasurements(unittest.TestCase):
             short = control_buffer(slot, rate, .1, stop, drift=True)
             np.testing.assert_array_equal(short, full[:, :stop])
 
+    def test_recycled_bank_phase(self):
+        # Live's first four oscillators wake up again after 32 attacks.
+        notes = [(45 + 7*i % 19, 92, .25 + .362*i, .192) for i in range(36)]
+        self.track.update(effects=[], sends={}, notes=notes)
+        self.track["instrument"]["controls"]["release"] = .62
+        for rate in (44100, 48000):
+            audio = render_audio(self.song, rate, frames=7*rate)[:, 0]
+            for (key, _, beat, _), expected in zip(notes[32:], [19, -138, 5, -122]):
+                i = round((beat/2+.025)*rate) + np.arange(round(.07*rate))
+                hz = 440*2**((key-69)/12)
+                carrier = np.exp(-2j*np.pi*hz*(i/rate-beat/2))
+                phase = np.angle(audio[i] @ (np.hanning(len(i))*carrier), deg=True)
+                self.assertAlmostEqual(phase, expected, delta=6)
+
     def test_attack_sweep_retriggers_from_the_releasing_voice(self):
         self.track.update(effects=[], sends={}, notes=[(69, 100, .25+i, .49) for i in range(8)])
         self.song["end"] = 8

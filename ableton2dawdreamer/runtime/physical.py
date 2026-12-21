@@ -70,9 +70,6 @@ def instrument_source(device, rate, name):
         extra = tension_source(controls, rate, lanes)
     elif kind == "analog":
         controls["glide"] = float(device.get("poly_glide", 0))
-        # Scheduled voices share a tick clock from the first attack's block.
-        first = device.get("first_frame")
-        controls["clockOrigin"] = -1 if first is None else block_start(first)
         for stage in ("oscillator", "amplifier"):
             for i in (1, 2):
                 controls[f"{stage}Enabled{i}"] = int(controls[f"{stage}{i}"] > 0)
@@ -196,7 +193,7 @@ def electric_tail(controls, lanes, lowest_pitch):
 
 
 def strike_notes(notes, rate, tempo, device):
-    """Snap strikes and Tension damper returns to the instrument clock."""
+    """Snap note events to each instrument's shared millisecond clock."""
     controls = device["controls"]
     kind = device["kind"]
     frames_per_beat = 60 * rate / tempo
@@ -205,6 +202,11 @@ def strike_notes(notes, rate, tempo, device):
     # 32 frames ahead of the corresponding millisecond boundary.
     tension = kind == "tension"
     origin, active_until = -32 if tension else 16, 0
+    if kind == "analog":
+        # Each oscillator coasts for 100 ticks after its last release tick.
+        release = max(controls["release3"], controls["release4"])
+        release_ticks = 1 + int(release*rate/tick)
+        coast = (release_ticks + 100)*tick
 
     def frame_at(beat):
         return math.ceil(round(beat * frames_per_beat, 8))
@@ -216,13 +218,15 @@ def strike_notes(notes, rate, tempo, device):
     result = []
     for pitch, velocity, beat, duration in sorted(notes, key=lambda n: n[2]):
         frame = frame_at(beat)
-        if tension:
-            start = align(frame)
-            duration = max(1, align(frame_at(beat + duration)) - start) / frames_per_beat
-        else:
-            # Electric and Collision pause their clocks after release.
+        if not tension:
             origin += max(0, block_start(frame) - active_until)
-            start = align(frame)
+        start = align(frame)
+        if tension or kind == "analog":
+            stop = max(start + 1, align(frame_at(beat + duration)))
+            duration = (stop - start) / frames_per_beat
+            if not tension:
+                active_until = max(active_until, block_start(stop + coast) + BLOCK)
+        else:
             held = duration*60/tempo
             if kind == "electric":
                 start += tick  # Hammer travel

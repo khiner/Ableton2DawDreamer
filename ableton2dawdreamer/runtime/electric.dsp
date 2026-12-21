@@ -53,7 +53,11 @@ voice(freq, gain, gate) = out <: _,_ with {
     lag = model(atan(2*ma.PI*hz*.00015),0);
     excursion = motion*(tone*sin(phase-lag)+.09*tine*overtone);
     speed = motion*(tone*cos(phase)+.55*tine*overtone);
-    position = (offset+model(1,1.45)*excursion)/distance;
+    // Limit travel across the pole at large excursions without clipping
+    // the velocity that drives the pickup voltage.
+    span = 1.5*sqrt(distance);
+    travel = model(span*ma.tanh(pow(ratio,.15)*excursion/span),1.45*excursion);
+    position = (offset+travel)/distance;
     // The two pickups differ most at large offsets. The first retains a
     // broad, saturating response beyond the narrow central field.
     field = position/pow(1+position*position,model(1.13,1.46))
@@ -69,6 +73,6 @@ voice(freq, gain, gate) = out <: _,_ with {
     outputDb = min(30*(p.pickupAmpOut-.5),29.53*(p.pickupAmpOut-.5));
     amp = pow(2*p.volume,2)*(p.pickupAmpOut>0)*ba.db2linear(outputDb)
          *pow(2,keyScale(6,p.pickupAmpKeyboardScaling));
-    pickup = model(voltage : fi.highpass(1,40),voltage);
+    pickup = model(voltage : fi.highpass(1,35),voltage);
     out = started*amp*(pickup + .25*velocity*(hammer+damper));
 };

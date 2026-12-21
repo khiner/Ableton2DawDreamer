@@ -44,11 +44,8 @@ lfoSwitch(1,i,t,trigger) = rise(t,p.lfoDelay(i),p.lfoFade(i))*wave with {
 };
 
 tuned(note) = select2(ma.SR==48000,261.5374,261.4788)*octaveRatio(note/12);
-// The first attack starts a millisecond grid 16 frames into its Live block.
 // The pitch settles with a short phase lag.
-phaseOffset(wave,note,f) = ma.frac((frames+lag)*f/ma.SR) with {
-    clock = select2(p.clockOrigin>=0,ba.time%512,ba.time-p.clockOrigin)-16;
-    frames = 1+clock%tickFrames;
+phaseOffset(wave,note,f) = ma.frac((1+lag)*f/ma.SR) with {
     k = note/12;
     lag = select2(wave==2,k*(-14.14 + k*(1.69-.049*k)),-13.5);
 };
@@ -124,7 +121,7 @@ layer(f,v,g,prior,u) = par(i,2,stereo(i+1)) :> _,_ with {
     oscillator(0,i) = 0;
     // Oscillators coast for 100 ms beyond the last amplifier release tick.
     releaseTicks = 1 + int(max(p.release(3),p.release(4))*ma.SR/tickFrames);
-    running = p.freeRun(3) | p.freeRun(4) | (elapsed(g>0) < .1 + releaseTicks*tickFrames/ma.SR);
+    running = p.freeRun(3) | p.freeRun(4) | (elapsed(g>0) <= (100+releaseTicks)*tickFrames/ma.SR);
     oscillator(1,i) = osc(i,note,age,resetPhase,mod(i),running);
     noise = 1.43*p.noiseLevel*fi.lowpass(1,p.noiseColor,no.noise);
     balance(i,x) = select2(i==1,sin(angle(1-x)),sin(angle(x)));
