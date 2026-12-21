@@ -30,6 +30,23 @@ def moved_project(folder, tree):
     return project, json.loads((project / "arrangement.json").read_text())
 
 
+class MovedProjectTest(unittest.TestCase):
+    def project(self, tree, **samples):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = folder / "source"
+        source.mkdir()
+        for name, levels in samples.items():
+            # Four beats at 96 BPM. Accept constant levels or a full envelope.
+            data = np.broadcast_to(levels, (120000, 2))
+            sf.write(source / f"{name}.wav", data, 48000, subtype="FLOAT")
+        return moved_project(folder, tree)
+
+    def render_project(self, project, rate):
+        output = project.parent / "mix.wav"
+        render_cli(project, output, rate, "--tail", "0", cwd=project.parent)
+        return sf.read(output)[0]
+
+
 def audio_track(folder, name, rate, signal, *, muted=False):
     path = folder / f"{name}-{rate}.wav"
     sf.write(path, signal, rate, subtype="FLOAT")

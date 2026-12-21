@@ -16,6 +16,7 @@ from tests.test_render import render_cli
 
 MIXER = "DeviceChain/Mixer/"
 OUTPUT = "DeviceChain/AudioOutputRouting/Target"
+STEP_OFFSETS = np.array([-48, -24, 0, 16, 48])
 
 
 class ArrangementMixer(unittest.TestCase):
@@ -38,10 +39,26 @@ class ArrangementMixer(unittest.TestCase):
         self.tracks.insert(0, track)
         return track
 
-    def audio(self, rate):
+    def nested_groups(self):
+        inner, outer = self.bus("Group", 101), self.bus("Group", 102)
+        for child, parent in [(self.source, inner), (inner, outer)]:
+            set_value(child, OUTPUT, "AudioOut/GroupTrack")
+            set_value(child, "TrackGroupId", parent.get("Id"))
+        return inner, outer
+
+    def send(self, gain, *, pre=False):
+        slot = ET.SubElement(self.tree.find("LiveSet/SendsPre"), "SendPreBool", Id="0", Value=str(pre).lower())
+        holder = ET.SubElement(self.source.find(MIXER+"Sends"), "TrackSendHolder", Id="0")
+        field(holder, "Send/Manual", gain)
+        return slot
+
+    def constant(self, level=.25, rate=48000):
+        sf.write(self.wave, np.full((5*rate//4, 2), level), rate, subtype="FLOAT")
+
+    def audio(self, rate, *, stems=None):
         save(self.tree, self.path)
         output = self.root / "out.wav"
-        render(parse(self.path), output, rate)
+        render(parse(self.path), output, rate, stems=stems)
         return sf.read(output, dtype="float32")[0]
 
     def automate(self, control, initial, *points, track=None):
@@ -60,7 +77,7 @@ class ArrangementMixer(unittest.TestCase):
         levels = [(.223238, .791321), (.278848, .846931), (.363508, .931591), (.677282, 1),
                   (.994978, 1), (1, 1), (.141291, 1)]
         for rate in (44100, 48000):
-            sf.write(self.wave, np.full((5*rate//4, 2), .25), rate, subtype="FLOAT")
+            self.constant(rate=rate)
             for curve, (a, b) in enumerate(levels):
                 set_value(live, "CrossfadeCurve", curve)
                 audio = self.audio(rate)[:, 0]
@@ -74,12 +91,11 @@ class ArrangementMixer(unittest.TestCase):
         ret = self.bus("Return", 102)
         set_value(self.source, OUTPUT, "AudioOut/GroupTrack")
         set_value(self.source, "TrackGroupId", 101)
-        holder = ET.SubElement(self.source.find(MIXER+"Sends"), "TrackSendHolder", Id="0")
-        field(holder, "Send/Manual", .5)
+        self.send(.5)
         sibling = deepcopy(self.source)
         sibling.set("Id", "103")
         self.tracks.append(sibling)
-        sf.write(self.wave, np.full((60000, 2), .25), 48000, subtype="FLOAT")
+        self.constant()
         for solo, level in [(group, .75), (ret, .25), (self.source, .375)]:
             for track in self.tracks:
                 set_value(track, MIXER+"SoloSink", track is solo)
@@ -91,7 +107,7 @@ class ArrangementMixer(unittest.TestCase):
     def test_solo_distinguishes_audio_to_from_a_monitor_tap(self):
         listener = self.bus("Audio", 101)
         set_value(listener, MIXER+"Volume", .5)
-        sf.write(self.wave, np.full((60000, 2), .5), 48000, subtype="FLOAT")
+        self.constant(.5)
         for solo, target, source, level in [
             (self.source, "Main", "Track.100/PostFxOut", .5),
             (listener, "Main", "Track.100/PostFxOut", .25),
@@ -122,11 +138,7 @@ class ArrangementMixer(unittest.TestCase):
                 self.assertAlmostEqual(np.sqrt(np.mean(audio**2)), rms, delta=.00001)
 
     def test_native_rate_unity_and_sum_through_nested_groups(self):
-        inner = self.bus("Group", 101)
-        self.bus("Group", 102)
-        for track, parent in [(self.source, 101), (inner, 102)]:
-            set_value(track, OUTPUT, "AudioOut/GroupTrack")
-            set_value(track, "TrackGroupId", parent)
+        self.nested_groups()
         for rate in (44100, 48000):
             x = np.random.default_rng(127).uniform(-.375, .375, (5*rate//4, 2)).astype("float32")
             sf.write(self.wave, x, rate, subtype="FLOAT")
@@ -139,7 +151,7 @@ class ArrangementMixer(unittest.TestCase):
 
     def test_monitoring_and_output_are_independent_and_cycles_fail(self):
         receiver = self.bus("Audio", 101)
-        sf.write(self.wave, np.full((60000, 2), .25), 48000, subtype="FLOAT")
+        self.constant()
         set_value(self.source, MIXER+"Volume", .5)
         set_value(self.source, OUTPUT, "AudioOut/Track.101/TrackIn")
         for tap, level in [("PreFxOut", .375), ("PostFxOut", .375), ("TrackOut", .25)]:
@@ -158,14 +170,12 @@ class ArrangementMixer(unittest.TestCase):
 
     def test_pre_fader_activator_and_signed_delay(self):
         ret = self.bus("Return", 104)
-        ET.SubElement(self.tree.find("LiveSet/SendsPre"), "SendPreBool", Id="0", Value="true")
-        holder = ET.SubElement(self.source.find(MIXER+"Sends"), "TrackSendHolder", Id="0")
-        field(holder, "Send/Manual", 1)
+        self.send(1, pre=True)
         set_value(self.source, MIXER+"Volume", 0)
         set_value(self.source, OUTPUT, "AudioOut/None")
         self.automate("Speaker", True, (1, False), (1.5, True))
         for rate in (44100, 48000):
-            sf.write(self.wave, np.full((5*rate//4, 2), .25), rate, subtype="FLOAT")
+            self.constant(rate=rate)
             for delay, samples, shift in [(10, False, rate//100), (-13, True, -13)]:
                 set_value(ret, "TrackDelay/Value", delay)
                 set_value(ret, "TrackDelay/IsValueSampleBased", samples)
@@ -177,10 +187,56 @@ class ArrangementMixer(unittest.TestCase):
                 self.assertEqual(y[5*rate//4 + shift - 1, 0], .25)
                 np.testing.assert_array_equal(y[5*rate//4 + shift:], 0)
 
+    def test_group_sends_follow_the_output_path(self):
+        self.bus("Return", 103)
+        inner, outer = self.nested_groups()
+        for group in (inner, outer):
+            set_value(group, MIXER+"Volume", .5)
+        set_value(inner, MIXER+"Pan", 1)
+        slot = self.send(.5)
+        for rate in (44100, 48000):
+            self.constant(rate=rate)
+            set_value(outer, MIXER+"Speaker", True)
+            slot.set("Value", "false")
+            post = self.audio(rate)
+            slot.set("Value", "true")
+            pre = self.audio(rate)
+            np.testing.assert_allclose(post, 1.5*(pre-.125), atol=1e-7)
+            self.assertAlmostEqual(float(post[100, 1]), .25*.25*1.5*np.sqrt(2), places=5)
+            set_value(outer, MIXER+"Speaker", False)
+            np.testing.assert_array_equal(self.audio(rate), 0)
+
+    def test_send_step_follows_pre_fader_tap(self):
+        self.bus("Return", 104)
+        self.send(.25, pre=True)
+        envelope(self.source, self.source, MIXER+"Sends/TrackSendHolder/Send", 8401,
+                 "FloatEvent", [(-63072000, .25), (0, .25), (.8, .25), (.8, 1)])
+        set_value(self.source, MIXER+"Volume", 0)
+        # The send updates one sample later and has its own gain taper.
+        for rate, expected in [(44100, [.288284, .360144, .498463, .626907, .864763]),
+                               (48000, [.295431, .365644, .493463, .610658, .834663])]:
+            self.constant(.125, rate)
+            samples = rate//2 + STEP_OFFSETS
+            np.testing.assert_allclose(self.audio(rate)[samples, 1]*8, expected, atol=.0003)
+
+    def test_fader_step_precedes_track_delay(self):
+        self.automate("Volume", .25, (0, .25), (.8, .25), (.8, 1))
+        set_value(self.source, "TrackDelay/Value", 10)
+        # Live's individual export tap precedes its own track offset.
+        for rate, expected in [(44100, [.290626, .364723, .506441, .634925, .870509]),
+                               (48000, [.297347, .369271, .500001, .618088, .841048])]:
+            self.constant(.125, rate)
+            taps = self.root / "taps"
+            mix = self.audio(rate, stems=taps)
+            track = sf.read(taps / "AudioTrack100.wav")[0]
+            samples = rate//2 + STEP_OFFSETS
+            np.testing.assert_allclose(track[samples, 0]*8, expected, atol=.0003)
+            np.testing.assert_array_equal(mix[rate//100:], track[:-rate//100])
+
     def split_pan(self, initial, *points):
         set_value(self.source, MIXER+"PanMode", 1)
         self.automate("SplitStereoPanL", initial, (0, initial), *points)
-        sf.write(self.wave, np.tile([.25, 0], (60000, 1)), 48000, subtype="FLOAT")
+        self.constant([.25, 0])
 
     def test_pan_step_matches_live_on_both_sides_of_the_knot(self):
         self.split_pan(-.8, (.5, -.8), (.5, .35), (1.01, .35), (1.01, -.1))
@@ -189,7 +245,7 @@ class ArrangementMixer(unittest.TestCase):
             (48000, [.2409440, .2291698, .2051004, .1834881, .1459517, .1592722]),
         ]:
             y = self.audio(rate)
-            indices = int(.3125*rate) + np.array([-48, -24, 0, 16, 48])
+            indices = int(.3125*rate) + STEP_OFFSETS
             indices = np.append(indices, int(1.01 * .625 * rate))
             np.testing.assert_allclose(y[indices, 0], expected, atol=3e-7)
 
@@ -235,7 +291,7 @@ class ArrangementMixer(unittest.TestCase):
     def test_moved_split_pan_and_render_range(self):
         for field_name, value in (("PanMode", 1), ("SplitStereoPanL", -.5), ("SplitStereoPanR", .75)):
             set_value(self.source, MIXER+field_name, value)
-        sf.write(self.wave, np.tile([.25, -.125], (60000, 1)), 48000, subtype="FLOAT")
+        self.constant([.25, -.125])
         save(self.tree, self.path)
         convert(self.path, self.root / "original")
         project = (self.root / "original").rename(self.root / "moved")

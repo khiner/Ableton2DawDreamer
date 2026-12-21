@@ -20,7 +20,7 @@ from ableton2dawdreamer.runtime.racks import branches, selector_gain
 from ableton2dawdreamer.runtime.render import render
 from tests import FIXTURES
 from tests.live_set_xml import envelope, field, rack, read, saved_device, set_value, signal_set
-from tests.test_device_routing import moved_project
+from tests.test_device_routing import MovedProjectTest
 from tests.test_conversion import write_live_set
 from tests.test_render import render_cli
 
@@ -154,6 +154,25 @@ class Racks(unittest.TestCase):
             self.assertLess(abs(carrier-expected[rate]), .001)
             self.assertAlmostEqual(abs(audio).max(), .12695, delta=.002)
 
+    def test_analog_repeated_keys_during_release(self):
+        song = parse(SET)
+        starts = [.25 + i*.625 + (i % 3)*.00685 for i in range(6)]
+        # The rack transposes A3 to A4. Live keeps the phase of the releasing
+        # oscillator across these off-grid attacks, measured 25–100 ms in.
+        song["tracks"][0]["notes"] = [(57, 127, beat, .232) for beat in starts]
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)/"trill.wav"
+            for rate, expected in [(44100, [-.537, -.128, .280, -2.589, -2.117, -1.709]),
+                                   (48000, [-1.141, -.934, -.726, 2.497, 2.762, 2.969])]:
+                render(song, output, rate, frames=2*rate)
+                x = sf.read(output)[0][:, 0]
+                render(song, output, rate, frames=rate)
+                np.testing.assert_array_equal(sf.read(output)[0][:, 0], x[:rate])
+                window = np.arange(int(.075*rate))
+                carrier = np.exp(-2j*np.pi*440*window/rate)
+                phases = [np.angle(x[int((t/2+.025)*rate)+window] @ carrier) for t in starts]
+                np.testing.assert_allclose(phases, expected, atol=.05)
+
     def test_analog_steep_bandpass(self):
         tree = isolated_analog(FilterType=3, FilterQFactor=.6, FilterCutoffFrequency=.5,
                                FilterEnvCutoffMod=0, FilterDrive=0)
@@ -207,7 +226,7 @@ def make_set(group):
     return tree, track
 
 
-class RackAutomation(unittest.TestCase):
+class RackAutomation(MovedProjectTest):
     def test_nested_midi_effects_and_parallel_dry_chain(self):
         def midi_rack(*devices):
             group = saved_device("MidiEffectGroupDevice", dict(On=True, ChainSelector=0))
@@ -235,8 +254,7 @@ class RackAutomation(unittest.TestCase):
         bind(outer, "ChainSelector", 0, 0, 127)
         for key in ("CrossfadeMax", "Max"):
             set_value(wet, "BranchSelectorRange/"+key, 63)
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        project, song = moved_project(folder, tree)
+        project, song = self.project(tree)
 
         def notes():
             t = prepare(song)["tracks"][0]
@@ -247,9 +265,8 @@ class RackAutomation(unittest.TestCase):
         song["tracks"][0]["midi"][0]["macros"]["1"]["value"] = 127
         self.assertEqual(notes(), expected[1:])
         for rate in (44100, 48000):
-            render_cli(project, folder / "out.wav", rate, "--tail", "0")
-            audio = sf.read(folder / "out.wav")[0][:, 0]
-            spectrum = abs(np.fft.rfft(audio[rate//2:3*rate//4]))
+            audio = self.render_project(project, rate)
+            spectrum = abs(np.fft.rfft(audio[rate//2:3*rate//4, 0]))
             self.assertGreater(min(spectrum[110], spectrum[220]), 1)
 
     def test_moved_nested_macro_fans_out_and_inverts(self):
@@ -267,19 +284,13 @@ class RackAutomation(unittest.TestCase):
         set_value(mixer, "Speaker", False)
         bind(mixer, "Speaker", 15, 32, 95)
         tree, _ = make_set(outer)
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        source = folder / "source"
-        source.mkdir()
-        sf.write(source / "Signal.wav", np.full((120000, 2), .125), 48000, subtype="FLOAT")
-        project, song = moved_project(folder, tree)
+        project, song = self.project(tree, Signal=.125)
         chain = song["tracks"][0]["effects"][0]["chains"][0]
         lanes = chain["effects"][0]["chains"][0]["effects"][0]["automation"]
         self.assertEqual(lanes["level"][-1], [4, .25])
         self.assertEqual(lanes["balance"][-1], [4, -.5])
         for rate in (44100, 48000):
-            path = folder / "main.wav"
-            render_cli(project, path, rate, "--tail", "0", cwd=folder)
-            audio = sf.read(path)[0]
+            audio = self.render_project(project, rate)
             self.assertEqual(len(audio), rate*5//2)
             np.testing.assert_allclose(audio[[rate//4, 2*rate]], 0, atol=1e-7)
             # Just past halfway, the selector has reached 64 of 127. The
@@ -306,10 +317,7 @@ class RackAutomation(unittest.TestCase):
         for key, val in {"SnapshotName": "Left", "MacroHasValue.15": True, "MacroValues.15": 127,
                          "MacroHasValue.1": False, "MacroValues.1": 0}.items():
             field(outer, snap+key, val)
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (folder / "source").mkdir()
-        sf.write(folder / "source/Signal.wav", np.tile([.125, .25], (120000, 1)), 48000, subtype="FLOAT")
-        project, song = moved_project(folder, tree)
+        project, song = self.project(tree, Signal=[.125, .25])
         group = song["tracks"][0]["effects"][0]
         knob = group["macros"]["16"]
         self.assertEqual(knob["name"], "Channels")
@@ -320,10 +328,9 @@ class RackAutomation(unittest.TestCase):
             group["variation"] = variation
             (project / "arrangement.json").write_text(json.dumps(song))
             for rate in (44100, 48000):
-                path = folder / "mix.wav"
-                render_cli(project, path, rate, "--tail", "0", cwd=folder)
+                audio = self.render_project(project, rate)
                 frames = ((np.arange(4)+.5)*60*rate/song["tempo"]).astype(int)
-                np.testing.assert_allclose(sf.read(path)[0][frames], expected, atol=1e-6)
+                np.testing.assert_allclose(audio[frames], expected, atol=1e-6)
         group["variation"] = "Missing"
         with self.assertRaisesRegex(ValueError, "variation"):
             prepare(song)

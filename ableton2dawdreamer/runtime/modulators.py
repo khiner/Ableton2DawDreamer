@@ -1,6 +1,7 @@
 """Evaluate Live's six stock mapping devices on the Arrangement time line."""
 
 from copy import deepcopy
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -16,6 +17,21 @@ DIVISIONS = (1/16, 1/12, 1/8, 1/6, .25, 1/3, .5, 2/3, .75, 1, 1.25, 4/3, 1.5,
 ENV_DIVISIONS = (1/12, 1/8, 1/6, .25, 1/3, .5, 2/3, 1, 4/3, 2, 4, 8, 12, 16, 24, 32)
 CONTROLLERS = {1: "cc1", 2: "pitch_bend", 3: "channel_pressure",
                5: "cc11", 8: "cc74", 9: "cc64"}
+
+
+@dataclass
+class Signal:
+    """Control levels on the common Max clock or a stepped oscillator's own grid."""
+    values: np.ndarray | dict[int, np.ndarray]
+    knots: np.ndarray | None = None
+    center: float | np.ndarray | None = None
+
+    def sample(self, route, beats, regular):
+        values = self.values[route["slot"]] if isinstance(self.values, dict) else self.values
+        if self.center is not None and "range" not in route and not route["unipolar"]:
+            values = .5 + values - self.center
+        grid = regular if self.knots is None else self.knots
+        return values if beats is grid else np.interp(beats, grid, values)
 
 
 def _power(value, low, high, exponent):
@@ -120,7 +136,7 @@ def _step_events(c, phase, seconds, clock, rate, levels):
     if np.any(np.diff(frames) <= width):
         return None
     times = np.r_[0, np.column_stack((frames, frames+width)).ravel()]/(rate*clock)
-    return times, np.r_[levels[0], np.column_stack((levels[changed], levels[changed+1])).ravel()]
+    return Signal(np.r_[levels[0], np.column_stack((levels[changed], levels[changed+1])).ravel()], times)
 
 
 def _oscillator(source, seconds, clock, rate, rng):
@@ -144,8 +160,7 @@ def _oscillator(source, seconds, clock, rate, rng):
         signal = _lfo(c, phase, rng)
         stepped = c["Shape"] in (4, 5, 6) or (c["Steps"] and c["Shape"] < 4)
         if stepped and not c["Smooth"] and not source.get("automation"):
-            events = _step_events(c, phase, seconds, clock, rate, signal)
-            if events is not None:
+            if events := _step_events(c, phase, seconds, clock, rate, signal):
                 return events
     else:
         if c["Time Mode"] and c["Shape"] == 0 and not c["Jitter"]:
@@ -159,7 +174,8 @@ def _oscillator(source, seconds, clock, rate, rng):
             phase = np.maximum(0, age-9)/period + c["Phase"]/100
             if not np.any(c["Phase"]):
                 signal = _shape(phase, source["curve"])
-                return _restart(signal, age, np.where(index > 0, source["curve"][-1][1], signal))
+                previous = np.where(index > 0, source["curve"][-1][1], signal)
+                return Signal(_restart(signal, age, previous))
         if c["Shape"] == 2:
             phase = np.full_like(seconds, c["Manual"]/100)
         elif c["Shape"] == 1:
@@ -167,7 +183,7 @@ def _oscillator(source, seconds, clock, rate, rng):
         else:
             phase %= 1
         signal = _shape(phase, source["curve"])
-    return signal
+    return Signal(signal)
 
 
 def _envelope(c, time, gate, clock):
@@ -194,6 +210,10 @@ def _triggered(source, notes, seconds, clock, rate, rng):
     c = source["controls"]
     signal = np.zeros_like(seconds)
     envelope = source["name"] == "Envelope MIDI"
+    if envelope:
+        velocity_lane = np.zeros_like(seconds)
+    else:
+        period = DIVISIONS[int(c["Sync Rate"])]*clock if c["Time Mode"] else c["Freq Rate"]/1000
     starts = np.array([note[2]*clock for note in notes])
     boundaries = seconds.searchsorted(starts).tolist() + [len(seconds)]
     gate_end = 0
@@ -203,10 +223,12 @@ def _triggered(source, notes, seconds, clock, rate, rng):
         if envelope:
             # Each attack retriggers the envelope. Only the last key up releases it.
             gate_end = max(gate_end, starts[i]+duration*clock)
+            # Velocity sets the bipolar midpoint even when the level itself
+            # is independent of velocity.
+            velocity_lane[window] = velocity/127
             gain = velocity/127 if c["Velocity"] else 1
             signal[window] = gain*_envelope(c, t, gate_end-starts[i], clock)
         else:
-            period = (DIVISIONS[int(c["Sync Rate"])]*clock if c["Time Mode"] else c["Freq Rate"]/1000)
             phase = np.maximum(0, t-9/rate)/period * (1+c["Jitter"]/100*rng.uniform(-1, 1))
             if c["Rand"]:
                 phase += rng.random()
@@ -221,7 +243,10 @@ def _triggered(source, notes, seconds, clock, rate, rng):
         for i, j in enumerate(indices):
             if 0 <= j < i:
                 signal[i] += amount*signal[j]
-    return signal
+    if envelope:
+        depth = c["Amount"]/100
+        return Signal(np.clip(signal*depth, 0, 1), center=.5*velocity_lane*depth)
+    return Signal(signal)
 
 
 def _expression(c, slot, notes, controllers, beats, clock, rng):
@@ -261,6 +286,8 @@ def _expression(c, slot, notes, controllers, beats, clock, rng):
 
 def _follower(source, audio, times, rate, clock):
     c = source["controls"]
+    if source["id"] not in audio:
+        return Signal(np.zeros_like(times))  # An inactive rack chain.
     signal = audio[source["id"]].sum(axis=0, dtype=float)
     if tap := source.get("sidechain"):
         external = audio[tap["track"], tap["tap"]].sum(axis=0, dtype=float)
@@ -278,7 +305,9 @@ def _follower(source, audio, times, rate, clock):
     window = 1000
     energy = integral[np.minimum(ends, len(power))] - integral[np.clip(ends-window, 0, len(power))]
     gain = 10**(_power(c["Gain"], -70, 30, .515)/20)
-    return _slew(gain*np.sqrt(energy/window), times, c["Rise"]*.005, c["Fall"]*.005)
+    values = _slew(gain*np.sqrt(energy/window), times, c["Rise"]*.005, c["Fall"]*.005)
+    values[0] = 0
+    return Signal(np.clip(values, 0, 1), center=.25)
 
 
 def _source_notes(track, notes, tempo, end, rate):
@@ -303,45 +332,31 @@ def _source_notes(track, notes, tempo, end, rate):
             yield from _source_notes(chain, routed, tempo, end, rate)
 
 
-def _generate(source, notes, controllers, beats, clock, rate, audio):
-    name = source["name"]
-    c = source["controls"]
-    seconds = beats*clock
-    times = np.maximum(0, seconds - int(.001*rate)/rate)
+def _generate(source, notes, controllers, beats, times, clock, rate):
+    name, c = source["name"], source["controls"]
     rng = np.random.default_rng(source.get("seed", 0))
     if name == "Expression Control":
-        return {slot: _expression(c, slot, notes, controllers, beats, clock, rng)
-                for slot in source["slots"]}
-    if name == "Envelope Follower":
-        if source["id"] not in audio:
-            return np.zeros_like(times)  # An inactive rack chain.
-        values = _follower(source, audio, times, rate, clock)
-        values[0] = 0
-        return np.clip(values, 0, 1)
-    knots = None
+        return Signal({slot: _expression(c, slot, notes, controllers, beats, clock, rng)
+                       for slot in source["slots"]})
     if name in ("Envelope MIDI", "Shaper MIDI"):
-        signal = _triggered(source, notes, times, clock, rate, rng)
+        wave = _triggered(source, notes, times, clock, rate, rng)
+        if name == "Envelope MIDI":
+            return wave
     else:
-        signal = _oscillator(source, times, clock, rate, rng)
-        if isinstance(signal, tuple):
-            knots, signal = signal
-    if name == "Envelope MIDI":
-        signal *= c["Amount"]/100
-    else:
-        depth, offset = c["Depth"]/100, c["Offset"]/100
-        signal = .5 + (signal-.5)*depth + .5*offset
-        if c["Smooth"]:
-            from scipy.signal import lfilter
+        wave = _oscillator(source, times, clock, rate, rng)
+    depth, offset = c["Depth"]/100, c["Offset"]/100
+    signal = .5 + (wave.values-.5)*depth + .5*offset
+    if c["Smooth"]:
+        from scipy.signal import lfilter
 
-            # Smooth is a 0–200 ms one-pole. Advance it one control interval
-            # at a time, averaging the two ends of each input ramp.
-            pole = 1 - 1/max(1, .002*c["Smooth"]*rate)
-            feedback = pole**int(rate*.001)
-            weight = (1-feedback)/2
-            signal, _ = lfilter([weight, weight], [1, -feedback], signal,
-                                zi=[.5*feedback + weight*signal[0]])
-    signal = np.clip(signal, 0, 1)
-    return signal if knots is None else (knots, signal)
+        # Smooth is a 0–200 ms one-pole. Advance it one control interval
+        # at a time, averaging the two ends of each input ramp.
+        pole = 1 - 1/max(1, .002*c["Smooth"]*rate)
+        feedback = pole**int(rate*.001)
+        weight = (1-feedback)/2
+        signal, _ = lfilter([weight, weight], [1, -feedback], signal,
+                            zi=[.5*feedback + weight*signal[0]])
+    return Signal(np.clip(signal, 0, 1), wave.knots)
 
 
 SEND = parameters.fader_scale(send_db)
@@ -376,7 +391,7 @@ def _clip_lane(clips, neutral):
 def _map_clock(regular, sources, lane, clip):
     # Stepped LFOs carry their own clocks. Sample the regular grid only for
     # continuous signals, automation, or clip modulation.
-    clocks = [signal[0] for signal in sources if isinstance(signal, tuple)]
+    clocks = [s.knots for s in sources if s.knots is not None]
     if not clocks or len(clocks) < len(sources) or len(lane) > 1 or clip:
         clocks.append(regular)
     if not clip:
@@ -395,7 +410,7 @@ def _map_clock(regular, sources, lane, clip):
 
 def _map(key, link, lane, signals, regular):
     routes = link["routes"]
-    sources = [signals[r["source"]] for r in routes]
+    sources = [signals[route["source"]] for route in routes]
     tag = link["device"]
     # Fader envelopes have +1 at unity. Bipolar controls rest at zero.
     level = ((key == "level" and tag in ("Mixer", "MixerDevice", "TrackSendHolder", "StereoGain", "UltraAnalog"))
@@ -422,13 +437,8 @@ def _map(key, link, lane, signals, regular):
             position = np.rint((position + amount/2)*(b-a))/(b-a)
         else:
             position += amount / 2
-    for route, signal in zip(routes, sources):
-        if isinstance(signal, dict):
-            signal = signal[route["slot"]]
-        if isinstance(signal, tuple):
-            signal = np.interp(beats, *signal)
-        elif beats is not regular:
-            signal = np.interp(beats, regular, signal)
+    for route, source in zip(routes, sources):
+        signal = source.sample(route, beats, regular)
         if "range" in route:
             start, end = route["range"]
             position = start + (end-start)*signal
@@ -507,7 +517,9 @@ def prepare(song, rate, frames, capture):
     tempo, end = song["tempo"], song["end"]
     clock = 60/tempo
     # Max control messages are interpolated on the host's 1 ms grid.
-    beats = np.arange(0, frames+int(rate*.001), int(rate*.001))/(rate*clock)
+    tick = int(rate*.001)
+    beats = np.arange(0, frames+tick, tick)/(rate*clock)
+    times = np.maximum(0, beats*clock - tick/rate)
     midi = MidiRouting(song["tracks"], tempo, end, rate, end, solo=song.get("solo", ()))
     signals, followers = {}, {}
     for track in tracks:
@@ -523,7 +535,7 @@ def prepare(song, rate, frames, capture):
             if source["name"] == "Envelope Follower":
                 followers[key] = source
             else:
-                signals[key] = _generate(source, notes.get(key), controllers, beats, clock, rate, None)
+                signals[key] = _generate(source, notes.get(key), controllers, beats, times, clock, rate)
     pending = []
     for strip in racks.strips(*tracks):
         for key, link, lanes, label in _targets(strip):
@@ -535,7 +547,7 @@ def prepare(song, rate, frames, capture):
     for _ in range(_analysis_passes(tracks, followers)):
         audio = capture(song)
         for key, source in followers.items():
-            signals[key] = _generate(source, None, None, beats, clock, rate, audio)
+            signals[key] = _follower(source, audio, times, rate, clock)
         del audio
         for key, link, lanes, label, original in pending:
             lanes[label] = _map(key, link, original, signals, beats)

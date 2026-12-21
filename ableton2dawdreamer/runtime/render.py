@@ -149,7 +149,7 @@ def make_effect(host, name, kind, input_count, controls, automation, *, rate, te
 
 def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
            frames=None, start_beat=0, end_beat=None, mix_stems=None, stem_groups=None, sfizz_plugin=None,
-           _capture=None):
+           _capture=False):
     """Run from beat zero to preserve state, then trim every output to the requested range."""
     settings = render_settings(rate, tail, frames, start_beat, end_beat)
     tempo = song["tempo"]
@@ -165,12 +165,11 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         frames = offset + settings["frames"]
     if stem_groups is not None and mix_stems is None:
         raise ValueError("stem groups require a mix-stem directory")
-    if _capture is None:
+    if not _capture:
         horizon = frames or max(1, round((song["end"]*seconds_per_beat + (tail or 0))*rate))
 
         def capture(arrangement):
-            return render(arrangement, None, rate, root=root, frames=horizon, sfizz_plugin=sfizz_plugin,
-                          _capture={})
+            return render(arrangement, None, rate, root=root, frames=horizon, sfizz_plugin=sfizz_plugin, _capture=True)
 
         song = modulators.prepare(song, rate, horizon, capture)
     song = macros.prepare(song)
@@ -227,7 +226,8 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                                              frame_offset))
         return output
 
-    output_ids = {strip["id"] for strip in (*tracks, *returns, main_strip)}
+    return_ids = {t["id"] for t in returns}
+    groups = {t["id"]: t for t in tracks if t["id"].startswith("GroupTrack")}
     taps = {}
     held_controls = []
 
@@ -243,9 +243,8 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             if gain[0] == 1:
                 return source
             return dsp(name, "send", [source], {"level": float(gain[0])}, shared=stages)
-        if side in cross_controls:
-            control = cross_controls[side]
-        else:
+        control = cross_controls.get(side)
+        if control is None:
             data = np.stack((gain, gain))
             control = (held_control if hold else playback)(name + "-gain", data)
             if side is not None:
@@ -253,13 +252,34 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         return dsp(name, "activator", [source, control], {}, shared=stages,
                    dsp_source="process(l,r,a,b) = l*a,r*b;")
 
-    def activate(name, source, points, stages, *, send=False):
+    def activate(track, name, source, stages, *, send=False):
+        if not (points := track.get("speaker")):
+            return source
         # Track activators slew over 75 samples. Sends read the gain before
         # the current sample's increment, the direct path reads it after.
         beats, values = np.asarray(points, dtype=float).T
         events = np.ceil(beats * seconds_per_beat * rate).astype(int)
         gate = controller_curve((events, values), 75, initial=values[0], immediate=not send)
         return gate_signal(name + "-activate", source, gate, stages)
+
+    def delayed(track, name, signal, stages):
+        delay = delay_frames(track, rate)
+        if not delay:
+            return signal
+        # Negative offsets are lookahead. Align the other paths to this
+        # one and trim the common latency at the output.
+        output = dsp(name + "-delay", "track_delay", [signal], {}, added_latency=max(0, -delay),
+                     shared=stages, dsp_source=stereo_delay(delay))
+        return output._replace(end=max(0, signal.end + delay/rate))
+
+    def fader(track, name, source, stages, rack=None):
+        controls = mixer_controls(track["pan"], track["level"], track.get("split_pan"))
+        kind = "chain_mixer" if rack else "mixer"
+        signal = dsp(name + "-mixer", kind, [source], controls, track.get("automation"), shared=stages)
+        if assignment := track.get("assignment"):
+            side = assignment[0][1] if len(assignment) == 1 else None
+            signal = gate_signal(name + "-crossfade", signal, cross_gain(assignment), stages, side=side)
+        return signal
 
     def strip(track, source, midi_start=0, *, shared=None, rack=None):
         key = track["id"]
@@ -269,13 +289,11 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             if input_gain is not None:
                 source = gate_signal(key + "-input", source, input_gain, shared)
         taps[key, "PreFxOut"] = source
-        if _capture is not None:
-            followers = [m for m in track.get("modulators", ()) if m["name"] == "Envelope Follower"]
+        followers = [m for m in track.get("modulators", ()) if m["name"] == "Envelope Follower"] if _capture else ()
         for i, effect in inserts[key]:
-            if _capture is not None:
-                for mod in followers:
-                    if mod["index"] <= i:
-                        _capture.setdefault(mod["id"], source)
+            for mod in followers:
+                if mod["index"] <= i:
+                    recorded.setdefault(mod["id"], source)
             name = f"{key}-effect-{i}"
             if effect["kind"] == "audio_rack":
                 paths, branches = [], []
@@ -319,37 +337,22 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                     # Listen makes the detector audible, including its own tail.
                     end = max(end, inputs[1].end)
                 source = source._replace(end=end + effect_tail(effect, rate))
-        if _capture is not None:
-            for mod in followers:
-                _capture.setdefault(mod["id"], source)
-        taps[key, "PostFxOut"] = source
-        delay = delay_frames(track, rate)
-        if delay:
-            # Negative offsets are lookahead. Align the other paths to this
-            # one and trim the common latency at the output.
-            source = dsp(key + "-delay", "track_delay", [source], {}, added_latency=max(0, -delay),
-                         shared=shared, dsp_source=stereo_delay(delay))
-            source = source._replace(end=max(0, source.end + delay/rate))
-        taps[key, "PreFader"] = source
-        controls = mixer_controls(track["pan"], track["level"], track.get("split_pan"))
-        kind = "chain_mixer" if rack else "mixer"
-        mixer = dsp(key + "-mixer", kind, [source], controls, track.get("automation"), shared=shared)
-        if assignment := track.get("assignment"):
-            side = assignment[0][1] if len(assignment) == 1 else None
-            mixer = gate_signal(key + "-crossfade", mixer, cross_gain(assignment), shared, side=side)
-        taps[key, "PostFader"] = mixer
-        if points := track.get("speaker"):
-            mixer = activate(key, mixer, points, shared)
+        for mod in followers:
+            recorded.setdefault(mod["id"], source)
+        taps[key, "PostFxOut"] = taps[key, "PreFader"] = source
+        taps[key, "PostFader"] = fader(track, key, source, shared, rack)
+        mixer = activate(track, key, taps[key, "PostFader"], shared)
         if "activator" in track:
             gain = activator_curve(track, rate, tempo)
             mixer = gate_signal(key + "-activator", mixer, gain, shared)
-        if stems is not None and key in output_ids:
-            mixer.processor.record = True
-            recorded[key] = mixer
-        taps[key, "PostMixerOut"] = mixer
+        output = delayed(track, key, mixer, shared)
+        if stems is not None and rack is None:
+            # Live exports track and group taps before their own Track Delay.
+            recorded[key] = output if key in return_ids else mixer
+        taps[key, "PostMixerOut"] = output
         if output_gain is not None:
-            return gate_signal(key + "-output", mixer, output_gain, shared)
-        return mixer
+            return gate_signal(key + "-output", output, output_gain, shared)
+        return output
 
     schedules = {}
     # Freeze clips can extend beyond the Arrangement to include a rendered tail.
@@ -647,12 +650,19 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
         # A send from a shared bus needs the same attribution as its inserts.
         stages = [] if mix_stems is not None and key in shared_buses else None
         name = f"{key}-send-{target}"
-        signal = source
-        if points := track.get("speaker"):
-            signal = activate(name, signal, points, stages, send=True)
+        signal = activate(track, name, source, stages, send=True)
         if lane:
             signal = dsp(name, "send", [signal], {"level": gain}, {"level": lane}, shared=stages)
             gain = 1
+        # Group faders also control child post-fader sends. Both send modes
+        # follow group mutes, but neither runs through the group's inserts.
+        parent = track
+        while parent := groups.get(parent.get("output")):
+            group_name = name + "-" + parent["id"]
+            if tap == "PostFader":
+                signal = fader(parent, group_name, signal, stages)
+            signal = activate(parent, group_name, signal, stages, send=True)
+        signal = delayed(track, name, signal, stages)
         if stages:
             bus_paths.append(([(key, source, 1)], stages))
         return key, signal, gain
@@ -676,18 +686,16 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             strip(track, play(track), start)
 
     master = taps[main_strip["id"], "PostMixerOut"]
-    total_latency = max(s.latency for s in (master, *recorded.values()))
-    if _capture is not None:
+    if _capture:
         # Resolve external detectors after all strips exist, even when the
         # detector track is muted, unrouted or later in Arrangement order.
         for mixer in mixers:
             for mod in mixer.get("modulators", ()):
                 if route := mod.get("sidechain"):
                     tap = route["track"], route["tap"]
-                    _capture[tap] = taps[tap]
-        for signal in _capture.values():
-            signal.processor.record = True
-            total_latency = max(total_latency, signal.latency)
+                    recorded[tap] = taps[tap]
+    stem_export.watch(*recorded.values())
+    total_latency = max(s.latency for s in (master, *recorded.values()))
     if frames is None:
         end = max(music_end, master.end) if tail is None else music_end + tail
         frames = max(1, round(end * rate))
@@ -703,9 +711,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     if not engine.render(render_frames / rate):
         raise RuntimeError("DawDreamer render failed")
 
-    if _capture is not None:
+    if _capture:
         return {key: signal.processor.get_audio()[:, signal.latency:signal.latency + frames]
-                for key, signal in _capture.items()}
+                for key, signal in recorded.items()}
 
     def write(path, samples, latency, format=None):
         window = samples[:, latency + offset:latency + frames]

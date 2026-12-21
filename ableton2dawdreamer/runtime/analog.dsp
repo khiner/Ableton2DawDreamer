@@ -101,6 +101,9 @@ transfer(drive,hot) = select2(hot<0,soft,0-soft) with {
 
 layer(f,v,g,prior,u) = par(i,2,stereo(i+1)) :> _,_ with {
     trigger = g>g';
+    // A retrigger pulse during release preserves the running oscillators.
+    // A legato pulse while the key is down still resets their phase.
+    resetPhase = trigger & ((g==1) | (g'>0));
     age = elapsed(trigger);
     start = ba.sAndH(trigger,prior);
     glide = (start>0)*semitonesFromStart*exp(-10*age/max(.00001,p.glide));
@@ -117,7 +120,7 @@ layer(f,v,g,prior,u) = par(i,2,stereo(i+1)) :> _,_ with {
     env(i) = envelope(i,g,v);
     source(i) = oscillator(p.oscillatorEnabled(i),i);
     oscillator(0,i) = 0;
-    oscillator(1,i) = osc(i,note,age,trigger,mod(i));
+    oscillator(1,i) = osc(i,note,age,resetPhase,mod(i));
     noise = 1.43*p.noiseLevel*fi.lowpass(1,p.noiseColor,no.noise);
     balance(i,x) = select2(i==1,sin(angle(1-x)),sin(angle(x)));
     send(1,1,j) = 0;

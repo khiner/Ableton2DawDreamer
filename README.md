@@ -119,6 +119,7 @@ Compressor, Glue Compressor, Multiband Dynamics, Gate, and Auto Filter can use a
 - Saved solos follow **Audio To** and **MIDI To**. Soloing a source leaves independent **Audio From** and **MIDI From** listeners silent. **Solo in Place** keeps sends from soloed tracks audible. Soloing a group or return preserves its inputs. Sidechain sources keep feeding their detectors.
 - **Frozen tracks** play Live’s saved audio, including effect tails. Freeze tracks with unsupported instruments or plug-ins and save the Set. Keep the files in `Samples/Processed/Freeze` available at conversion time. The mixer and sends remain editable. To edit the original notes or devices, unfreeze the track in Live before conversion.
 - Route tracks to Main, nested groups, another audio track’s **Track In**, or **Sends Only**. Returns can feed Main, other returns or both. Pre-fader and post-fader sends support automation. Avoid feedback loops, including self-sends.
+- A grouped track’s post-fader sends follow the volume and pan of each group it feeds. Pre-fader sends bypass those controls. Muting a group silences both kinds of send.
 - For internal audio routing, set the receiving track to **Monitor In** or arm it with **Auto**. Its monitored input replaces its clips. **Audio From** can tap **Pre FX**, **Post FX** or **Post Mixer**. If you also route the source’s **Audio To** to this track, both signals add. Turn monitoring off for external inputs.
 - For internal MIDI routing, use **MIDI From** at **Pre FX** or **Post FX**, or **MIDI To** at **Track In**. A MIDI-only track can feed several instruments, Corpus or Shifter. Muting the source cuts **MIDI To**. Its **Pre FX** and **Post FX** taps stay active.
 - On a connected MIDI receiver, **Monitor In** replaces local clips with incoming MIDI. Armed **Auto** plays both. **Off** and unarmed **Auto** play only local clips. External MIDI input, device-specific destinations and feedback loops are unsupported.
@@ -190,7 +191,9 @@ python converted/render.py excerpt.wav --start-beat 1 --end-beat 4
 
 The renderer writes stereo float WAVs. Beat ranges count from zero and exclude the end beat. Earlier audio runs through the effects before the renderer trims the mix and stems. Use `--end-beat` without `--frames` or `--tail`.
 
-`--mix-stems DIR` writes track contributions that sum to the mix. To combine tracks, add `--stem-groups roles.json` with a file mapping track IDs to stem names, such as `{"MidiTrack12": "Keys", "MidiTrack999": "Keys"}`. Use `--stems DIR` for separate post-fader track, group, return, and Main taps.
+`--mix-stems DIR` writes track contributions that sum to the mix. To combine tracks, add `--stem-groups roles.json` with a file mapping track IDs to stem names, such as `{"MidiTrack12": "Keys", "MidiTrack999": "Keys"}`.
+
+Use `--stems DIR` for separate post-fader track, group, return, and Main taps. As in Live’s individual track exports, tracks and groups are tapped before their own Track Delay. Return taps include their delay.
 
 Mix stems attribute shared group, send and Main processing to the source tracks. Shared Compressors, Gates and Multiband Dynamics apply the full bus’s gain changes to each contribution, including any external sidechain blend. Glue Compressor uses the same approach with **Soft Clip** off. Other nonlinear stages share the differences between successive input prefixes in arrangement order and reverse order.
 

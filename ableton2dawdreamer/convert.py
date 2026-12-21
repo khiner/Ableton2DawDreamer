@@ -428,6 +428,8 @@ def read_mixer(track, name, lanes):
         item["speaker"] = controls.pop("speaker")
     elif value(mixer, "Speaker") == "false":
         item["level"] = 0
+        if track.tag == "GroupTrack":
+            item["speaker"] = [[0, False]]  # Mute child pre-fader sends too.
         controls.pop("level", None)
     for key in (("pan",) if split else ("left", "right")):
         controls.pop(key, None)

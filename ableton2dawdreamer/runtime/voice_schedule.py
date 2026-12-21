@@ -4,10 +4,12 @@ from operator import itemgetter
 from typing import NamedTuple
 
 from .parameters import envelope_value
-from .physical import STRIKE_SYNTHS, SYNTHS
+from .physical import STRIKE_SYNTHS
 
-ALLOCATED = {"operator", "operator_fm", *STRIKE_SYNTHS}
-FIXED_VOICES = {"operator_fm", *SYNTHS}
+SCHEDULE_RECYCLED = {"operator_fm", *STRIKE_SYNTHS}
+ALLOCATED = {"operator", *SCHEDULE_RECYCLED}
+FIXED_VOICES = {"analog", *SCHEDULE_RECYCLED}
+RETRIGGER_IN_PLACE = {"drift", "analog"}
 
 
 def mono_events(notes, frame, priority):
@@ -42,6 +44,7 @@ class Trigger(NamedTuple):
     end: int
     stolen: bool
     free: int
+    keep_phase: bool
 
 
 def active_carriers(controls):
@@ -104,13 +107,14 @@ def allocate(device, notes, tempo, rate, release):
     kind = device["kind"]
     if device.get("mono_schedule") or device.get("drift_voice_mode"):
         return []
-    if kind != "drift" and kind not in ALLOCATED:
+    reuse = kind in RETRIGGER_IN_PLACE
+    if not reuse and kind not in ALLOCATED:
         return []
     scale = 60 * rate / tempo
     slots = []
     # A native FM voice kept alive across quiet envelope stages can lose the
     # next attack after the allocator reuses it. Drive recycled voices directly.
-    explicit = kind not in ("operator", "drift") and len(notes) > device["voices"]
+    explicit = kind in SCHEDULE_RECYCLED and len(notes) > device["voices"]
     retrigger = device.get("retrigger", True)
     for key, velocity, start, duration in sorted(notes, key=lambda n: n[2]):
         begin = round(start * scale)
@@ -125,15 +129,15 @@ def allocate(device, notes, tempo, rate, release):
                 slots.append(slot)
             else:
                 slot = min(slots, key=lambda s: (s[-1].end > begin, s[-1].start))
-        # Drift retriggers the same key inside its envelope, keeping phase
-        # continuous or fading the old note before an oscillator reset.
-        repeat_key = kind == "drift" and slot is same
+        # A new strike on a releasing key reuses the voice without a steal fade.
+        repeat_key = reuse and slot is same
         delayed = bool(slot and slot[-1].free > begin and not repeat_key)
         if repeat_key and slot[-1].start + 1 < begin <= slot[-1].end:
             # Leave a low gate before a repeated attack, even if notes overlap.
             slot[-1] = slot[-1]._replace(end=begin-1)
         tail = release_occupancy(device, key, velocity, (end - begin) / rate, release, end / scale, tempo)
-        slot.append(Trigger(key, velocity, begin, end, delayed, end + round(rate*tail)))
+        slot.append(Trigger(key, velocity, begin, end, delayed, end + round(rate*tail),
+                            keep_phase=repeat_key and kind == "analog"))
     return slots if explicit else []
 
 
@@ -146,16 +150,20 @@ def control_buffer(slot, rate, release, limit_frames=None):
     fade = round(.001 * rate)
     lanes = np.zeros((4, final), dtype=np.float32)
     lanes[3] = 1
-    for i, (key, velocity, begin, end, stolen, _) in enumerate(slot):
-        onset = begin + (fade if stolen else 0)
+    for i, note in enumerate(slot):
+        if note.start >= final:
+            break
+        onset = note.start + (fade if note.stolen else 0)
         following = slot[i+1] if i+1 < len(slot) else None
         stop = following.start if following else final
         if stop <= onset:
             continue
-        lanes[0, onset:stop] = 440 * 2**((key-69)/12)
-        lanes[1, onset:stop] = velocity / 127
-        lanes[2, onset:min(end, stop)] = 1
-        if following and following.stolen:
+        lanes[0, onset:stop] = 440 * 2**((note.pitch-69)/12)
+        lanes[1, onset:stop] = note.velocity / 127
+        lanes[2, onset:min(note.end, stop)] = 1
+        if note.keep_phase:
+            lanes[2, onset] = 2  # Retrigger the envelopes only.
+        if stop < final and following.stolen:
             stop_fade = min(final, stop+fade, slot[i+2].start if i+2 < len(slot) else final)
             lanes[:2, stop:stop_fade] = lanes[:2, stop-1:stop]
             lanes[3, stop:stop_fade] = 1 - np.arange(stop_fade-stop)/max(1, fade)

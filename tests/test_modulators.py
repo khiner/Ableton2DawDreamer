@@ -1,9 +1,6 @@
 """Recover the mapped Utility balance from stereo output, as in the Live 12 probes."""
 
 import json
-from pathlib import Path
-import tempfile
-import unittest
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -14,9 +11,8 @@ from ableton2dawdreamer.runtime import macros, modulators
 from tests import FIXTURES
 from tests.live_set_xml import clip_envelope, envelope, field, rack, read, save, set_value, signal_set
 from tests.test_conversion import example_midi
-from tests.test_device_routing import moved_project
+from tests.test_device_routing import MovedProjectTest
 from tests.test_racks import bind
-from tests.test_render import render_cli
 
 
 def modulator(name, slot, controls, *, state=None, mod=False):
@@ -50,22 +46,14 @@ FOLLOWER = {"Gain": -19.9712677, "Rise": 0, "Fall": 0, "Delay": 0, "Delay Mode":
 SHAPER = {"textedit": ["0. 0. 0. 0. 0.985099 0. 1000. 0. -0.5"]}
 
 
-class Modulators(unittest.TestCase):
-    def project(self, tree, audio=None, **samples):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (root/"source").mkdir()
-        if audio is not None:
-            samples["Signal"] = audio
-        for name, data in samples.items():
-            sf.write(root/f"source/{name}.wav", data, 48000, subtype="FLOAT")
-        return moved_project(root, tree)
+STEPS = np.repeat([.125, .25, .5, .0625, .01], 24000)[:, None]
 
+
+class Modulators(MovedProjectTest):
     def check_pan(self, project, times, expected):
         for rate in (44100, 48000):
             with self.subTest(rate=rate):
-                output = project.parent/"mix.wav"
-                render_cli(project, output, rate, "--tail", "0", cwd=project.parent)
-                audio = sf.read(output)[0]
+                audio = self.render_project(project, rate)
                 left, right = np.abs(audio[np.round(np.array(times)*rate).astype(int)]).T
                 np.testing.assert_allclose(np.arctan2(right, left)*2/np.pi, expected, atol=.005)
 
@@ -98,7 +86,7 @@ class Modulators(unittest.TestCase):
                                        (next(iter(t["send_automation"].values())), .5, 17),
                                        (t["effects"][0]["automation"]["level"], 1, 17.5)):
                 np.testing.assert_allclose(20*np.log10(values(points)/base), [0, *([-drop]*4), 0], atol=.03)
-            render_cli(project, project.parent/"mix.wav", rate, "--tail", "0", cwd=project.parent)
+            self.render_project(project, rate)
 
     def test_warp_switch_activates_device_modulation(self):
         for warped in (False, True):
@@ -111,7 +99,7 @@ class Modulators(unittest.TestCase):
             set_value(utility, "Balance", .4)
             clip_envelope(clip, utility.find("Balance/ModulationTarget").get("Id"),
                           [(0, -.5), (1, -.5), (1, 1)], loop=(0, 2, 0))
-            project, _ = self.project(tree, np.full((120000, 2), .125))
+            project, _ = self.project(tree, Signal=.125)
             self.check_pan(project, [.3, .9, 1.5, 2.1], [.55, 1, .55, 1] if warped else [.7]*4)
 
     def test_audio_sources(self):
@@ -120,20 +108,21 @@ class Modulators(unittest.TestCase):
         utility = read(FIXTURES/"devices/Operator.als").find(".//StereoGain")
         set_value(utility, "Balance/LomId", 903)
         set_value(utility, "Gain", 1)
-        steps = np.repeat([.125, .25, .5, .0625, .01], 24000)
         shaper = modulator("Shaper", 28, dict(OSC, Phase=0, Shape=0), state=SHAPER)
         follower = modulator("Envelope Follower", 1, FOLLOWER)
+        bipolar = modulator("Envelope Follower", 1, FOLLOWER, mod=True)
         for source, expected in [(modulator("LFO", 7, LFO, mod=True), [.73524, .64058, .49222, .27059, .33462]),
                                  (shaper, [.58775, .18064, .94381, .10810, .23812]),
-                                 (follower, [.17678, .17678, .35355, .70711, .08839])]:
+                                 (follower, [.17678, .17678, .35355, .70711, .08839]),
+                                 (bipolar, [.42678, .42678, .60355, .95711, .33839])]:
             with self.subTest(expected=expected):
                 devices[:] = [source, utility]
-                project, _ = self.project(clips, np.column_stack([steps, steps]))
+                project, _ = self.project(clips, Signal=STEPS)
                 self.check_pan(project, [.15, .4, .65, 1.1, 1.6], expected)
 
         # Put the detector after its target. The panned signal drives the next pass.
         devices[:] = [utility, follower]
-        project, _ = self.project(clips, np.full((120000, 2), .125))
+        project, _ = self.project(clips, Signal=.125)
         self.check_pan(project, [.15, .65, 1.6], [.15085]*3)
 
         # The second Shaper slot controls gain during the same balance reset.
@@ -144,10 +133,9 @@ class Modulators(unittest.TestCase):
         field(ref, "LomId", 904)
         set_value(utility, "Gain/LomId", 904)
         devices[:] = [shaper, utility]
-        project, _ = self.project(clips, np.full((120000, 2), .125))
-        output = project.parent/"sweep.wav"
-        render_cli(project, output, 48000, "--tail", "0", cwd=project.parent)
-        np.testing.assert_allclose(sf.read(output)[0][60600:60625:12],
+        project, _ = self.project(clips, Signal=.125)
+        audio = self.render_project(project, 48000)
+        np.testing.assert_allclose(audio[60600:60625:12],
                                    [[.33559, .91980], [.48506, 1.37000], [.63453, 1.82020]], atol=.001)
 
     def test_external_follower(self):
@@ -163,7 +151,6 @@ class Modulators(unittest.TestCase):
         set_value(key, "DeviceChain/AudioOutputRouting/Target", "AudioOut/None")
         set_value(key, "DeviceChain/Mixer/Volume", .5)
         key.find("DeviceChain/DeviceChain/Devices").append(read(FIXTURES/"devices/Operator.als").find(".//StereoGain"))
-        steps = np.repeat([.125, .25, .5, .0625, .01], 24000)
         for tap, mix, expected in [
             ("PreFxOut", 100, [.17678, .35355, .70711, .08839, .01414]),
             ("PostFxOut", 50, [.1875, .25, .375, .15625, .13]),
@@ -176,7 +163,7 @@ class Modulators(unittest.TestCase):
                                       "MxDInRoutable", Id="1")
                 field(route, "Routable/Target", f"AudioIn/Track.101/{tap}")
                 devices[:] = [source, utility]
-                project, _ = self.project(tree, np.full((120000, 2), .125), Key=np.column_stack([steps, steps]))
+                project, _ = self.project(tree, Signal=.125, Key=STEPS)
                 self.check_pan(project, [.15, .65, 1.1, 1.6, 2.1], expected)
 
     def test_lfo_waveform_steps_and_smoothing(self):
@@ -193,18 +180,17 @@ class Modulators(unittest.TestCase):
         ]:
             with self.subTest(settings=settings):
                 devices[:] = [modulator("LFO", 7, controls | settings), utility]
-                project, _ = self.project(tree, np.full((120000, 2), .125))
+                project, _ = self.project(tree, Signal=.125)
                 self.check_pan(project, [1.02, 1.19, 1.37, 1.59, 1.84, 2., 2.31], pan)
 
         # Halfway through a full-width square wave transition both channels
         # measure half the hard-panned signal, within one frame at 44.1 kHz.
         devices[:] = [modulator("LFO", 7, dict(controls, Shape=4, WaveShape=40)), utility]
-        project, _ = self.project(tree, np.full((120000, 2), .125))
+        project, _ = self.project(tree, Signal=.125)
         for rate in (44100, 48000):
-            output = project.parent/"square.wav"
-            render_cli(project, output, rate, "--tail", "0", cwd=project.parent)
+            audio = self.render_project(project, rate)
             midpoint = round(1.25*rate) + 512 + rate//2000
-            np.testing.assert_allclose(sf.read(output)[0][midpoint], .125/np.sqrt(2), atol=.0041)
+            np.testing.assert_allclose(audio[midpoint], .125/np.sqrt(2), atol=.0041)
 
     def test_random_shapes(self):
         phase = np.arange(1024*64)/64
@@ -230,13 +216,16 @@ class Modulators(unittest.TestCase):
             "Curve Min 1": 0, "Curve Max 1": 127, "Curve Type 1": 0, "Curve A 1": 0, "Curve B 1": 0,
             "Mid X 1": 64, "Mid Y 1": 64, "Smoothing Rise 1": 0, "Smoothing Fall 1": 0, "Smoothing Type 1": 0}
         velocity = modulator("Expression Control", 25, expression)
-        env = modulator("Envelope MIDI", 17, {"Amount": 100, "Attack": 2502.2876, "Decay": 7179.61621,
+        controls = {"Amount": 100, "Attack": 2502.2876, "Decay": 7179.61621,
             "Release": 7179.61621, "Attack Slope": 0, "Decay Slope": 0, "Release Slope": 0, "Sustain": -30.018404,
             "Sustain Mode": 1, "Global Time": 2.08594775, "Velocity": 1, "Loop Mode": 0,
-            "Env.Feedback": 0, "Env Echo Time": 0})
+            "Env.Feedback": 0, "Env Echo Time": 0}
+        env = modulator("Envelope MIDI", 17, controls)
+        bipolar = modulator("Envelope MIDI", 17, controls, mod=True)
         shaper = modulator("Shaper MIDI", 28, dict(OSC, Loop=0, Rand=0, Velocity=0, Echoamount=0, Echotime=100),
                            state={"Shaper": [1000, 0, 1, 0, 0, 0, 0, 0, .985099, 0, 0, 1000, 0, 0, -.5, "curve"]})
         for source, expected in [(velocity, [.78953]*4+[.47772]), (env, [.74265, .69182, .64098, .59017, .41509]),
+                                 (bipolar, [.84897, .79813, .74729, .69646, .67888]),
                                  (shaper, [.78556, .61706, .47853, .36468, .61706])]:
             with self.subTest(expected=expected):
                 devices.insert(0, source)
@@ -282,7 +271,7 @@ class Modulators(unittest.TestCase):
                              "MidiControllerRange/Max": 127}.items():
             field(group, "MacroControls.0/"+key, setting)
         devices[:] = [group, modulator("LFO", 7, {**LFO, "TargetMin[7]": 75, "TargetMax[7]": 25})]
-        project, song = self.project(tree, np.full((120000, 2), .125))
+        project, song = self.project(tree, Signal=.125)
         resolved = macros.prepare(modulators.prepare(song, 48000, 120000, None))
         lane = resolved["tracks"][0]["effects"][0]["chains"][0]["effects"][0]["automation"]["balance"]
         np.testing.assert_allclose([lane[0][1], max(p[1] for p in lane)], [-.5, .5], atol=.0001)
@@ -306,7 +295,7 @@ class Modulators(unittest.TestCase):
         tracks[0].find("DeviceChain/DeviceChain/Devices").append(utility)
         utility.find("Balance").remove(utility.find("Balance/AutomationTarget"))
         envelope(tracks[0], utility, "Balance", 888888, "FloatEvent", [(-1, -.25), (0, -.25), (4, .25)])
-        project, song = self.project(tree, np.full((120000, 2), .125))
+        project, song = self.project(tree, Signal=.125)
         self.assertEqual(len(song["tracks"]), 2)
         self.check_pan(project, [.15, .4, .65, 1.1, 1.6],
                        [.73524-.11, .64058-.085, .49222-.06, .27059-.015, .33462+.035])

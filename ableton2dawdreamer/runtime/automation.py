@@ -12,7 +12,7 @@ from .zones import selector_levels
 
 LATENCY_ALIGNED_AUTOMATION = parameters.EXTERNAL_BYPASS | {
     "amp", "cabinet", "drum_buss", "dynamic_tube", "dynamic_tube_hq", "erosion",
-    "echo", "grain_delay", "multiband", "multiband_sc",
+    "echo", "grain_delay", "mixer", "multiband", "multiband_sc", "send",
     "glue", "glue_sc", "glue_os", "glue_sc_os", "pedal", "pedal_hq", "resonators",
 }
 MIXER_ENVELOPE_FLOOR_DB = -69.9999
@@ -42,9 +42,9 @@ def effect_automation_block(effects, tempo, rate, mixers=()):
     block = 128
     for mixer in mixers:
         lanes = mixer.get("automation", {})
-        if lanes.keys() & PAN_OUTPUTS.keys() or ("level" in lanes and ("selector" in mixer or "receive" in mixer)):
-            return 1  # Preserve the short pan and chain gain ramps.
-        if lanes or mixer.get("send_automation"):
+        if "level" in lanes or lanes.keys() & PAN_OUTPUTS.keys() or mixer.get("send_automation"):
+            return 1  # Preserve the short mixer ramps.
+        if lanes:
             block = 16
     frames_per_beat = 60 * rate / tempo
     for effect in effects:
@@ -131,7 +131,7 @@ def crossfader(song, rate):
     else:
         beats, values = np.array([p[:2] for p in points]).T
         frames = beats * (60 * rate / song["tempo"])
-        a, b = stereo_curve(taper, frames, values, points, rate, song["tempo"])
+        a, b = mixer_curve(taper, frames, values, points, rate, song["tempo"])
 
     def gain(assignment):
         if len(assignment) == 1:
@@ -148,26 +148,32 @@ def crossfader(song, rate):
     return gain
 
 
-def mixer_level_curve(frames, values, positions, send, smooth_rate=None, chain=False):
+def fader_travel(values, send):
     """Interpolate in Live fader travel, including the extended low-gain region."""
     # The input floor to unity ramp in Mixer Fader and Send defines this scale.
     slope, knee = (40, .405) if send else (34, .477)
     top = 1 + 20 * math.log10(max(1, values.max())) / slope
     travel = np.append(np.linspace(0, knee, 65), top)
-    if send:
-        db = send_db(travel)
-    else:
-        db = np.array([parameters.mixer_db(x) for x in travel])
+    db = send_db(travel) if send else np.array([parameters.mixer_db(x) for x in travel])
     db[0] = -70
     point_db = 20 * np.log10(np.maximum(.0003162277571, values))
     point_travel = np.where(point_db <= MIXER_ENVELOPE_FLOOR_DB, 0, np.interp(point_db, db, travel))
-    position = np.interp(positions, frames, point_travel)
+
+    def taper(position):
+        gain = 10 ** (np.interp(position, travel, db) / 20)
+        return np.where(position <= 0, 0, gain)
+
+    return point_travel, taper
+
+
+def mixer_level_curve(frames, values, positions, send, smooth_rate=None, chain=False):
+    travel, taper = fader_travel(values, send)
+    position = np.interp(positions, frames, travel)
     if smooth_rate:
         if chain:
             position = np.pad(position, (0, round(.002*smooth_rate)), mode="edge")
         position = smooth_lane(position, round((.002 if chain else .004)*smooth_rate))
-    gain = 10 ** (np.interp(position, travel, db) / 20)
-    return np.where(position == 0, 0, gain)
+    return taper(position)
 
 
 def valid_times(beats):
@@ -245,8 +251,8 @@ def mixer_controls(pan, level=1, split=None):
     return matrix
 
 
-def stereo_curve(taper, frames, values, points, rate, tempo):
-    """Interpolate channel gains between pan or crossfader updates, including 4 ms rounded corners."""
+def mixer_curve(taper, frames, values, points, rate, tempo):
+    """Interpolate channel gains between mixer control updates, including 4 ms rounded corners."""
     times, first, counts = np.unique(frames, return_index=True, return_counts=True)
     incoming, outgoing = values[first], values[first + counts - 1]
     slopes = np.r_[0, (incoming[1:] - outgoing[:-1]) / np.diff(times), 0]
@@ -277,13 +283,18 @@ def stereo_curve(taper, frames, values, points, rate, tempo):
     def sample(t):
         return np.interp(t, frames, values)
 
+    length = math.ceil(times[-1]) + span + 1
+    if not isolated.any():
+        # Modulators can write an uninterrupted stream of sub-4 ms updates.
+        return taper(sample(np.arange(length))).astype(np.float32)
+
     def quadratic(a, b, c, x):
         return (1-x)**2*a + 2*x*(1-x)*b + x**2*c
 
     x = np.minimum(ticks / (2*half), 1)
-    length = math.ceil(times[-1]) + span + 1
-    gains = np.empty((2, length), dtype=np.float32)
-    gains[:, :starts[0]] = taper(values[0])[:, None]
+    initial = taper(values[0])
+    gains = np.empty((len(initial), length), dtype=np.float32)
+    gains[:, :starts[0]] = initial[:, None]
 
     def draw(start, stop, updates, levels):
         window = np.arange(start, stop)
@@ -510,13 +521,18 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
     if not automation:
         return
     operator = kind == "operator_fm"
+    mixer = kind in ("mixer", "send")
     chain = kind == "chain_mixer"
     filter_delay = kind.startswith("filter_delay")
     family = kind.removesuffix("_sidechain").removesuffix("_hq").removesuffix("_multi")
     if family == "sample_gate":
         family = "simpler"
 
-    def bind(label, curve):
+    def bind(label, curve, delay=0):
+        if mixer:
+            delay += frame_offset
+        if delay:
+            curve = np.pad(curve, (delay, 0), mode="edge")
         if not processor.set_automation(params[label]["name"], curve.astype(np.float32, copy=False)):
             raise ValueError(f"{name}: failed to automate {label}")
 
@@ -553,7 +569,8 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
             frames = np.rint(beats * TIME_TICKS) * (60 * sample_rate / (tempo * TIME_TICKS))
         else:
             frames = beats * (60 * (rate if updates is not None else sample_rate) / tempo)
-        frames += frame_offset
+        if not mixer:
+            frames += frame_offset
         if key == "clock_reset":
             frames = np.rint(frames)
         elif output_offset and key != "active" and (kind, key) != ("erosion", "frequency_hz"):
@@ -577,17 +594,20 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
                     # tell the DSP which sample in that block applies it.
                     boundary = frame // 16 * 16
                     frames[i:i+2] = np.clip(boundary, frames[max(0, i-1)], frames[min(len(frames)-1, i+2)])
+        if mixer and key == "level":
+            travel, gain = fader_travel(values, kind == "send")
+            curve, = mixer_curve(lambda x: gain(x)[None, ...], frames, travel, points, sample_rate, tempo)
+            bind(key, curve, delay=int(kind == "send"))
+            continue
         if pan:
-            gains = stereo_curve(lambda x: pan_gains(key, x), frames, values, points, sample_rate, tempo)
+            gains = mixer_curve(lambda x: pan_gains(key, x), frames, values, points, sample_rate, tempo)
             for label, lane in zip(PAN_OUTPUTS[key], gains):
                 bind(label, chain_slew(lane, frames, sample_rate) if chain else lane)
             continue
         positions = envelope_positions(frames, points, updates)
         oscillator_level = operator and key.startswith("opLevel")
-        if ((kind in ("mixer", "send", "chain_mixer") and key == "level")
-                or oscillator_level or (operator and key == "opVolume")):
-            curve = mixer_level_curve(frames, values, positions, kind == "send" or oscillator_level,
-                                      sample_rate if operator or chain else None, chain)
+        if (chain and key == "level") or oscillator_level or (operator and key == "opVolume"):
+            curve = mixer_level_curve(frames, values, positions, oscillator_level, sample_rate, chain)
             if chain:
                 curve = chain_slew(curve, frames, sample_rate, level=True)
         elif kind == "utility" and key == "level" and isinstance(points, ModulationLane):
@@ -603,15 +623,12 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
                                  10**(35*(curve-1)/20))
         elif kind == "utility" and key == "width":
             curve = np.interp(positions, frames, np.sqrt(values))**2
-        elif family in ("compressor", "gate") and key == "threshold":
-            curve = np.maximum(low, mixer_level_curve(frames, values, positions, False))
+        elif (family in ("compressor", "gate") and key == "threshold") or (kind, key) == ("drum_buss", "trim"):
+            curve = np.maximum(low, mixer_level_curve(frames, values, positions, kind == "drum_buss"))
         elif scale:
             curve = scale[1](np.interp(positions, frames, travel))
         elif kind == "redux" and key == "bits":
             curve = np.floor(np.interp(positions, frames, values) + .5)
-        elif kind == "drum_buss" and key == "trim":
-            # Input Trim shares Live's send-fader taper but bottoms out at −70 dB.
-            curve = np.maximum(param["min"], mixer_level_curve(frames, values, positions, True))
         elif (((filter_delay or kind == "delay") and key.startswith("sync_division"))
               or (kind in LATENCY_ALIGNED_AUTOMATION and param["step"] == 1)):
             # Faust reports even fractional numeric entries as discrete.
