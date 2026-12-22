@@ -16,6 +16,7 @@ LATENCY_ALIGNED_AUTOMATION = parameters.EXTERNAL_BYPASS | {
     "glue", "glue_sc", "glue_os", "glue_sc_os", "pedal", "pedal_hq", "resonators",
 }
 MIXER_ENVELOPE_FLOOR_DB = -69.9999
+CONTROL_INTERVAL = 200
 
 
 def reads_ahead(kind, key):
@@ -31,9 +32,9 @@ def control_strides(kind, key, frames, values, travel=None):
         travel = np.log(values) / math.log(18000 / 20)
     elif ((kind == "delay" and key.startswith("sync_offset")) or (kind == "redux" and key == "bits")
           or (kind in ("gate", "gate_sidechain") and key == "threshold")):
-        return repeat(200, len(frames))
+        return repeat(CONTROL_INTERVAL, len(frames))
     if travel is not None:
-        return (max(200, round(span/max(1, 1000*abs(delta))))
+        return (max(CONTROL_INTERVAL, round(span/max(1, 1000*abs(delta))))
                 for span, delta in zip(np.diff(np.ceil(frames)), np.diff(travel)))
 
 
@@ -48,10 +49,9 @@ def effect_automation_block(effects, tempo, rate, mixers=()):
             block = 16
     frames_per_beat = 60 * rate / tempo
     for effect in effects:
-        lanes = effect.get("automation")
-        if not lanes:
-            continue
         kind = effect["kind"]
+        if not (lanes := effect.get("automation")):
+            continue
         if kind == "utility" and lanes.keys() & {"level", "balance"}:
             return 1
         block = min(block, 16)
@@ -60,11 +60,17 @@ def effect_automation_block(effects, tempo, rate, mixers=()):
         for key, points in lanes.items():
             if reads_ahead(kind, key):
                 return 1
+            if kind == "grain_delay" and key != "clock_reset":
+                frames = control_frames(np.array([p[0] for p in points]), rate, tempo)
+                # A ramp can finish one frame before a switch at the same tick.
+                if (frames % 1).any():
+                    return 1
+                block = math.gcd(block, CONTROL_INTERVAL, *frames.astype(int))
+                continue
             quantize = round if key == "clock_reset" else math.ceil
             frames = [quantize(p[0] * frames_per_beat) for p in points if math.isfinite(p[0])]
-            block = math.gcd(block, *frames)
-            if strides := control_strides(kind, key, frames, [p[1] for p in points]):
-                block = math.gcd(block, *strides)
+            strides = control_strides(kind, key, frames, [p[1] for p in points])
+            block = math.gcd(block, *frames, *(strides or ()))
             if block == 1:
                 return 1
     return block
@@ -216,6 +222,10 @@ def sample_lane(points, positions, frames_per_beat=1, *, discrete=False, log=Fal
     values = np.array([p[1] for p in points])
     if discrete:
         return values[np.maximum(0, times.searchsorted(positions, side="right")-1)]
+    return _sample_curve(points, times, values, positions, log=log, stride=stride)
+
+
+def _sample_curve(points, times, values, positions, *, log, stride):
     if stride:
         # Each ramp restarts its control clock at the first frame of its knot.
         knots = np.ceil(np.round(times, 8))
@@ -383,10 +393,10 @@ def operator_updates(key, points, rate, tempo):
     knots = np.ceil([p[0] * (60 * rate / tempo) for p in points]).astype(np.int64)
     values = np.array([p[1] for p in points])
     if key.startswith("opFine"):
-        strides = (max(200, int(span / max(1, abs(delta))))
+        strides = (max(CONTROL_INTERVAL, int(span / max(1, abs(delta))))
                    for span, delta in zip(np.diff(knots), np.diff(values)))
     else:
-        strides = repeat(max(1, int(.0312*rate)) if key.startswith("opCoarse") else 200)
+        strides = repeat(max(1, int(.0312*rate)) if key.startswith("opCoarse") else CONTROL_INTERVAL)
     return _update_grid(knots, values, strides)
 
 
@@ -463,7 +473,53 @@ def _utility_pan(automation, frames_per_beat):
     return {label: np.hypot(left, right), "balance": np.arctan2(right, left)*(4/np.pi)-1}
 
 
+BLOCK = 512
 MASTER_LEVEL = {"analog": "level", "electric": "volume", "tension": "bodyLevel", "collision": "level"}
+
+
+def block_start(frame):
+    return frame - frame % BLOCK
+
+
+def control_frames(beats, rate, tempo, *, roundoff=True):
+    """Snap to Live's beat grid before converting to fractional sample positions."""
+    frames = np.rint(beats * TIME_TICKS) * (60 * rate / (TIME_TICKS * tempo))
+    return np.round(frames, 8) if roundoff else frames
+
+
+def note_frame(beat, rate, tempo):
+    return math.ceil(control_frames(beat, rate, tempo))
+
+
+def master_blocks(kind, points, rate, tempo):
+    """Last target per block and the processing intervals triggered by gain changes."""
+    frames, values = control_updates(points, rate, tempo)
+    blocks = block_start(frames)
+    last = np.r_[np.diff(blocks) != 0, True]
+    changes = blocks[1:][np.diff(values) != 0]
+    # A change at the coast deadline starts a new run, even if the two touch.
+    coast = {"analog": 2 if rate == 44100 else 3, "electric": round(3.04*rate/BLOCK)}.get(kind, 0)
+    duration = (1 + coast)*BLOCK
+    gaps = np.diff(changes) >= duration
+    starts = np.r_[changes[:1], changes[1:][gaps]]
+    ends = np.r_[changes[:-1][gaps], changes[-1:]] + duration
+    return blocks[last], values[last], np.column_stack((starts, ends))
+
+
+def master_runs(device, rate, tempo):
+    kind = device["kind"]
+    lane = device.get("automation", {}).get(MASTER_LEVEL.get(kind))
+    return master_blocks(kind, lane, rate, tempo)[2] if lane else ()
+
+
+def active_clock(runs):
+    """Accumulate time inside each run and hold constant across gaps."""
+    if not len(runs):
+        return lambda frame: 0
+    edges = runs.ravel().astype(float)
+    elapsed = np.cumsum(runs[:, 1] - runs[:, 0], dtype=float)
+    ticks = np.repeat(np.r_[0, elapsed], 2)[1:-1]
+    return lambda frame: np.interp(frame, edges, ticks)
 
 
 def physical_master(kind, points, rate, tempo, first_note):
@@ -475,12 +531,17 @@ def physical_master(kind, points, rate, tempo, first_note):
     if kind == "analog":
         # Analog stores squared gain in the patch. Recover knob travel for ramps.
         points = [(t, dial(v), *curve) for t, v, *curve in points]
-    updates, values = control_updates(points, rate, tempo)
-    block = updates // 512 * 512
-    last = np.r_[np.diff(block) != 0, True]
-    block, values = block[last], values[last]
+    block, values, runs = master_blocks(kind, points, rate, tempo)
+    clock = active_clock(runs)
+    first = block_start(note_frame(first_note, rate, tempo))
+    awake = int(clock(first))
+    origin = -32 if kind == "tension" else first - awake + 16
     tick = round(.001*rate)
-    origin = -32 if kind == "tension" else math.ceil(first_note * (60*rate/tempo))//512*512 + 16
+    if kind == "analog" and awake:
+        # Pack up to 400 ms of active smoothing immediately before the attack.
+        lead = min(awake, BLOCK*round(.4*rate/BLOCK))
+        before = block < first
+        block[before] = first - lead + np.minimum(lead, clock(block[before]))
     starts = block + (origin-block) % tick
     if kind == "collision":
         return controller_curve((starts+tick, values))
@@ -562,11 +623,15 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
         if MASTER_LEVEL.get(kind) == key:
             bind(key, physical_master(kind, points, sample_rate, tempo, first_note))
             continue
+        if kind == "grain_delay" and key != "clock_reset":
+            events = control_updates(points, sample_rate, tempo, stepped=param["step"] == 1,
+                                     log=parameters.logarithmic(kind, key))
+            bind(key, controller_curve(events), delay=frame_offset)
+            continue
         updates = operator_updates(key, points, rate, tempo) if operator else None
         if (kind, key) == ("redux", "hz"):
-            # Quantize before converting ticks to frames. Rounding the other
-            # way can shift every subsequent sample-and-hold event.
-            frames = np.rint(beats * TIME_TICKS) * (60 * sample_rate / (tempo * TIME_TICKS))
+            # Redux retains fractional phase down to the last bit.
+            frames = control_frames(beats, sample_rate, tempo, roundoff=False)
         else:
             frames = beats * (60 * (rate if updates is not None else sample_rate) / tempo)
         if not mixer:
@@ -641,11 +706,10 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
         else:
             curve = np.interp(positions, frames, values)
         if updates is not None:
-            if key.startswith("opFeedback"):
-                # The interpolated Feedback knob truncates to whole percent.
-                curve = np.floor(100*curve + 1e-12) / 100
-            elif key.startswith("opFine"):
-                curve = np.floor(curve + 1e-12)
+            # Fine truncates to integers, Feedback to whole percent.
+            if key.startswith(("opFeedback", "opFine")):
+                units = 100 if key.startswith("opFeedback") else 1
+                curve = np.floor(units*curve + 1e-12) / units
             curve = controller_curve((updates, curve.astype(np.float32)))
         if reads_ahead(kind, key) and len(curve) > 1:
             curve = curve[1:]
@@ -660,28 +724,23 @@ def automate(processor, name, kind, params, automation, *, tempo, rate, sample_r
         bind(key, curve)
 
 
-def control_updates(lane, rate, tempo, *, stepped=False):
+def control_updates(lane, rate, tempo, *, stepped=False, log=False):
     """Start at the next sample, then advance every 200 frames in local ramp time."""
     beats, values = np.asarray([p[:2] for p in lane]).T
     if not valid_times(beats):
         raise ValueError("automation requires ordered, nonnegative beat times")
-    ticks = np.rint(beats * TIME_TICKS)
-    frames = np.round(ticks * (60 * rate / (TIME_TICKS * tempo)), 8)
+    frames = control_frames(beats, rate, tempo)
     knots = np.ceil(frames).astype(int)
     if stepped:
         return knots, values
-    moving = np.flatnonzero((np.diff(values) != 0) & (np.diff(knots) > 0))
-    updates = _update_grid(knots, values, repeat(200))
-    index = np.maximum(0, knots.searchsorted(updates, side="right") - 1)
-    local = frames[index] + (updates - knots[index])
-    positions = envelope_positions(frames, lane, local)
-    levels = np.interp(positions, frames, values)
+    updates = _update_grid(knots, values, repeat(CONTROL_INTERVAL))
+    levels = _sample_curve(lane, frames, values, updates, log=log, stride=CONTROL_INTERVAL)
 
     # A ramp ends after its whole-frame duration. A simultaneous step
     # instead takes the final value at the new knot.
     durations = np.floor(np.round(np.diff(beats) * (60 * rate / tempo), 8)).astype(int)
-    followed_by_step = np.r_[np.diff(knots) == 0, False]
-    ramps = moving[~followed_by_step[moving+1]]
+    spans = np.diff(knots, append=knots[-1]+1)
+    ramps = np.flatnonzero((np.diff(values) != 0) & (spans[:-1] > 0) & (spans[1:] > 0))
     ends = knots[ramps+1]
     updates[updates.searchsorted(ends)] = np.minimum(ends, knots[ramps] + durations[ramps])
     return updates, levels

@@ -33,17 +33,21 @@ time(i) = ba.if(checkbox("sync%i"),beats*beat,free) with {
 division = ba.selectn(22,nentry("lfo_division",12,0,21,1),
     (32,24,16,12,8,6,4,3,2,1.5,4./3,1.25,1,.75,2./3,.5,1./3,.25,1./6,.125,1./12,.0625));
 waiting = checkbox("clock_reset");
+preroll = int(nentry("preroll_frames",0,0,8192,1));
 synced = checkbox("sync_lfo");
 rate = ba.if(synced,1/(beat*division),hslider("rate_hz",1,.01,40.001,.00001));
-phase = os.hsp_phasor(1,rate,waiting' > waiting,synced*ba.time*rate/ma.SR);
+// The free LFO follows the local motor. Synced phase follows song position.
+restart = (waiting' > waiting) | ((ba.time==0) & (preroll>0));
+phase = os.hsp_phasor(1,rate,restart,ba.if(synced,ba.time,preroll)*rate/ma.SR);
 phaseOffset = hslider("phase",0,0,180,.001)/360;
 shape = nentry("waveform",0,0,5,1);
 envMix = hslider("envelope",0,0,1,.00001);
 modulation(c,env) = (1-envMix)*wave+envMix*env with {
     p = ma.frac(phase+c*phaseOffset);
     hold = no.noise_env(381+c).noise : ba.sAndH((p<p')|(ba.time==0));
+    saw = 2*ma.frac(p+.5)-1;
     wave = ba.selectn(6,shape,(sin(2*ma.PI*p),1-4*abs(ma.frac(p+.25)-.5),
-        2*ma.frac(p+.5)-1,1-2*ma.frac(p+.5),2*(p<.5)-1,hold)) : *(1-waiting) : si.smooth(ba.tau2pole(1/(2*ma.PI*30)));
+        saw,0-saw,2*(p<.5)-1,hold)) : *(1-waiting) : si.smooth(ba.tau2pole(1/(2*ma.PI*30)));
 };
 timeDepth = pow(hslider("time_amount",0,0,1,.00001),3)*(1+3*checkbox("times_four"));
 wowDepth = checkbox("wobble")*pow(hslider("wobble_amount",0,0,1,.00001),3);
@@ -74,7 +78,7 @@ wow = sum(i,4,weight(i)*rdtable(tableSize,profile(i),position)) with {
     weight(i) = cos(.5*ma.PI*min(1,abs(3*character-i)));
     cycle = int(3.84*ma.SR+.5);
     tick = (+(1-waiting) : %(cycle)) ~ _;
-    position = int(float(tableSize)*tick/cycle);
+    position = int(float(tableSize)*((tick+preroll)%cycle)/cycle);
 };
 
 filterOn = checkbox("filter_on");
@@ -83,28 +87,50 @@ hp = hslider("highpass_hz",50,20,20000.11,.001);
 lp = hslider("lowpass_hz",8000,20,20000.11,.001);
 hpRes = hslider("highpass_res",0,0,.3,.00001);
 lpRes = hslider("lowpass_res",0,0,.3,.00001);
-q(res) = .5/(1-1.45*res);
-gain(res) = 1+res*(.74-res);
-makeup = ba.if(filterOn,gain(hpRes)*gain(lpRes),1);
-// Keep the resonance boost at the output. Normalize the recirculating path
-// by each second-order section's maximum gain to avoid self-oscillation.
-peak(q) = ba.if(q<=sqrt(.5),1,q/sqrt(max(.25,1-.25/(q*q))));
-loopTrim = ba.if(filterOn,1/(peak(q(hpRes))*peak(q(lpRes))),1);
+
+// Both 12 dB/octave filters tap stage two of a four-stage ladder.
+// Solve the feedback from stage four in the current sample.
+ladder(high,hz,res) = step ~ si.bus(4) : !,!,!,!,_ with {
+    g = tan(ma.PI*hz/ma.SR);
+    step(s,t,u,v,x) = update(s,input),update(t,one),update(u,two),update(v,three),two with {
+        // Large signals damp the resonance and lower the low-pass cutoff.
+        drive = 1+.125*(x*x+s*s+t*t);
+        G = g/(g+ba.if(high,1,drive));
+        feed = ba.if(high,1-G,G);
+        // Each stage is affine in its input for the current sample.
+        pole(a,z) = feed*a+ba.if(high,G-1,1-G)*z;
+        update(z,a) = 2*(G*a+(1-G)*z)-z;
+        k = 2.3*res/((1-.45*res)*drive);
+        history = pole(pole(pole(pole(0,s),t),u),v);
+        input = ((1+k)*x-k*history)/(1+k*pow(feed,4));
+        one = pole(input,s);
+        two = pole(one,t);
+        three = pole(two,u);
+    };
+};
+
+// Bound the peak of H²(1+k)/(1+kH⁴) for a single pole H and r in [0,.3].
+// Keep at least 5% decay per pass unless the user asks for longer repeats.
+peak(r) = 1+6.8*r*r;
+bandGain = .99;
+loopGain = abs(feedback)*bandGain*peak(hpRes)*peak(lpRes);
+loopTrim = ba.if(filterOn,1/max(1,loopGain/max(.95,abs(feedback))),1);
 band(mod,x) = ba.if(filterOn,filtered,x) with {
     cutoff(f) = min(.49*ma.SR,max(20,f*pow(2,4*mod*pow(filterDepth,3))));
-    filtered = x : fi.svf.hp(cutoff(hp),q(hpRes)) : fi.svf.lp(cutoff(lp),q(lpRes));
+    filtered = bandGain*x/sqrt(1+.06*x*x) : ladder(1,cutoff(hp),hpRes) : ladder(0,cutoff(lp),lpRes);
 };
 
 bounded(d) = min(tape.capacity-4,max(1,d));
-readHead(base,mod,x) = it.interpolate_linear(blend,tap(first),tap(current)) with {
+// Compute both tape positions outside the audio feedback loop.
+head(base,mod) = positionAt(first),positionAt(current),blend,mod with {
     initial = base : ba.sAndH(ba.time==0);
     smooth = initial+((base-initial) : si.smooth(ba.tau2pole(.2*smoothing)));
     octaves = timeDepth*mod + wowDepth*wow;
     drift = tape.readTime(bounded,timeDepth+2*wowDepth,octaves,base)-base;
-    tap(t) = de.fdelay3(tape.capacity,bounded(t+drift-1),x);
-    blend = ba.if(repitch,0,age/float(period));
+    positionAt(t) = bounded(t+drift-1);
     period = int(.025*ma.SR);
     age = ba.time%period;
+    blend = ba.if(repitch,0,age/float(period));
     current = base : ba.sAndH(age==0);
     prior = current' : ba.sAndH(age==0);
     first = ba.if(repitch,smooth,ba.if(ba.time<period,current,prior));
@@ -158,7 +184,7 @@ duck = checkbox("duck");
 duckThreshold = ba.db2linear(hslider("duck_db",-30,-60,0,.001));
 duckRelease = hslider("duck_release",.1,.02,1.5,.000001);
 
-process(l,r) = inputL,inputR : (loop ~ sends) : !,!,!,!,mem,mem : decode with {
+process(l,r) = inputL,inputR,heads(0),heads(1) : (loop ~ sends) : !,!,!,!,mem,mem : decode with {
     detector = max(abs(l),abs(r));
     opened = (detector>gateThreshold) : an.amp_follower_ar(.001,gateRelease);
     gain = inputGain*ba.if(gate,opened,1);
@@ -168,21 +194,21 @@ process(l,r) = inputL,inputR : (loop ~ sends) : !,!,!,!,mem,mem : decode with {
     inputL = gain*ba.selectn(3,mode,(l,(l+r)/sqrt(2),.5*(l+r)));
     inputR = gain*ba.selectn(3,mode,(r,0,.5*(l-r)));
     sends(a,b,u,v) = feedback*ba.if(ping,feedback*b,a),ba.if(ping,a,feedback*b),u,v;
-    loop(a,b,u,v,x,y) = pair(left,right) with {
-        left = path(0,a,x,u);
-        right = path(1,b,y,v);
+    heads(c) = head(headTime(c)*ma.SR,modulation(c,env));
+    loop(a,b,u,v,x,y) = path(0,a,x,u),path(1,b,y,v) : pair with {
         pair(l,r) = send(l,u),send(r,v),plate(0,p,q),plate(1,q,p),wetTap(l,u),wetTap(r,v) with {
             p = ba.if(location==0,x,l);
             q = ba.if(location==0,y,r);
         };
     };
-    wetTap(tap,late) = makeup*ba.if(location==0,tap,tap+late);
+    wetTap(tap,late) = ba.if(location==0,tap,tap+late);
     // Only the Feedback position recirculates reflections. Limit that
     // extra path as either the plate or the delay approaches unity gain.
     limit = min(1,.2*(1-retain)*max(0,1-abs(feedback))/max(.000001,room*abs(feedback)));
     send(tap,late) = loopTrim*ba.if(location==2,tap+limit*late,tap);
-    path(c,prev,x,late) = band(mod,readHead(headTime(c)*ma.SR,mod,write)) with {
-        mod = modulation(c,env);
+    path(c,prev,x,late) = read with {
+        read(first,current,mix,mod) = band(mod,it.interpolate_linear(mix,tap(first),tap(current)));
+        tap(d) = de.fdelay3(tape.capacity,d,write);
         write = clip(x+prev+hiss(c)+ba.if(location==0,late,0));
     };
     decode(a,b) = blend(l,mid+side),blend(r,mid-side) with {

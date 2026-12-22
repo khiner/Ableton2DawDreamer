@@ -17,13 +17,17 @@ from . import (ROOT, audio_clips, cabinet, dsp_file, eq8_source, impulse, instru
 from . import mix_stems as stem_export
 from .parameters import EXTERNAL_BYPASS
 from .automation import (
-    LATENCY_ALIGNED_AUTOMATION, activator_curve, automate, control_values, controller_curve, effect_automation_block,
-    crossfader, instrument_automation, mixer_controls, mixer_has_gain, selector_curves,
+    LATENCY_ALIGNED_AUTOMATION, activator_curve, automate, block_start, control_values, controller_curve,
+    crossfader, effect_automation_block, instrument_automation, master_runs, mixer_controls, mixer_has_gain, note_frame,
+    selector_curves,
 )
 from .cli import add_render_options, load_json, render_options, render_settings
 from .resonators_source import tuned_source
 from .routing import MidiRouting, enabled_inserts, routing_plan, solo_mix
 from .tails import effect_latency, effect_tail
+
+
+BLOCK_INSTRUMENTS = physical.SYNTHS | {"drift", "drum_sampler"}
 
 
 class Signal(NamedTuple):
@@ -45,10 +49,21 @@ def delay_frames(track, rate):
     return frames
 
 
-def clip_and_note_ranges(track, parts):
-    if "audio_clips" in track:
-        return [(clip["start"], clip["end"]) for clip in track["audio_clips"]]
-    return [(note[2], note[2] + note[3]) for _, _, notes, _ in parts for note in notes]
+def echo_start(parts, first, rate, tempo):
+    """First frame processed by the instrument feeding Echo, including silent lead-in."""
+    start = timeline_frame(first, rate * 60 / tempo)
+    for _, patch, notes, _ in parts:
+        kind = patch["kind"]
+        if not notes or kind not in BLOCK_INSTRUMENTS:
+            continue
+        if kind == "tension":
+            # Tension runs through Live's 100 ms preroll in whole blocks.
+            return block_start(-rate // 10)
+        block = block_start(note_frame(min(n[2] for n in notes), rate, tempo))
+        runs = master_runs(patch, rate, tempo)
+        wake = next((a for a, b in runs if a <= block < b), block)
+        start = min(start, wake)
+    return start
 
 
 def activity_starts(schedules, plan, frames_per_beat):
@@ -56,9 +71,7 @@ def activity_starts(schedules, plan, frames_per_beat):
     ranges = {}
     for bus, inputs in plan:
         key = bus["id"]
-        if inputs is None:
-            ranges[key] = clip_and_note_ranges(bus, schedules.get(key, ()))
-        else:
+        if inputs is not None:
             ranges[key] = []
             for source, tap, gain, lane in inputs:
                 if tap in ("PostMixerOut", "PostFader") and not mixer_has_gain(
@@ -66,6 +79,10 @@ def activity_starts(schedules, plan, frames_per_beat):
                     continue
                 if mixer_has_gain(gain, lane):
                     ranges[key].extend(ranges[source["id"]])
+        elif "audio_clips" in bus:
+            ranges[key] = [(c["start"], c["end"]) for c in bus["audio_clips"]]
+        else:
+            ranges[key] = [(n[2], n[2]+n[3]) for _, _, notes, _ in schedules.get(key, ()) for n in notes]
         starts, stop = [], -1
         for start, end in sorted(ranges[key]):
             begin, finish = (timeline_frame(beat, frames_per_beat) for beat in (start, end))
@@ -96,35 +113,32 @@ def make_effect(host, name, kind, input_count, controls, automation, *, rate, te
     processor = host.make_faust_processor(name)
     processor.compile_flags = [*processor.compile_flags, "-I", str(ROOT)]
     lanes = automation or {}
-    specialized = controls if kind == "corpus" else ()
-    if dsp_source is None and kind == "cabinet":
+    saved = controls
+    if dsp_source is None:
+        if kind == "corpus":
+            dsp_source = physical.corpus_source(controls, automation, midi=input_count == 2)
+            controls = {}
+        elif kind in ("auto_filter", "auto_filter_sidechain") and lanes.keys() & {"rate", "spin"}:
+            dsp_source = f'fx = library("{kind}.dsp"); process = fx.moving;'
+        elif kind == "delay" and not controls.get("time_amount") and "time_amount" not in lanes:
+            # A stationary tap or a hard Jump needs no transport or crossfade model.
+            moving = any(k.startswith(("seconds", "sync_")) for k in lanes)
+            if (not moving or controls.get("transition") == 2) and "transition" not in lanes:
+                dsp_source = 'delay = library("delay.dsp"); process = delay.direct;'
+                controls = {k: v for k, v in controls.items() if k not in ("time_amount", "transition")}
+        elif kind in ("eq8", "eq8_os"):
+            dsp_source, controls = eq8_source.cascade(kind, controls, lanes)
+    if "active" in lanes and kind in EXTERNAL_BYPASS:
+        latency = effect_latency(dict(kind=kind, controls=saved), rate)
+        if dsp_source is None:
+            dsp_source = dsp_file(kind).read_text()
+        dsp_source = _bypass(dsp_source, latency, input_count)
+    if dsp_source is not None:
+        processor.set_dsp_string(dsp_source)
+    elif kind == "cabinet":
         controls = cabinet.configure(processor, controls, automation, rate)
     else:
-        bypass = "active" in lanes and kind in EXTERNAL_BYPASS
-        if bypass:
-            latency = effect_latency(dict(kind=kind, controls=controls), rate)
-        if dsp_source is None:
-            if kind == "corpus":
-                dsp_source = physical.corpus_source(controls, automation, midi=input_count == 2)
-                controls = {}
-            elif kind in ("auto_filter", "auto_filter_sidechain") and lanes.keys() & {"rate", "spin"}:
-                dsp_source = f'fx = library("{kind}.dsp"); process = fx.moving;'
-            elif kind == "delay" and not controls.get("time_amount") and "time_amount" not in lanes:
-                # A stationary tap or a hard Jump needs no transport or crossfade model.
-                moving = any(k.startswith(("seconds", "sync_")) for k in lanes)
-                if (not moving or controls.get("transition") == 2) and "transition" not in lanes:
-                    dsp_source = 'delay = library("delay.dsp"); process = delay.direct;'
-                    controls = {k: v for k, v in controls.items() if k not in ("time_amount", "transition")}
-            elif kind in ("eq8", "eq8_os"):
-                dsp_source, controls = eq8_source.cascade(kind, controls, lanes)
-            if dsp_source is None:
-                dsp_kind = "mixer" if kind in ("send", "chain_mixer") else kind
-                if bypass:
-                    dsp_source = dsp_file(dsp_kind).read_text()
-                else:
-                    processor.set_dsp(str(dsp_file(dsp_kind)))
-        if dsp_source is not None:
-            processor.set_dsp_string(_bypass(dsp_source, latency, input_count) if bypass else dsp_source)
+        processor.set_dsp(str(dsp_file("mixer" if kind in ("send", "chain_mixer") else kind)))
     params = {p["label"]: p for p in processor.get_parameters_description()}
     if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (2 * input_count, 2):
         raise ValueError(f"{name}: expected a stereo Faust effect")
@@ -133,18 +147,15 @@ def make_effect(host, name, kind, input_count, controls, automation, *, rate, te
         if param is None:
             raise ValueError(f"{name}: unknown {kind} control {key}")
         low, high = param["min"], param["max"]
-        if (
-            not math.isfinite(value)
-            or (value < low and not math.isclose(value, low, rel_tol=1e-6))
-            or (value > high and not math.isclose(value, high, rel_tol=1e-6))
-        ):
+        bounded = min(high, max(low, value))
+        if not math.isfinite(value) or not math.isclose(value, bounded, rel_tol=1e-6):
             raise ValueError(f"{name}: {key}={value} outside [{low}, {high}]")
         if not processor.set_parameter(param["index"], value):
             raise ValueError(f"{name}: could not set {key}={value}")
     # Erosion has controls at both the write head and the compensated read head.
     output_offset = effect_latency({"kind": kind}, rate) if kind == "erosion" else 0
     automate(processor, name, kind, params, automation, tempo=tempo, rate=rate, sample_rate=rate,
-             frame_offset=frame_offset, output_offset=output_offset, specialized=specialized)
+             frame_offset=frame_offset, output_offset=output_offset, specialized=saved if kind == "corpus" else ())
     return processor
 
 
@@ -405,30 +416,31 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     # Start local clocks at the first scheduled input. Only Erosion restarts
     # at each gap, since a delay can still be playing the preceding clip.
     clocked = {"echo", "grain_delay", "multiband", "multiband_sc", "erosion"}
-    if any(effect["kind"] in clocked for effect in effects):
-        activity = dict(activity_starts(schedules, plan, rate * seconds_per_beat))
-        for key, starts in activity.items():
-            for _, effect in inserts[key]:
-                if effect["kind"] not in clocked:
-                    continue
-                if effect["kind"] == "erosion":
-                    events = [t for t in starts if t > 0]
-                    if not events:
-                        continue
-                    clock = [[0, 0]] + [[t, i % 2] for i, t in enumerate(events, 1)]
-                else:
-                    first = starts[0]
-                    if "sidechain" in effect:
-                        detector = effect["sidechain"]["track"]
-                        first = min(first, activity.get(detector, starts)[0])
-                    if first <= 0:
-                        continue
-                    clock = [[0, 1], [first, 0]]
-                effect["automation"] = dict(effect.get("automation", {}), clock_reset=clock)
+    clocks = [(key, fx) for key, chain in inserts.items() for _, fx in chain if fx["kind"] in clocked]
+    activity = dict(activity_starts(schedules, plan, per_beat)) if clocks else {}
+    for key, effect in clocks:
+        if not (starts := activity.get(key)):
+            continue
+        if effect["kind"] == "erosion":
+            events = (t for t in starts if t > 0)
+            clock = [[0, 0]] + [[t, i % 2] for i, t in enumerate(events, 1)]
+        else:
+            first = starts[0]
+            if effect["kind"] == "echo" and key in schedules:
+                frame = echo_start(schedules[key], first, rate, tempo)
+                if frame < 0:
+                    effect["controls"] = dict(effect["controls"], preroll_frames=-frame)
+                first = frame / per_beat
+            if "sidechain" in effect:
+                first = min(first, activity.get(effect["sidechain"]["track"], starts)[0])
+            clock = [[0, 1], [first, 0]] if first > 0 else []
+        if len(clock) > 1:
+            effect["automation"] = dict(effect.get("automation", {}), clock_reset=clock)
     host_block = effect_automation_block(effects, tempo, rate, mixers)
+    latencies = [effect_latency(effect, rate) for effect in effects]
     if any(effect["kind"] in LATENCY_ALIGNED_AUTOMATION and effect.get("automation") for effect in effects):
         # Keep delayed automation knots on a host boundary as well.
-        host_block = math.gcd(host_block, *(effect_latency(effect, rate) for effect in effects))
+        host_block = math.gcd(host_block, *latencies)
     engine = daw.RenderEngine(rate, host_block)
     engine.set_bpm(tempo)
     # Give isolated voices enough read-ahead for the decimator and for every
@@ -436,7 +448,7 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     render_limit = None
     if not estimate_tail:
         output_frames = frames if frames is not None else max(1, round((music_end + tail) * rate))
-        latency_bound = sum(effect_latency(effect, rate) for effect in effects)
+        latency_bound = sum(latencies)
         latency_bound += sum(max(0, -delay_frames(t, rate)) for t in (*tracks, *returns, main_strip))
         render_limit = (output_frames + latency_bound + 128) / rate
 

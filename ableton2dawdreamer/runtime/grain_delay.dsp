@@ -20,16 +20,20 @@ waiting = checkbox("clock_reset");
 quarter = 4*freq/ma.SR*(1-waiting) : (+ : ma.frac) ~ _;
 sector = (quarter<quarter') : (+ : %(4)) ~ _;
 clock = .25*(sector+quarter);
-grain(channel,i,x) = weight * de.fdelay(1048576,frames,x) with {
-    phase = ma.frac(clock+.5*i+.25*channel);
+capacity = 1048576;
+grain(i,x) = weight * de.fdelay(capacity,frames,x) with {
+    phase = ma.frac(clock+.25*i);
     restart = (phase<phase') | (ba.time==0) | (waiting<waiting');
-    held(seed) = no.noise_env(seed).noise : ba.sAndH(restart);
-    ratio = pow(2,pitch/12)+scatter*.001*held(11+channel+2*i);
-    shift = (phase-.5)*(1-ratio)/freq;
-    frames = min(1048576,max(0,(duration+shift+spray*.5*(1+held(31+channel+2*i)))*ma.SR));
+    noise(seed) = no.noise_env(seed+i).noise;
+    ratio = pow(2,pitch/12)+scatter*.001*noise(11);
+    // A moving control changes the next grain, never a head already reading.
+    latch = ba.sAndH(restart);
+    shift = (phase-.5)*latch((1-ratio)/freq);
+    jitter = latch(spray*.5*(1+noise(31)));
+    frames = min(capacity,max(0,(latch(duration)+shift+jitter)*ma.SR));
     weight = .5-.5*cos(2*ma.PI*phase);
 };
-head(c,x) = grain(c,0,x)+grain(c,1,x);
+head(c,x) = grain(c,x)+grain(c+2,x);
 cycle(previous,l,r) = right,left,right with {
     left = head(0,l+feedback*previous);
     right = head(1,r+feedback*left);

@@ -247,7 +247,7 @@ def _resonators_tail(values, rate, tuning):
     return prefilter + 2 / hz + 2*t60 + (_one_pole_frames(rate, 297) + poles) / rate
 
 
-def _echo_tail(values, beat):
+def _echo_tail(values, beat, rate):
     if any(values("noise")) and any(values("noise_amount")):
         raise ValueError("Echo noise requires an explicit --tail")
     feedback = max(values("feedback"))
@@ -274,7 +274,15 @@ def _echo_tail(values, beat):
         depth += 2 * max(values("wobble_amount"))**3
     tail = cycle * 2**depth
     if any(values("filter_on")):
-        tail += .25
+        # Allow five cycles of the slowest corner per pass. A cutoff at
+        # .49 times the sample rate rings as slowly as one at .01.
+        lowest = min(min(values("highpass_hz", 50)), min(values("lowpass_hz", 8000)))
+        sweep = 2 ** (4 * max(values("filter_amount"))**3)
+        tail += 5 / min(.01 * rate, max(20, lowest / sweep))
+        # Each repeat passes through both resonant corners. Match the
+        # small-signal gain bound and feedback limiter in echo.dsp.
+        peak = .99 * math.prod(1 + 6.8 * max(values(key))**2 for key in ("highpass_res", "lowpass_res"))
+        feedback = min(feedback * max(1, peak), max(.95, feedback))
     tail *= _audible_taps(feedback)
     if any(values("reverb")):
         # One plate continues to ring after the last repeat. Its two tanks
@@ -329,7 +337,7 @@ def effect_tail(effect, rate):
             return 0.
         beat = c["beat_seconds"]
         if kind == "echo":
-            return _echo_tail(values, beat)
+            return _echo_tail(values, beat, rate)
         sync = set(values("sync"))
         delay = max(values("milliseconds")) / 1000 if 0 in sync else 0
         if any(sync):

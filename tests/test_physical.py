@@ -131,29 +131,36 @@ class PhysicalTests(unittest.TestCase):
             collision(synth(**{"Resonator2/Quality": 4}), 120)
 
     def test_live_strike_clock(self):
-        # Electric, minimum release. The second strike shares the first
-        # strike's clock, while a long rest allows the instrument to sleep.
+        def starts(device, notes, rate):
+            strikes = strike_notes(notes, rate, 120, device)
+            return np.array([note[2]*rate/2 for note in strikes])
+
+        # Electric's hammer keeps ticking through short rests and volume ramps.
         piano = dict(kind="electric", controls=dict(transpose=0, forkReleaseTime=0))
         notes = [(72, 120, .25, .5), (72, 120, 1.25, .4), (67, 108, 8.69, .6), (59, 110, 15.25, 1.25)]
-        for rate, frames in ((44100, [5532, 27576, 191632, 336304]), (48000, [6032, 30032, 208592, 366032])):
-            strikes = strike_notes(notes, rate, 120, piano)
-            for i, (note, frame) in enumerate(zip(strikes, frames, strict=True)):
-                self.assertAlmostEqual(note[2]*rate/2, frame, delta=16 if i >= 2 else .5)
+        moving = dict(piano, automation={"volume": [[0, .17], [1, .17], [3, .67]]})
+        for rate, frames, ramp in ((44100, [5532, 27576, 191632, 336304], 22824),
+                                   (48000, [6032, 30032, 208592, 366032], 24848)):
+            actual = starts(piano, notes, rate)
+            np.testing.assert_allclose(actual[:2], frames[:2], rtol=0, atol=.5)
+            np.testing.assert_allclose(actual[2:], frames[2:], rtol=0, atol=16)
+            np.testing.assert_array_equal(np.rint(starts(moving, [(60, 90, 1.034, 6)], rate)), [ramp])
 
-        notes = [(60, 100, i/4, .12) for i in range(6)]
         device = collision(synth(), 120)
-        for rate, frames in ((44100, [16, 5472, 11016, 16516, 22016, 27560]),
-                             (48000, [16, 5968, 11968, 17968, 23968, 29968])):
-            strikes = strike_notes(notes, rate, 120, device)
-            self.assertEqual([round(n[2]*rate/2) for n in strikes], frames)
+        # Snapping beat 2.62 to Live's beat grid moves it past the strike tick.
+        stepped = dict(device, automation={"level": [[0, .17], [.5, .17], [.5, .67]]})
+        for beat, frame in ((2.62 - .01/22050, 57728), (2.62, 57772)):
+            np.testing.assert_array_equal(np.rint(starts(stepped, [(60, 90, beat, .68)], 44100)), [frame])
 
-        sparse = [.25, .76103, 1.01853, 1.13067, 1.50537, 1.65915]
-        notes = [(60+i%4, 100, start, .08) for i, start in enumerate(sparse)]
-        device["controls"].update(decay1=0, release1=1)
-        for rate, frames in ((44100, [5488, 16756, 22432, 24896, 33180, 36568]),
-                             (48000, [5984, 18224, 24416, 27152, 36096, 39792])):
-            strikes = strike_notes(notes, rate, 120, device)
-            self.assertEqual([round(n[2]*rate/2) for n in strikes], frames)
+        regular = [(60, 100, i/4, .12) for i in range(6)]
+        sparse = [(60+i%4, 100, t, .08) for i, t in enumerate([.25, .76103, 1.01853, 1.13067, 1.50537, 1.65915])]
+        short = dict(device, controls=dict(device["controls"], decay1=0, release1=1))
+        for rate, steady, gaps in [
+            (44100, [16, 5472, 11016, 16516, 22016, 27560], [5488, 16756, 22432, 24896, 33180, 36568]),
+            (48000, [16, 5968, 11968, 17968, 23968, 29968], [5984, 18224, 24416, 27152, 36096, 39792]),
+        ]:
+            np.testing.assert_array_equal(np.rint(starts(device, regular, rate)), steady)
+            np.testing.assert_array_equal(np.rint(starts(short, sparse, rate)), gaps)
 
     def test_live_body_levels_and_tuning(self):
         track = strip("Key")

@@ -7,15 +7,27 @@ gain = hslider("gain",5,0,10,.001);
 volume = hslider("volume",5,0,10,.001);
 tone(x,cut,boost) = max(0,t)*boost + min(0,t)*cut with { t = (x-5)/5; };
 
+// Opening the Clean gain pot first fills in the mid scoop as it loads
+// the bright cap. Above the knee the treble shelf continues to fall.
+clean = model==0;
+opening = min(4,max(0,gain-5));
+loading = min(1,opening/1.25);
+trebleTravel = max(0,opening-1.25)/2.75;
+// Clean tapers in amplitude, approaching silence continuously at zero.
+cleanDrive = low + opening - .45*max(0,opening-2.5) with {
+    g = min(5,gain);
+    low = .06*g*min(1,.25+1.75*g) + .13*max(0,g-1.25) + .17*max(0,g-3.75);
+};
+
 // Input coupling, low-frequency resonance, mid scoop and bright cap.
 // Each column corresponds to a model in Live's selector order.
 front = fi.svf.hp(pick(103,74,45,37,46,38,41),pick(1.18,.8,1.99,1.46,1.76,1.62,1.69))
       : fi.svf.bell(pick(120,117,110,110,112,98,111),pick(2.47,1.16,.384,.25,1.21,.565,.318),
                     pick(3.79,11.93,21.87,16.15,23.42,14.34,21.52))
       : fi.svf.bell(pick(511,580,634,828,477,656,1010),pick(.51,.75,1.05,1.3,.87,.57,.73),
-                    pick(-7.66,-4.23,-7.92,-1.05,-3.49,-7.55,-5.79))
+                    pick(-7.66+1.6*loading,-4.23,-7.92,-1.05,-3.49,-7.55,-5.79))
       : fi.svf.hs(pick(2647,2499,1732,1683,1338,11000,2027),pick(.65,.65,.6,.61,.94,.64,.68),
-                  pick(27.79,20.83,38.54,34.23,5.76,2.02,34.01))
+                  pick(27.79-2*trebleTravel,20.83,38.54,34.23,5.76,2.02,34.01))
       : fi.svf.lp(pick(20000,17730,19310,18860,7400,4000,18830),.707);
 
 // Pot response in dB relative to noon. Continue the first slope below 1.
@@ -23,19 +35,15 @@ taper(x,low,mid,upper,high) = low + (mid-low)*min(1,(x-1)/1.5)
     - mid*ramp(2.5) + upper*ramp(5) + (high-upper)*ramp(7.5)
     with { ramp(start) = min(1,max(0,(x-start)/2.5)); };
 
-// A brighter response at low gain, and a variable low end on the
-// high-gain channels. The end stop on the gain pot disconnects the input.
-// Clean has a high-slope section above noon and stops increasing at nine.
-clean = model==0;
-cleanDrive = 1 + t + .2*min(t,1.25)^2 - .4*max(0,t-2.5)
-    with { t = min(4,max(0,gain-5)); };
-drive = fi.svf.hs(3700,.65,brightness)
+// The high-gain channels also change the low end with the drive setting.
+// At the end stop the gain pot disconnects the input.
+drive = fi.svf.hs(ba.if(clean,15000,3700),ba.if(clean,.25,.65),brightness)
       : fi.svf.ls(220,.52,0-boost)
-      : *(ba.db2linear(inputDB+driveDB+boost)*(gain>0)) with {
+      : *(ba.if(clean,cleanDrive*ba.db2linear(inputDB),ba.db2linear(inputDB+driveDB+boost)*(gain>0))) with {
     inputDB = pick(-15.79,-7.58,-13.79,-4.52,10.83,30.72,-24.36);
-    driveDB = taper(gain,pick(-23,-25,-19,-26,-44,-44,-11),pick(-9,-10,-10,-9.5,-26,-26,-4.6),
-                    pick(0,12,5.4,7.4,5.6,5.6,7.2),pick(0,13,10,14,20,20,15)) + clean*ba.linear2db(cleanDrive);
-    brightness = tone(10-gain,pick(8,11,8,9,17,17,0),pick(.5,7,13,14,1,1,0));
+    driveDB = taper(gain,pick(0,-25,-19,-26,-44,-44,-11),pick(0,-10,-10,-9.5,-26,-26,-4.6),
+                    pick(0,12,5.4,7.4,5.6,5.6,7.2),pick(0,13,10,14,20,20,15));
+    brightness = tone(10-gain,pick(0,11,8,9,17,17,0),pick(7.5,7,13,14,1,1,0)) - clean*9*loading;
     boost = pick(0,0,0,0,1,1,0)*15*min(1,abs(gain-5)/2);
 };
 
@@ -78,12 +86,11 @@ clip(x) = select2(clean,ma.tanh(x+bias)-ma.tanh(bias),v/pow(1+v^6,1.0/6)) with {
 };
 // Preserve the phase rotation of the wet path for parallel blends.
 phase(x) = delayed : fi.tf2(a,b,1,b,a) with {
-    a = pick(.43,.55,.39,.41,.24,.27,.39);
-    b = pick(.38,.49,.34,.43,-.15,-.18,.31);
+    // Keep the Clean allpass resonance and group delay fixed in seconds.
+    a = pick(pow(.445,48000/ma.SR),.55,.39,.41,.24,.27,.39);
+    b = pick(-2*sqrt(a)*cos(2*ma.PI*15000/ma.SR),.49,.34,.43,-.15,-.18,.31);
     invert = fi.tf1(-.634,1,-.634);
-    // Keep Clean's low-frequency group delay constant in seconds.
-    groupDelay = 3 + 2*(1-a)/(1+a+b);
-    advance = clean*groupDelay*(1-ma.SR/48000);
+    advance = clean*(3-ma.SR/15000);
     pole = advance/(2-advance);
     delayed = select2(model==1,x,x : invert : invert : *(-1))@2 : fi.tf1(pole,1,pole);
 };

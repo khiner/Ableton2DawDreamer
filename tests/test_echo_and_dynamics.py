@@ -8,7 +8,7 @@ import numpy as np
 import soundfile as sf
 
 from ableton2dawdreamer.audio_effects import parse_effect
-from ableton2dawdreamer.runtime.render import render
+from ableton2dawdreamer.runtime.render import echo_start, render
 from ableton2dawdreamer.runtime.tails import effect_tail
 from tests.live_set_xml import envelope, insert, saved_device, signal_set
 from tests.test_device_routing import audio_track, moved_project
@@ -45,6 +45,12 @@ for band in ("Low", "Mid", "High"):
         AboveRatio=0, BelowRatio=0, Attack=10, Release=50).items()})
 
 
+def grain_readout(rate, seconds, scale=1, **controls):
+    """A stereo ramp makes the left grain's source position observable in seconds."""
+    t = np.arange(seconds*rate)/rate
+    return process("grain_delay", np.column_stack((t, t))/scale, rate, **controls)[:, 0]*scale
+
+
 class EchoAndDynamicsTests(unittest.TestCase):
     def test_grains_and_cross_feedback(self):
         for rate in RATES:
@@ -54,9 +60,8 @@ class EchoAndDynamicsTests(unittest.TestCase):
             y = process("grain_delay", x, rate, **(settings | dict(wet=.25)))
             np.testing.assert_allclose(y[[rate//100, 9*rate//100], 0], [.341421, .058579], atol=2e-5)
             y = process("grain_delay", x, rate, **(settings | dict(feedback=.5)))
-            for channel, amplitude in enumerate((.1, .2)):
-                i = round(.17*rate)
-                self.assertAlmostEqual(y[i-1:i+3, channel].sum(), amplitude, delta=.001)
+            i = round(.17*rate)
+            np.testing.assert_allclose(y[i-1:i+3].sum(axis=0), [.1, .2], atol=.001, rtol=0)
             y = process("grain_delay", x, rate, **(settings | dict(pitch=-12)))
             # The stereo grains are staggered by one quarter of the 100 ms window.
             np.testing.assert_allclose(np.argmax(abs(y), axis=0), np.array([.080, .105])*rate, atol=2)
@@ -67,25 +72,31 @@ class EchoAndDynamicsTests(unittest.TestCase):
         # Live read positions on a ramp, in frames from the clip's first sample.
         for rate, expected in [(44100, [27561.99, 49611.79, 71661.58]),
                                (48000, [30000.25, 54000.55, 78000.85])]:
-            ramp = np.arange(2*rate)/rate
-            audio = process("grain_delay", np.column_stack((ramp, ramp)), rate,
-                            frequency_hz=1, pitch=5.25, sync=1, beat_seconds=.5)
-            np.testing.assert_allclose(audio[3*rate//4::rate//2, 0]*rate, expected, atol=.05)
+            position = grain_readout(rate, 2, frequency_hz=1, pitch=5.25, sync=1, beat_seconds=.5)
+            np.testing.assert_allclose(position[3*rate//4::rate//2]*rate, expected, atol=.05)
+
+    def test_grain_automation(self):
+        # Read distances in frames from Live during free-time and frequency sweeps.
+        for rate, times, frequencies in [
+            (44100, [1515.27, 1427.45, 2191.49, 3542.92], [5331.18, 5268.06, 5350.83, 5567.59]),
+            (48000, [1646.95, 1551.52, 2385.03, 3847.28], [5802.60, 5734.10, 5822.62, 6060.13]),
+        ]:
+            frames = np.rint(np.array([1.374, 1.38, 1.628, 2.087])*rate).astype(int)
+            for key, start, end, expected in [("milliseconds", 30, 110, times), ("frequency_hz", 4, 30, frequencies)]:
+                position = grain_readout(rate, 3, scale=6, pitch=6, frequency_hz=8, sync=int(key == "frequency_hz"),
+                                         beat_seconds=.5, lanes={key: [[0, start], [2.5, start], [4.875, end]]})
+                np.testing.assert_allclose((frames/rate-position[frames])*rate, expected, atol=.05)
 
     def test_grain_randomization(self):
         for rate in RATES:
-            # A ramp exposes the read position and speed at grain centers.
-            t = np.arange(6*rate)/rate
-            x = np.repeat(t[:, None], 2, axis=1)
             centers = np.arange(rate, 6*rate, rate//20)
-            y = process("grain_delay", x, rate, spray_ms=200)
-            delay = t[centers] - y[centers, 0]
+            delay = centers/rate - grain_readout(rate, 6, spray_ms=200)[centers]
             self.assertGreaterEqual(delay.min(), .079)
             self.assertLessEqual(delay.max(), .281)
             self.assertAlmostEqual(delay.mean(), .18, delta=.015)
-            y = process("grain_delay", x, rate, pitch=-12, random_pitch=161.2)
+            y = grain_readout(rate, 6, pitch=-12, random_pitch=161.2)
             k = round(rate*.00025)
-            speed = (y[centers+k, 0]-y[centers-k, 0])*rate/(2*k)
+            speed = (y[centers+k]-y[centers-k])*rate/(2*k)
             self.assertAlmostEqual(speed.mean(), .5, delta=.025)
             self.assertAlmostEqual(speed.std(), .1612/np.sqrt(3), delta=.015)
 
@@ -124,6 +135,49 @@ class EchoAndDynamicsTests(unittest.TestCase):
                 self.assertGreater(np.std(b), .001)
                 np.testing.assert_allclose(a, 2*b, atol=2e-6)
                 np.testing.assert_allclose(a+b, sf.read(folder/"mix.wav")[0], atol=2e-6)
+
+    def test_echo_motor_start(self):
+        # Clock origins recovered from Live's modulated delay after each instrument.
+        for rate, block, ramp, preroll in [(44100, 5120, 22016, 4608), (48000, 5632, 24064, 5120)]:
+            def start(kind, beat=.25, **automation):
+                patch = dict(kind=kind, automation=automation)
+                return echo_start([("track", patch, [[60, 100, beat, 1]], 1)], beat, rate, 120)
+
+            for kind in ("analog", "electric", "collision", "drift", "drum_sampler"):
+                self.assertEqual(start(kind), block)
+            self.assertEqual(start("analog", 1.1, level=[[0, .03], [1, .03], [3, .45]]), ramp)
+            # Electric keeps running through a short rest after a volume step.
+            step = [[0, .17], [.5, .17], [.5, .67]]
+            self.assertEqual(start("electric", 6.58, volume=step), (rate//4)//512*512)
+            self.assertEqual(start("electric", 6.6, volume=step), int(3.3*rate)//512*512)
+            self.assertEqual(start("simpler"), (rate+7)//8)
+            self.assertEqual(start("tension"), -preroll)
+            x = np.zeros((rate//2, 2))
+            x[rate//8] = .2
+            controls = dict(seconds0=.073, wet=1, rate_hz=4, time_amount=.55, wobble=1, wobble_amount=.4)
+            y = process("echo", x, rate, preroll_frames=preroll, **controls)
+            ref = process("echo", np.pad(x, ((preroll, 0), (0, 0))), rate, **controls)[preroll:]
+            self.assertEqual(abs(y[:, 0]).argmax(), abs(ref[:, 0]).argmax())
+
+    def test_echo_resonance(self):
+        # Live gains at 350 and 2750 Hz, first quietly and then under drive.
+        for rate in RATES:
+            t = np.arange(rate)/rate
+            level = np.where(t < .4, .01, .6)
+            x = level[:, None]*np.sin(2*np.pi*t[:, None]*[350, 2750])
+            y = process("echo", x, rate, seconds0=.1, seconds1=.1, wet=1, filter_on=1,
+                        highpass_hz=222, lowpass_hz=5381, highpass_res=.3, lowpass_res=.3)
+            # Compare corresponding 200 ms windows, compensating the 100 ms delay.
+            wet = np.linalg.norm(y.reshape(5, -1, 2), axis=1)[[1, 3]]
+            dry = np.linalg.norm(x[rate//10:-rate//10].reshape(4, -1, 2), axis=1)[[0, 2]]
+            np.testing.assert_allclose(wet/dry, [[1.565, 1.45], [1.473, 1.332]], atol=.065)
+
+            # Overlapping resonances boost the repeats but must still decay.
+            x = .01 * (t < .032) * np.sin(2*np.pi*1700*t)
+            y = process("echo", np.column_stack((x, x)), rate, seconds0=.05, wet=1, feedback=.565,
+                        filter_on=1, highpass_hz=1200, lowpass_hz=2600, highpass_res=.3, lowpass_res=.21)
+            taps = np.linalg.norm(y[:, 0].reshape(20, -1), axis=1)[1:]
+            np.testing.assert_allclose(taps[1:] / taps[:-1], .91, atol=.015)
 
     def test_echo_return_and_tail_guards(self):
         effect = parse_effect(saved_device("Echo", ECHO), 120)

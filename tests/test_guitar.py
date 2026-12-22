@@ -579,6 +579,20 @@ class GuitarTests(unittest.TestCase):
     def test_clean_amp_drive_and_master(self):
         controls = parse_effect(saved_device("Amp", AMP | dict(AmpType=0, Gain=6)), 120)["controls"]
         for rate in RATES:
+            # Live's small-signal Clean response relative to Gain at noon.
+            pulse = np.zeros((rate // 4, 2))
+            pulse[rate // 20, 0] = .0001
+
+            def response(gain):
+                wet = process("amp", pulse, rate, **(controls | {"gain": gain}))
+                return np.fft.rfft(wet[:, 0], n=rate)[[100, 523, 8910]]
+
+            noon = response(5)
+            self.assertAlmostEqual(20*np.log10(abs(response(.1)[1] / noon[1])), -51.3, delta=1)
+            change = response(6.25) / noon
+            np.testing.assert_allclose(20*np.log10(abs(change)), [6.93, 8.74, 3.64], atol=.55)
+            self.assertAlmostEqual(np.angle(change[-1], deg=True), -20.67, delta=4)
+
             tone = np.sin(2*np.pi*327*np.arange(rate//4)/rate)
             for level, expected in [(1/128, -59.12), (.5, -22.72)]:
                 x = np.column_stack((tone, tone)) * level

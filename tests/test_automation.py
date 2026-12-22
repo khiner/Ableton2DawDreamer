@@ -39,10 +39,16 @@ class AutomationTests(unittest.TestCase):
     def test_live_physical_master_and_fine_timing(self):
         for rate, start, stride in ((44100, 44032, 200), (48000, 47648, 218)):
             # Analog volume step on a held note starting at beat .25.
-            lane = [[0, .02935691], [2, .02935691], [2, .45238864]]
+            low, high = .02935691, .45238864
+            lane = [(0, low), (2, low), (2, high)]
             gain = physical_master("analog", lane, rate, 120, .25)
             moving = np.flatnonzero(np.diff(gain) > 0) + 1
             np.testing.assert_array_equal(moving, np.arange(start, start+4000))
+            # Two silent ramps. Live resumes partway through the fade at note-on.
+            lane = [(0, low), (.09, low), (.58, high), (1.45, high), (2.42, low)]
+            gain = physical_master("analog", lane, rate, 120, 3.65)
+            onset = int(3.65*rate/2)
+            np.testing.assert_allclose(gain[[onset+480, onset+2000, -1]], [.32, .195, low], atol=.02)
             ticks = operator_updates("opFine0", [[0, 0], [1, 0], [3, 220]], rate, 120)
             np.testing.assert_array_equal(np.diff(ticks[1:5]), [stride]*3)
 

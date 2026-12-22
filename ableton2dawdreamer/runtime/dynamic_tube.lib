@@ -36,7 +36,7 @@ with {
         scale = 1/(1+g*gain);
     };
 };
-dcBlock = seq(i,2,fi.zero(1) : fi.pole(1-44.1/ma.SR));
+dcBlock = seq(i,2,fi.highpass(1,7));
 
 channel(shape,latency,x) = (1-blend)*dry+blend*mixed
 with {

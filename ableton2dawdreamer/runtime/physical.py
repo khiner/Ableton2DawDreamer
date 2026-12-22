@@ -1,18 +1,14 @@
 """Build Faust voices and estimate decay times for Live's physical instruments."""
 import math
 
-from . import noise_stream, patch_source, timeline_frame
+from . import noise_stream, patch_source
+from .automation import BLOCK, active_clock, block_start, master_runs, note_frame
 from .midi import attack_order, midi_hz
 from .parameters import knob
 from .performance import HOST_CONTROLS
 
-BLOCK = 512
 STRIKE_SYNTHS = {"collision", "electric", "tension"}
 SYNTHS = {"analog", *STRIKE_SYNTHS}
-
-
-def block_start(frame):
-    return frame - frame % BLOCK
 
 
 def modes(shape, quality, aspect_ratio):
@@ -200,12 +196,11 @@ def strike_notes(notes, rate, tempo, device):
     kind = device["kind"]
     frames_per_beat = 60 * rate / tempo
     tick = round(rate / 1000)
-    # Tension's clock keeps running across gaps. Its ticks are aligned
-    # 32 frames ahead of the corresponding millisecond boundary.
+    # Tension's clock runs continuously, 32 frames ahead of each tick.
     tension = kind == "tension"
+    clock = active_clock(() if tension else master_runs(device, rate, tempo))
     origin, active_until = -32 if tension else 16, 0
     if kind == "analog":
-        # Each oscillator coasts for 100 ticks after its last release tick.
         release = max(controls["release3"], controls["release4"])
         release_ticks = 1 + int(release*rate/tick)
         coast = (release_ticks + 100)*tick
@@ -216,12 +211,14 @@ def strike_notes(notes, rate, tempo, device):
 
     result = []
     for pitch, velocity, beat, duration in attack_order(notes):
-        frame = timeline_frame(beat, frames_per_beat)
-        if not tension:
-            origin += max(0, block_start(frame) - active_until)
+        frame = note_frame(beat, rate, tempo)
+        block = block_start(frame)
+        if not tension and block > active_until:
+            # Only sleeping blocks pause the instrument's tick counter.
+            origin += block - active_until - int(clock(block) - clock(active_until))
         start = align(frame)
         if tension or kind == "analog":
-            stop = max(start + 1, align(timeline_frame(beat + duration, frames_per_beat)))
+            stop = max(start + 1, align(note_frame(beat + duration, rate, tempo)))
             duration = (stop - start) / frames_per_beat
             if not tension:
                 active_until = max(active_until, block_start(stop + coast) + BLOCK)

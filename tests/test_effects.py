@@ -124,7 +124,12 @@ class EffectTests(unittest.TestCase):
             self.assertLess(np.max(np.abs(y[:start])), 1e-7)
             room = y[start:]
             peaks = np.argmax(np.abs(room[:int(.007*rate)]), axis=0)
-            np.testing.assert_allclose(peaks, np.array([294, 124])*rate/48000, atol=2)
+            # The 48 kHz source impulse falls between samples at 44.1 kHz.
+            # Its two reflections still have an exact relative delay.
+            self.assertAlmostEqual(peaks[1], 124*rate/48000, delta=1)
+            self.assertEqual(peaks[0] - peaks[1], 157 if rate == 44100 else 170)
+            left, right = room[peaks[1]]
+            self.assertAlmostEqual(left / right, .132, delta=.005)
             energy = np.cumsum((room**2).sum(axis=1))
             self.assertAlmostEqual(np.searchsorted(energy, .99*energy[-1])/rate, .389, delta=.035)
 

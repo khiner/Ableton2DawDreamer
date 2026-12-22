@@ -66,14 +66,16 @@ scatter = diffuser(.0027,.64) : diffuser(.0041,-.58) with {
 // The ten strongest paths spread with the cube root of the volume.
 early(times,signs,x) = .048*direct + .062*attenuation(.009*scale)*cloud with {
     motion = spinDepth*.000015*ma.SR*os.osc(spinHz);
-    path(t) = attenuation(t)*de.fdelay(8192,3+max(0,frames(t)+motion),x);
+    // Round each total arrival time once, including fractional predelay.
+    path(t) = attenuation(t)*de.fdelay(8192,3+max(0,frames(pre+t)-frames(pre)+motion),x);
     direct = sum(i,5,ba.take(i+1,signs)*path(ba.take(i+1,times)*.001*scale));
     // Cancel the direct term of the allpass cascade.
     cloud = direct : fi.allpass_comb(4096,int(.0049*scale*ma.SR),.56)
-                   : fi.allpass_comb(4096,int(.0063*scale*ma.SR),-.51) : +(direct*.56*.51);
+                   : fi.allpass_comb(4096,int(.0063*scale*ma.SR),-.51) : +(direct*.56*.51)
+                   : fi.lowpass(1,9000);
 };
-earlyL = early((3.548,5.564,8.247,8.831,12.779),(1,-1,-1,1,1));
-earlyR = early((0,2.291,10.619,14.99,17.291),(1,1,-1,1,1));
+earlyL = early((3.547,5.5633,8.246,8.8305,12.778),(1,-1,-1,1,1));
+earlyR = early((0,2.29,10.619,15.003,17.2905),(1,1,-1,1,1));
 // Separate stereo projections preserve different reflection levels at each ear.
 project(weights) = par(i,8,*(ba.take(i+1,weights))) :> _ : scatter;
 leftWeights = (.433,-.557,.137,.187,-1.126,-.583,.110,-.769);
@@ -95,14 +97,20 @@ leftHigh = (-1.1182,0.7712,0.9642,-0.1132,1.0291,-0.7743,-1.8084,1.9555);
 rightCut = (-0.3165,0.166,0.0387,-2.0508,-1.7198,0.0723,0.0616,-0.8679);
 rightLow = (-0.0729,-0.9755,1.5903,0.0059,1.0341,0.4457,-0.493,-0.0961);
 rightHigh = (-0.2846,-0.6385,0.5817,-0.3383,-0.038,-0.0416,1.359,0.8294);
-room(input) = channel(earlyL,.28,leftWeights,heldReadout(leftCut,leftLow,leftHigh) : feedColor),
-              channel(earlyR,.075,rightWeights,heldReadout(rightCut,rightLow,rightHigh)) with {
+// Each reflection also reaches the opposite ear.
+crossfeed = .13;
+room(input) = channel(nearL+crossfeed*nearR,.28,leftWeights,heldReadout(leftCut,leftLow,leftHigh) : feedColor),
+              channel(nearR+crossfeed*nearL,.075,rightWeights,heldReadout(rightCut,rightLow,rightHigh)) with {
+    earlyIn = input : fi.highpass(1,120) : fi.highpass(1,20) : fi.lowpass(2,18000);
+    nearL = earlyL(earlyIn);
+    nearR = earlyR(earlyIn);
     // The spacing control moves the diffuse field behind the first reflections.
     spread(i) = .034*spacing + .005*i*scale;
     injection = (.6,.6,1.2,0,.6,.6,0,1.2);
-    field = input <: par(i,8,*(ba.take(i+1,injection)) : del(spread(i))) : network;
+    field = input : fi.highpass(1,100) : fi.lowpass(1,14000)
+          <: par(i,8,*(ba.take(i+1,injection)) : del(spread(i))) : network;
     diffuse = max(.014,diffuseGain)*.196*attenuation(.007+.005*scale+.012*spacing);
-    channel(pickup,feedEngage,weights,frozen) = max(.024,earlyGain)*pickup(input) + diffuse*late with {
+    channel(pickup,feedEngage,weights,frozen) = max(.024,earlyGain)*pickup + diffuse*late with {
         // The two driven pickups transition independently to the held field.
         engage = ba.if(cut,.18,feedEngage);
         blend = freeze : si.smooth(ba.tau2pole(ba.if(freeze,engage,.35)));
@@ -110,11 +118,13 @@ room(input) = channel(earlyL,.28,leftWeights,heldReadout(leftCut,leftLow,leftHig
     };
 };
 stereo(l,r) = mid+side,mid-side with {
-    norm = sqrt(.5/(1+width*width));
+    // Account for correlated reflections when folding the room toward mono.
+    correlation = 2*crossfeed/(1+crossfeed^2);
+    norm = sqrt(.5/(1+width^2+correlation*(1-width^2)));
     mid = (l+r)*norm;
     side = width*(l-r)*norm;
 };
-band(x) = hi : fi.highpass(1,75) : fi.lowpass(1,13500) with {
+band(x) = hi with {
     lo = select2(hiCut,x,fi.highpass(2,max(20,filterHz*pow(2,-filterWidth/2)),x));
     hi = select2(loCut,lo,fi.lowpass(2,min(.45*ma.SR,filterHz*pow(2,filterWidth/2)),lo));
 };
