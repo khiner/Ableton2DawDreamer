@@ -145,7 +145,7 @@ voice(f,v,g) = output <: _,_ with {
     vibDepth = sweep(unit(p.vibratoAmount+pressure(2)),.0024,2/.0024);
     // A free-running oscillator counts whole millisecond ticks from
     // the block boundary. A fading note starts the cycle on its trigger.
-    lead = (p.vibratoFadeIn==0)*ba.sAndH(hit,tickStart(0));
+    lead = (p.vibratoFadeIn==0)*ba.sAndH(hit,tickStart);
     vibPhase = (age+(lead-1)/ma.SR)*vibRate;
     vibrato = p.useVibrato*fade(.05,100,p.vibratoDelay,p.vibratoFadeIn)
         *lfoSine(vibPhase)*(vibDepth+p.midiWheel*p.ModWheelTarget);
@@ -343,7 +343,8 @@ voice(f,v,g) = output <: _,_ with {
         p.filterCutoffFrequencyLFOMod,p.filterCutoffFrequencyEnvMod);
     res = modulate(modResonance,10,p.filterQFactor,p.filterQFactorKbdMod,
         p.filterQFactorLFOMod,p.filterQFactorEnvMod);
-    filtered = select2(p.useFilter,strings,voiceFilter(p.filterMode,p.filterFloor,cutoff,res,strings));
+    filter = voiceFilter(p.filterMode,p.filterFloor,.495*ma.SR,min(1,cutoff),res);
+    filtered = select2(p.useFilter,strings,filter(strings));
     // Live saves the master level as BodyLevel even with the body disabled.
     gain = 5*knob(p.bodyLevel)^2*max(0,1+pressure(1));
     // Driven strikes can exceed unity. Live approaches a four-unit rail.

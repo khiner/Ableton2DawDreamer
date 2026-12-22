@@ -9,9 +9,10 @@ from .analog import analog
 from .tension import tension
 from .physical import collision
 from .live_xml import SYNC_BEATS, flag, integer, number, require, value
-from .operator_envelopes import LEVEL_STAGES, OPERATOR_SYNC_BEATS, SILENT_LEVEL, stage_controls, synced_seconds
+from .operator_envelopes import OPERATOR_SYNC_BEATS, SILENT_LEVEL, stage_controls, synced_seconds
 from .operator_global import require_modern_operator
 from .operator_oscillators import operator_polyphony, parse_operator_fm
+from .runtime.parameters import DRIFT_MIN_RELEASE, LEVEL_STAGES
 from .runtime.performance import DRIFT_SOURCES
 from .sample_assets import sample_file, snap_points, warp_markers
 from . import sampler
@@ -140,6 +141,7 @@ def drift(d, tempo=120, automation=()):
     highpass = number(d, "Filter_HiPassFrequency", 9.99, 20480)
     wave = integer(d, "Oscillator1_Type", 6)
     controls = envelope(1)
+    controls["release"] = max(DRIFT_MIN_RELEASE, controls["release"])
     controls["bendRange"] = number(d, "Global_PitchBendRange", 0, 48)
     transpose = number(d, "Global_Transpose", -48, 48)
     volume = number(d, "Global_Volume", 0)
@@ -164,13 +166,19 @@ def drift(d, tempo=120, automation=()):
     if depth := number(d, "Global_DriftDepth", 0, 1):
         controls["driftDepth"] = depth
     modulation_sources = set()
+
+    def modulation(amount_path, source_path, label, source_label, limit=6):
+        amount = number(d, amount_path, -1, 1)
+        if not amount and label not in automation:
+            return False
+        source = integer(d, source_path, limit)
+        controls.update({label: amount, source_label: source})
+        modulation_sources.add(source)
+        return True
+
     for prefix, path in (("cutoff", "Filter_Mod"), ("pitch", "PitchModulation_")):
         for slot in (1, 2):
-            amount = number(d, f"{path}Amount{slot}", -1, 1)
-            if amount or f"{prefix}Mod{slot}" in automation:
-                source = integer(d, f"{path}Source{slot}", 6)
-                controls.update({f"{prefix}Mod{slot}": amount, f"{prefix}Source{slot}": source})
-                modulation_sources.add(source)
+            modulation(f"{path}Amount{slot}", f"{path}Source{slot}", f"{prefix}Mod{slot}", f"{prefix}Source{slot}")
     for slot in (1, 2, 3):
         amount = number(d, f"ModulationMatrix_Amount{slot}", -1, 1)
         if not amount and f"matrixAmount{slot}" not in automation:
@@ -188,22 +196,13 @@ def drift(d, tempo=120, automation=()):
         shaped |= target == 1
         if target in (8, 9):
             modulation_sources.add(2 if target == 8 else 1)
-    shape_mod = number(d, "Oscillator1_ShapeMod", -1, 1)
-    if shape_mod or "shapeMod" in automation:
-        shape_source = integer(d, "Oscillator1_ShapeModSource", 6)
-        controls.update(shapeMod=shape_mod, shapeSource=shape_source)
-        modulation_sources.add(shape_source)
-        shaped = True
+    shaped |= modulation("Oscillator1_ShapeMod", "Oscillator1_ShapeModSource", "shapeMod", "shapeSource")
     if shaped:
         controls.update(wave1=wave, shape=shape)
     if 2 in modulation_sources:
         lfo_rate, ratio = drift_clock(d, "Lfo", tempo)
         lfo_shape = integer(d, "Lfo_Shape", 8)
-        amount_mod = number(d, "Lfo_ModAmount", -1, 1)
-        if amount_mod or "lfoAmountMod" in automation:
-            source = integer(d, "Lfo_ModSource", 7)
-            controls.update(lfoAmountMod=amount_mod, lfoAmountSource=source)
-            modulation_sources.add(source)
+        modulation("Lfo_ModAmount", "Lfo_ModSource", "lfoAmountMod", "lfoAmountSource", 7)
         controls.update(lfoShape=lfo_shape, lfoRate=lfo_rate, lfoRatio=ratio,
                         lfoAmount=number(d, "Lfo_Amount", 0, 1),
                         lfoReset=flag(d, "Lfo_Retrigger"))

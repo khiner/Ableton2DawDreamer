@@ -527,11 +527,13 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             onset, length = start*seconds_per_beat, duration*seconds_per_beat
             frame = round(start*frames_per_beat, 8)
             lower = math.floor(frame)
-            if lower in feedback_steps and frame != lower:
-                # Keep a preceding feedback step ahead of the off-grid note
-                # when native MIDI scheduling would put both on the same frame.
-                boundary = math.nextafter((lower+1)/rate, math.inf)
-                length = max(1/rate, length - (boundary-onset))
+            # DawDreamer truncates seconds. Preserve exact frame boundaries
+            # and keep off-grid attacks after a coincident feedback step.
+            after_step = frame != lower and lower in feedback_steps
+            if after_step or (frame == lower and onset*rate < frame):
+                boundary = math.nextafter(math.ceil(frame)/rate, math.inf)
+                if after_step:
+                    length = max(1/rate, length - (boundary-onset))
                 onset = boundary
             if not processor.add_midi_note(pitch, velocity, onset, length):
                 raise ValueError(f"{track_name}: could not schedule MIDI note {pitch}")

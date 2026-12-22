@@ -3,7 +3,7 @@ import math
 from operator import itemgetter
 from typing import NamedTuple
 
-from . import timeline_frame
+from . import TIME_TICKS, timeline_frame
 from .midi import attack_order, midi_hz
 from .parameters import envelope_value
 from .physical import STRIKE_SYNTHS, SYNTHS
@@ -90,16 +90,6 @@ def release_occupancy(device, key, velocity, duration, bound, off, tempo):
     """Calculate when a flat carrier becomes available for another attack."""
     kind, c = device["kind"], device["controls"]
     lanes = device.get("automation", {})
-    if kind == "drift":
-        if lanes or c.get("polyPhaseReset"):
-            return bound / 2
-        # Release starts at the current ADS level and ends at -60 dB.
-        if duration < c["attack"]:
-            level = duration / c["attack"]
-        else:
-            decay = (duration - c["attack"]) / max(1e-9, c["decay"])
-            level = c["sustain"] + (1-c["sustain"])*.001**decay
-        return min(bound / 2, c["release"] * (1 + math.log10(max(.001, level))/3))
     gain = velocity / 127
     if kind == "operator":
         length = c["release"]
@@ -132,17 +122,37 @@ def release_occupancy(device, key, velocity, duration, bound, off, tempo):
 class DriftBanks:
     """Four oscillators share a clock that sleeps when the bank is quiet."""
 
-    def __init__(self, device, rate):
+    def __init__(self, device, rate, release):
         self.rate = rate
+        self.release = release
         self.count = device["voices"]
         controls = device["controls"]
+        self.envelope = None if device.get("automation") else controls
         self.tune = controls.get("transpose", 0) + controls.get("tune", 0)
+        # Isolated voices with moving pitch integrate phase in the DSP.
+        self.fixed = self.envelope is not None and not any(
+            controls.get(k) for k in ("pitchMod1", "pitchMod2", "driftDepth", "midiBend"))
         self.index = 0
         self.clocks = {}
         self.oscillators = {}
         self.keys = {}
 
-    def strike(self, key, begin, free, overlapping, repeat):
+    def release_time(self, duration):
+        c = self.envelope
+        if c is None:
+            return self.release
+        # A reused oscillator wakes at the -60 dB sleep threshold.
+        if duration < c["attack"]:
+            start = .001 if self.index in self.oscillators else 0
+            level = start + (1-start)*duration/c["attack"]
+        else:
+            decay = (duration - c["attack"]) / max(1e-9, c["decay"])
+            level = c["sustain"] + (1-c["sustain"])*.001**decay
+        return min(self.release, c["release"] * (1 + math.log10(max(.001, level))/3))
+
+    def strike(self, key, begin, end, slots, repeat):
+        overlapping = any(s and s[-1].free > begin for s in slots)
+        resume = overlapping or len(slots) > 1 or (self.fixed and bool(self.oscillators))
         if repeat:
             self.index = self.keys[key]
         elif overlapping:
@@ -151,14 +161,18 @@ class DriftBanks:
         bank = self.index // 4
         origin, stop = self.clocks.get(bank, (begin, begin))
         origin += max(0, begin-stop)
-        self.clocks[bank] = origin, max(stop, free)
+        # Live's -60 dB crossing is about 43 ppm later than the nominal
+        # release. The bank stops on a half-frame, even between notes.
+        release = self.release_time((end-begin)/self.rate)
+        sleep = end + math.ceil(2 * self.rate * release * 1.000043) / 2
+        self.clocks[bank] = origin, max(stop, sleep)
         # Unused voices run at A4. Recycled voices retain their last pitch
         # until the next strike, including the releases of their neighbours.
         time = (begin-origin) / self.rate
         last, phase, hz = self.oscillators.get(self.index, (0, 0, 440))
         phase = (phase + (time-last)*hz) % 1
         self.oscillators[self.index] = time, phase, midi_hz(key+self.tune)
-        return phase
+        return math.ceil(sleep), phase if resume and not repeat else -1
 
 
 def allocate(device, notes, tempo, rate, release):
@@ -171,13 +185,21 @@ def allocate(device, notes, tempo, rate, release):
     operator = kind == "operator"
     explicit = operator or (kind in FIXED_VOICES and len(notes) > device["voices"])
     analog = kind == "analog"
-    banks = DriftBanks(device, rate) if kind == "drift" and not device["controls"].get("polyPhaseReset") else None
     retrigger = device.get("retrigger", True)
+    banks = None
+    ordered = attack_order(notes)
+    if kind == "drift":
+        release /= 2  # The render tail allows twice the envelope release.
+        if not device["controls"].get("polyPhaseReset"):
+            banks = DriftBanks(device, rate, release)
+            # Live rounds onset and duration independently before adding them.
+            ordered = ((k, v, round(s*TIME_TICKS), round(d*TIME_TICKS)) for k, v, s, d in ordered)
+            scale /= TIME_TICKS
 
     def frame(beat):
-        return timeline_frame(beat, scale) if operator else round(beat * scale)
+        return timeline_frame(beat, scale) if operator or banks else round(beat * scale)
 
-    for key, velocity, begin, end in timed_notes(attack_order(notes), frame):
+    for key, velocity, begin, end in timed_notes(ordered, frame):
         # Analog retains each key's oscillator phase even after it falls silent.
         same = next((s for s in reversed(slots)
                      if s[-1].pitch == key and (analog or s[-1].free > begin)), None)
@@ -199,15 +221,12 @@ def allocate(device, notes, tempo, rate, release):
         delayed = previous is not None and previous.free > begin and not immediate
         if immediate and previous and previous.start + 1 < begin <= previous.end:
             slot[-1] = previous._replace(end=begin-1)  # Leave a low gate before the next attack.
-        tail = release_occupancy(device, key, velocity, (end - begin) / rate, release, end / scale, tempo)
-        free = end + round(rate*tail)
-        phase = -1
         if banks:
-            overlapping = any(s and s[-1].free > begin for s in slots)
-            initial = banks.strike(key, begin, free, overlapping, repeat_key)
-            if not repeat_key and (overlapping or len(slots) > 1):
-                explicit = True
-                phase = initial
+            free, phase = banks.strike(key, begin, end, slots, repeat_key)
+            explicit |= phase >= 0
+        else:
+            tail = release_occupancy(device, key, velocity, (end-begin)/rate, release, end/scale, tempo)
+            free, phase = end + round(rate*tail), -1
         slot.append(Trigger(key, velocity, begin, end, delayed, free,
                             keep_phase=analog and previous is not None and not delayed, initial_phase=phase))
     return slots if explicit else []

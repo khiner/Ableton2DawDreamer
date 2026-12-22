@@ -323,6 +323,8 @@ def utility_gain(x):
     return UTILITY_KNEE*(2*x)**UTILITY_POWER if x < .5 else 10**(35*(x-1)/20)
 
 
+DRIFT_MIN_RELEASE = .01
+
 # Drift oscillator gain has a linear foot below 10% and quadratic travel above it.
 DRIFT_KNEE = .008
 DRIFT_MAX = 10**(6/20)
@@ -350,7 +352,7 @@ def _power(low, high, exponent):
 SAMPLED_KNOBS = {
     ("redux", "hz"): _power(20, 40000, .3),
     ("drift", "attack"): _power(0, 60, .2),
-    ("drift", "release"): _power(.01, 60, .2),
+    ("drift", "release"): _power(DRIFT_MIN_RELEASE, 60, .2),
 }
 
 _XML_TAG = {"redux": "Redux2", "drift": "Drift"}

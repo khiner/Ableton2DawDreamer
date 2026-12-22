@@ -21,9 +21,18 @@ from tests import FIXTURES
 from tests.live_set_xml import envelope, field, rack, read, saved_device, set_value, signal_set
 from tests.test_device_routing import MovedProjectTest
 from tests.test_conversion import write_live_set
-from tests.test_render import render_audio, render_cli
+from tests.test_render import note_phases, render_audio, render_cli
 
 SET = FIXTURES / "devices/Nested Racks.als"
+
+
+def analog_song(notes, **settings):
+    song = parse(SET)
+    track = song["tracks"][0]
+    patch = track["instrument"]["chains"][0]["instrument"]
+    patch.update(settings)
+    track.update(instrument=patch, notes=notes)
+    return song
 
 
 def isolated_analog(**settings):
@@ -167,15 +176,13 @@ class Racks(unittest.TestCase):
             np.testing.assert_allclose(phases, expected, atol=.05)
 
     def test_analog_idle_voices_resume_after_eight_attacks(self):
-        song = parse(SET)
-        track = song["tracks"][0]
-        track["instrument"] = track["instrument"]["chains"][0]["instrument"]
-        track["notes"] = [(36 + 2*(i % 3), 86, .25 + 1.24*i, .61) for i in range(12)]
+        hits = [(36 + 2*(i % 3), 86, .25 + 1.24*i, .61) for i in range(12)]
+        song = analog_song(hits)
         for rate in (44100, 48000):
             x = render_audio(song, rate, frames=8*rate)[:, 0]
             # Live keeps all four attacks per key at the same level. At 48 kHz
             # each C2 advances 57 degrees, including the silent part of its cycle.
-            notes = np.stack([x[round(t*rate/2) + np.arange(rate//5)] for _, _, t, _ in track["notes"]])
+            notes = np.stack([x[round(t*rate/2) + np.arange(rate//5)] for _, _, t, _ in hits])
             levels = notes.std(axis=1).reshape(4, 3)
             self.assertGreater(levels.min(), .001)
             np.testing.assert_allclose(levels / levels[0], 1, atol=.05)
@@ -184,21 +191,70 @@ class Racks(unittest.TestCase):
                 np.testing.assert_allclose(np.angle(c[1:]/c[:-1], deg=True), 57, atol=4)
 
     def test_analog_tick_clock_pauses_between_notes(self):
-        song = parse(SET)
-        track = song["tracks"][0]
-        instrument = track["instrument"]["chains"][0]["instrument"]
-        instrument["controls"].update(wave1=0, filterOn1=0)
-        starts = .125 + .783*np.arange(6)
-        track.update(instrument=instrument, notes=[(60, 100, 2*t, .31) for t in starts])
+        notes = [(60, 100, .25 + 1.566*i, .31) for i in range(6)]
+        song = analog_song(notes)
+        song["tracks"][0]["instrument"]["controls"].update(wave1=0, filterOn1=0)
         # Live's 44- and 48-frame clocks skip different numbers of idle blocks.
         for rate, expected in [(44100, [-38, 109, -45, -71, -132, 74]),
                                (48000, [-60, 59, -89, -2, -149, -62])]:
             x = render_audio(song, rate, frames=5*rate)[:, 0]
-            for t, target in zip(starts, expected):
-                i = round((t+.025)*rate) + np.arange(round(.07*rate))
-                carrier = np.exp(-2j*np.pi*261.625565*(i/rate-t))
-                phase = np.angle(x[i] @ (np.hanning(len(i))*carrier), deg=True)
-                self.assertAlmostEqual(phase, target, delta=3)
+            np.testing.assert_allclose(note_phases(x, rate, notes, .025, .07), expected, atol=3, rtol=0)
+
+    def test_analog_retunes_sleeping_voices(self):
+        keys = [38, 51, 64, 44, 57, 70, 50, 63]
+        notes = [(key, 100, .25 + .828*i, .168) for i, key in enumerate(keys)]
+        song = analog_song(notes, voices=2)
+        # Live 12.4.17 fundamental phases 25–75 ms into each attack.
+        # Each voice sleeps between keys. The second oscillator stays on saw.
+        for wave, rate, expected in [
+            (0, 44100, [-55, -47, -32, 125, -169, 30, 64, 103]),
+            (0, 48000, [-63, -58, -39, 77, 120, 4, -42, -5]),
+            (2, 44100, [17, 20, -134, 147, 69, 112, 144, 128]),
+            (2, 48000, [11, 12, -107, 114, 45, 157, 143, 65]),
+        ]:
+            song["tracks"][0]["instrument"]["controls"]["wave1"] = wave
+            x = render_audio(song, rate, frames=4*rate)[:, 0]
+            np.testing.assert_allclose(note_phases(x, rate, notes, .025, .05), expected, atol=2, rtol=0)
+
+    def test_analog_subsample_pulse_keeps_pitch(self):
+        tree = isolated_analog(OscillatorWaveShape=2, OscillatorPulseWidth=0, FilterToggle=False)
+        for rate, stereo, _ in render_tree(tree, (108, 100, .25, 1.5), seconds=1):
+            x = stereo[rate//4:3*rate//4, 0]
+            spectrum = np.fft.rfft((x-x.mean())*np.hanning(len(x)))
+            self.assertAlmostEqual(2*abs(spectrum).argmax(), 4186, delta=5)
+
+    def test_analog_native_and_reused_voice_start_on_same_frame(self):
+        # Both snapped attacks (14396 and 15664) round just below the
+        # frame boundary when converted to seconds and back.
+        for rate in (44100, 48000):
+            song = analog_song([(64, 107, .653, 1)], voices=1)
+            native = render_audio(song, rate, frames=rate//2)
+            # A later note forces the explicit, frame-based voice scheduler.
+            song["tracks"][0]["notes"].append((67, 107, 2.653, 1))
+            explicit = render_audio(song, rate, frames=rate//2)
+            np.testing.assert_allclose(native, explicit, atol=.001)
+
+    def test_analog_narrow_pulse_edges(self):
+        tree = isolated_analog(OscillatorWaveShape=2, OscillatorPulseWidth=.05, FilterToggle=False)
+        # Live 12.4.17, 25–75 ms after note-on. Phase tracks the initial
+        # period ramp and the eighth harmonic resolves the two-frame pulse.
+        for rate, stereo, _ in render_tree(tree, (96, 100, .25, 1), seconds=1):
+            i = round(.15*rate) + np.arange(round(.05*rate))
+            carrier = np.exp(-2j*np.pi*2093*(i/rate-.125))
+            x = stereo[i, 0]*np.hanning(len(i))
+            phase, ratio = {44100: (-72.69, .355), 48000: (173.21, .401)}[rate]
+            self.assertAlmostEqual(np.angle(x @ carrier, deg=True), phase, delta=1)
+            self.assertAlmostEqual(abs(x @ carrier**8)/abs(x @ carrier), ratio, delta=.005)
+
+    def test_analog_pulse_dc_decay(self):
+        tree = isolated_analog(OscillatorWaveShape=2, OscillatorPulseWidth=.5, FilterToggle=False)
+        for rate, stereo, _ in render_tree(tree, (68, 100, .25, 10), seconds=5):
+            window = np.hanning(rate//4)
+            early = stereo[rate//4:rate//2, 0]
+            late = stereo[4*rate:4*rate+len(window), 0]
+            offset, decay = {44100: (.138, 2.325), 48000: (.435, 2.506)}[rate]
+            self.assertAlmostEqual(np.average(early, weights=window)/np.sqrt(np.mean(early**2)), offset, delta=.005)
+            self.assertAlmostEqual((early @ window)/(late @ window), decay, delta=.06)
 
     def test_analog_steep_bandpass(self):
         tree = isolated_analog(FilterType=3, FilterQFactor=.6, FilterCutoffFrequency=.5,

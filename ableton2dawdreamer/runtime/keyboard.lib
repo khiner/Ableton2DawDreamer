@@ -6,7 +6,7 @@ semitones(f) = 12*log(max(1,f)/440)/log(2);
 
 // Both keyboards count complete millisecond ticks within a 512-frame block.
 tickFrames = int(ma.SR/1000);
-tickStart(offset) = int(max(0,ba.time%512-offset)/tickFrames)*tickFrames;
+tickStart = int((ba.time%512)/tickFrames)*tickFrames;
 vibratoError(draw) = 1+.1*p.vibratoError*draw;
 unisonDelay(i) = de.delay(16384,int(p.delay*i*ma.SR));
 
@@ -29,10 +29,10 @@ formants(cutoff,res,steep,x) = band(f1,g1)+band(f2,g2)+band(f3,g3) with {
     q = 15+15*steep;
     band(f,g) = g*sqrt(44100/(ma.PI*q*f))*fi.svf.bp(f*pow(4,unit(cutoff)-.5),q,x);
 };
-voiceFilter(mode,minHz) = response(int(mode/2),mode%2,minHz);
-response(4,steep,minHz,cutoff,res,x) = formants(cutoff,res,steep,x);
-response(mode,steep,minHz,cutoff,res,x) = x : seq(j,1+steep,section(mode,hz,quality)) with {
-    hz = max(minHz,min(.495*ma.SR,30*pow(22000/30,min(1,cutoff))));
+voiceFilter(mode,minHz,maxHz) = response(int(mode/2),mode%2,minHz,maxHz);
+response(4,steep,minHz,maxHz,cutoff,res,x) = formants(cutoff,res,steep,x);
+response(mode,steep,minHz,maxHz,cutoff,res,x) = x : seq(j,1+steep,section(mode,hz,quality)) with {
+    hz = max(minHz,min(maxHz,30*pow(22000/30,cutoff)));
     q = .1*pow(1200,unit(res));
     // Only the low- and high-pass filters split Q between stages.
     quality = select2(steep*((mode==0)|(mode==3)),q,sqrt(q));

@@ -23,7 +23,7 @@ ampEnvelope(gateSignal,resetPhase) = advance ~ (_,_) with {
         fading = resetPhase & (gateSignal>0) & (held==0) & ringing;
         down = (gateSignal>0) & (fading==0);
         rising = down>held;
-        start = ba.sAndH(rising,last*ringing);
+        start = ba.sAndH(rising,last*(resetPhase==0));
         frames = max(1,ba.sAndH(rising,attack)*ma.SR);
         elapsed = down : +~(*(down));
         ramp = start + (1-start)*min(1,elapsed/frames);
@@ -32,7 +32,7 @@ ampEnvelope(gateSignal,resetPhase) = advance ~ (_,_) with {
         // Integrate the change directly. Rounding a pole near one shifts
         // the frame at which a free-running oscillator goes to sleep.
         delta = (target-last)/max(1,.5+tau*ma.SR);
-        level = select2(down & (elapsed-1<frames),last+delta,ramp);
+        level = select2(down & (elapsed-1<frames),last+delta*(ringing|down|resetPhase),ramp);
     };
 };
 
@@ -208,7 +208,8 @@ tone(freq,gain,gateSignal,resetPhase,initialPhase,gate,env) = voice*active,activ
     baseHighpass = nentry("highpass",10,9.99,20480,0.01);
     highpass = min(0.48*ma.SR, max(10,max(20.7,baseHighpass)*pow(2,10*centeredMatrix(7))));
     highpassQ = 1.41+0.062*min(1,max(0,(highpass-20.7)/40));
-    filterVoice = compensate : lowPass : fi.svf.hp(highpass,highpassQ) : fi.low_shelf1(0.22,176);
+    // Keep a sleeping oscillator's last sample out of the filter.
+    filterVoice = *(active) : compensate : lowPass : fi.svf.hp(highpass,highpassQ) : fi.low_shelf1(0.22,176);
     bypass1 = checkbox("bypass1");
     bypass2 = checkbox("bypass2");
     bypassNoise = checkbox("bypassNoise");
@@ -230,8 +231,7 @@ effect = _,! <: _,_;
 // Each stacked layer has independent oscillator, filter, and envelope state.
 voiceDepth = nentry("voiceDepth",0,0,1,0.0001);
 stackPhaseReset = checkbox("stackPhaseReset");
-sumVoice(f,v,g) = driftVoice(f,v,g,stackPhaseReset,-1) : _,!;
-pitched(f,v,g,semitones) = sumVoice(f*pow(2,semitones/12),v,g);
+pitched(f,v,g,semitones) = driftVoice(f*pow(2,semitones/12),v,g,stackPhaseReset,-1) : _,!;
 monoPhaseReset = checkbox("monoPhaseReset");
 monoLayer(f,v,g) = driftVoice(f,v,g,monoPhaseReset,-1) : _,!;
 monoStack(f,v,g) = (1+0.66*voiceDepth)*(

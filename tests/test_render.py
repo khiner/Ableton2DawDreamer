@@ -29,6 +29,18 @@ def render_audio(song, rate, *, dtype="float64", **options):
         return sf.read(output, dtype=dtype)[0]
 
 
+def note_phases(audio, rate, notes, start, length):
+    """Fundamental phase in degrees relative to note-on at 120 BPM."""
+    window = np.hanning(round(length*rate))
+    phases = []
+    for key, _, beat, _ in notes:
+        i = round((beat/2+start)*rate) + np.arange(len(window))
+        hz = 440*2**((key-69)/12)
+        carrier = np.exp(-2j*np.pi*hz*(i/rate-beat/2))
+        phases.append(np.angle(audio[i] @ (window*carrier), deg=True))
+    return phases
+
+
 def render_cli(project, output, rate, *options, cwd=None):
     subprocess.run(
         [sys.executable, project / "render.py", output, "--rate", str(rate), *options],
