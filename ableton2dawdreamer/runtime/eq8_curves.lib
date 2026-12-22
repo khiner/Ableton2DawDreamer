@@ -14,7 +14,9 @@ bankBand(section,mode,bank,i) = stage(mode) with {
         (type) => section(type,g,f,bandDamping);
     };
     cut(type) = butter.cascade(section(type,0),8,f,steepScale(q));
-    bandDamping = ba.if((mode==2)|(mode==5),shelfQ(q),q);
+    // Live's Adaptive Q pivots at +/-6 dB of scaled bell gain.
+    bellQ = q * pow(1.12, checkbox("adaptive_q") * (abs(g) - 6));
+    bandDamping = ba.if((mode==2)|(mode==5),shelfQ(q),ba.if(mode==3,bellQ,q));
     f = bandHz(bank,i);
     q = bandQ(bank,i);
     g = bandGain(bank,i);

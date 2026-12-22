@@ -89,7 +89,7 @@ Use steps, straight lines or curves. Envelopes can follow the clip loop or run o
 The converter follows Track Activator switches and straight or curved envelopes for mixer level, stereo and split pan, and pre- and post-fader sends. All listed audio effects support device On/Off and parameter automation. Switches and menus change in steps.
 
 - **Crossfader** supports all seven curves, position automation and A/B assignment changes on tracks, groups and returns. Post-fader sends follow the crossfader. Pre-fader sends bypass it.
-- **EQ Eight** supports band On/Off, type, frequency, gain and Q in the active channel banks, plus Scale and output gain. Turn off Adaptive Q when automating band gain.
+- **EQ Eight** supports band On/Off, type, frequency, gain and Q in the active channel banks, plus Scale and output gain. Adaptive Q follows the scaled gain of each bell band. Shelves keep their usual Q curve.
 - **Auto Filter** supports cutoff, resonance, drive, envelope and LFO controls. **Reverb** supports decay, pre-delay, room size and modulation. **Delay** supports free time, synced divisions and offsets.
 - All ten built-in instruments support parameter automation. For example, **Operator** can automate oscillator levels, tuning, feedback, envelope stages, filter controls, free LFO rate and Spread.
 - All eight MIDI effects support Arrangement automation. **Velocity** reads release controls at note-off. **Note Length** and **Arpeggiator** update gates while notes sound.

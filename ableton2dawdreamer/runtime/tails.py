@@ -155,6 +155,8 @@ def _eq_bank_frames(c, rate, bank, lanes):
             return _butterworth_frames(rate, hz, 8, _eq_damping(q, _STEEP_Q))
         if mode in (2, 5):
             q = _eq_damping(q, _SHELF_Q)
+        elif mode == 3 and c.get("adaptive_q"):
+            q *= 1.12 ** (abs(db * scale) - 6)
         return _svf_frames(rate, hz, q, mode, db * scale)
 
     frames = 0

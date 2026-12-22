@@ -39,7 +39,10 @@ class MidiRouting:
             if key not in self.tracks:
                 raise ValueError(f"missing MIDI source {key}")
             track = self.tracks[key]
-            notes, lanes = track["notes"], track.get("midi_controllers", {})
+            # Live plays a zero-length note for one sample. Resolve it at the replay
+            # rate before MIDI effects and routed taps, not when exporting beats.
+            notes = [(*n[:3], tempo / (60 * rate), *n[4:]) if n[3] == 0 else n for n in track["notes"]]
+            lanes = track.get("midi_controllers", {})
             if sources := track.get("midi_inputs"):
                 # Solo follows MIDI To, but a separate MIDI From listener stays silent.
                 if self.solo and key not in self.solo:

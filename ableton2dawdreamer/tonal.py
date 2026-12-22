@@ -73,10 +73,9 @@ def eq8(dev, tempo, *, automation=()):
         settings[keys["hz"]] = number(dev, path + "Freq", 10, 22000)
         settings[keys["q"]] = number(dev, path + "Q", 0.1, 18)
         if mode in (2, 3, 5) or keys["mode"] in automation:
-            gain = number(dev, path + "Gain", -15, 15)
-            settings[keys["db"]] = gain
-            if gain or keys["db"] in automation:
-                _off(dev, "AdaptiveQ")
+            settings[keys["db"]] = number(dev, path + "Gain", -15, 15)
+            if (mode == 3 or keys["mode"] in automation) and flag(dev, "AdaptiveQ"):
+                settings["adaptive_q"] = 1
     return dict(kind="eq8_os" if oversampled else "eq8", controls=settings)
 
 

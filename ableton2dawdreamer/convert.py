@@ -150,10 +150,12 @@ def clip_events(clip, groove, loop_start, scale, seed):
         duration = float(note.attrib["Duration"])
         if not (0 <= pitch <= 127 and 1 <= velocity <= 127 and 0 <= release_velocity <= 127
                 and 0 <= probability <= 1 and -127 <= deviation <= 127
-                and math.isfinite(beat) and 0 < duration < math.inf):
+                and math.isfinite(beat) and 0 <= duration < math.inf):
             raise ValueError(f"invalid MIDI event on pitch {pitch}")
         if groove:
-            beat, duration, velocity = groove.apply(pitch, beat, duration, velocity, seed, loop_start)
+            beat, gate, velocity = groove.apply(pitch, beat, duration, velocity, seed, loop_start)
+            if duration:
+                duration = gate
         extra = (release_velocity,) if release_velocity != 64 or scale is not None else ()
         if scale is not None:
             extra += (scale,)

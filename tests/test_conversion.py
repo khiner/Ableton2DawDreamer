@@ -9,6 +9,7 @@ from xml.etree import ElementTree as ET
 
 from ableton2dawdreamer.live_xml import ArrangementClip
 from ableton2dawdreamer.convert import ConversionError, add_controller_lanes, clip_notes, convert, midi_targets, parse
+from ableton2dawdreamer.runtime.routing import MidiRouting
 from ableton2dawdreamer.grooves import groove_pool
 from tests import FIXTURES
 from tests.live_set_xml import clip_envelope, field, read as read_live_set, set_value
@@ -108,6 +109,24 @@ class ArrangementTests(unittest.TestCase):
         self.assertAlmostEqual(notes(50)[0][2] - 1.25, (hits[0][2] - 1.25) / 4)
         b.set("Time", ".36")
         self.assertEqual(len(notes(0)), 4)
+
+    def test_zero_gate_keeps_the_attack_for_one_replay_sample(self):
+        _, clip = example_midi()
+        first = clip.find('.//MidiNoteEvent')
+        first.set('Duration', '0')
+        notes = clip_notes(ArrangementClip(clip))
+        self.assertEqual(notes, [(69, 100, 1, 0), (69, 60, 3, .5)])
+        track = dict(id='lead', notes=notes)
+        for rate in (44100, 48000):
+            routing = MidiRouting([track], 120, 5, rate)
+            events, _ = routing.tap(dict(track='lead', tap='PreFxOut'))
+            self.assertAlmostEqual(events[0][3] * rate / 2, 1)
+            self.assertEqual(events[1], notes[1])
+        self.assertEqual(notes[0][3], 0)
+        for invalid in ('-0.1', 'nan', 'inf'):
+            first.set('Duration', invalid)
+            with self.assertRaisesRegex(ValueError, 'invalid MIDI event'):
+                clip_notes(ArrangementClip(clip))
 
     def test_pickup_trim_and_loop_releases(self):
         _, clip = example_midi()
