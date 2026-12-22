@@ -4,7 +4,7 @@ from graphlib import CycleError, TopologicalSorter
 from typing import NamedTuple
 
 from . import racks
-from .midi import UnboundedNoteEcho, post_fx, retrigger
+from .midi import UnboundedNoteEcho, attack_order, post_fx, retrigger
 from .parameters import envelope_value
 from .performance import controller_points
 
@@ -48,7 +48,7 @@ class MidiRouting:
                         self.solo.add(key)
                         sources = selected
                 parts, controls = zip((notes, lanes), *(self.tap(s) for s in sources))
-                notes = sorted((n for part in parts for n in part), key=lambda n: n[2])
+                notes = attack_order(n for part in parts for n in part)
                 if sum(bool(part) for part in parts) > 1:
                     notes = retrigger(notes)
                 lanes = merge_controllers(controls, rate, tempo)

@@ -9,6 +9,7 @@ import numpy as np
 
 from . import eq8_source, physical
 from .automation import control_values
+from .midi import midi_hz
 from .parameters import DELAY_SIXTEENTHS, DYNAMICS
 
 
@@ -233,7 +234,7 @@ def _resonators_tail(values, rate, tuning):
         return 0.0
     minimum = 69 + 12 * math.log2(rate / (16384 * 440))
     key = min(109, max(minimum, min(pitches)))
-    hz = 440 * 2 ** ((key - 69) / 12)
+    hz = midi_hz(key)
     decay = max(values("decay", 50)) / 100
     t60 = max(3.6 if constant else 2.77 * math.sqrt(233.0819 / hz)
               for constant in values("constant")) * decay**2 * (1 + 1.17 * math.exp(-decay / .093))

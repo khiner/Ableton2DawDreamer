@@ -1,7 +1,8 @@
 """Build Faust voices and estimate decay times for Live's physical instruments."""
 import math
 
-from . import noise_stream, patch_source
+from . import noise_stream, patch_source, timeline_frame
+from .midi import attack_order, midi_hz
 from .parameters import knob
 from .performance import HOST_CONTROLS
 
@@ -134,8 +135,7 @@ def tension_release(c, lanes):
     ratio = 0 if "stringDecayRatio" in lanes else c["stringDecayRatio"]
     # Bound the slowest pitch-scaled loss. Rounding the release ratio
     # down a step also covers float32 values just below a knob detent.
-    middle_c = 440 * 2**(-9/12)
-    scale = (.47*48000/middle_c)**.1
+    scale = (.47*48000/midi_hz(60))**.1
     rate = TENSION_LOSS / scale * 1000**(knob(ratio) - 1/127 - knob(decay))
     return min(TENSION_RELEASE_LIMIT, 18/rate) if ratio else TENSION_RELEASE_LIMIT
 
@@ -210,21 +210,18 @@ def strike_notes(notes, rate, tempo, device):
         release_ticks = 1 + int(release*rate/tick)
         coast = (release_ticks + 100)*tick
 
-    def frame_at(beat):
-        return math.ceil(round(beat * frames_per_beat, 8))
-
     def align(frame):
         snapped = frame - (frame - origin) % tick
         return snapped + tick if snapped < block_start(frame) else snapped
 
     result = []
-    for pitch, velocity, beat, duration in sorted(notes, key=lambda n: n[2]):
-        frame = frame_at(beat)
+    for pitch, velocity, beat, duration in attack_order(notes):
+        frame = timeline_frame(beat, frames_per_beat)
         if not tension:
             origin += max(0, block_start(frame) - active_until)
         start = align(frame)
         if tension or kind == "analog":
-            stop = max(start + 1, align(frame_at(beat + duration)))
+            stop = max(start + 1, align(timeline_frame(beat + duration, frames_per_beat)))
             duration = (stop - start) / frames_per_beat
             if not tension:
                 active_until = max(active_until, block_start(stop + coast) + BLOCK)

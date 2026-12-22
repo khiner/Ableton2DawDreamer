@@ -66,8 +66,8 @@ class DeviceTests(unittest.TestCase):
 
     def piano(self, **settings):
         knobs = dict.fromkeys(ELECTRIC_KNOBS, .5)
-        knobs.update(On=True, MalletNoiseAmount=0, DamperAmount=0, KeyboardTranspose=12, PickupModel=0, **settings)
-        self.devices[:] = [saved_device("LoungeLizard", knobs, manual=True)]
+        knobs.update(On=True, MalletNoiseAmount=0, DamperAmount=0, KeyboardTranspose=12, PickupModel=0)
+        self.devices[:] = [saved_device("LoungeLizard", knobs | settings, manual=True)]
         return self.devices[0]
 
     def test_electric_volume_automation_and_bend(self):
@@ -104,6 +104,34 @@ class DeviceTests(unittest.TestCase):
             # Live's second partial trails twice the fundamental's phase by about 122 degrees.
             self.assertAlmostEqual(np.angle(second[1]/second[0], deg=True), 0, delta=2)
             self.assertAlmostEqual(np.angle(second[0]/first[0]**2, deg=True), -122, delta=20)
+
+    def hammer_sweep(self, velocities, **settings):
+        notes = [(60, v, .25 + 2*i, 1.5) for i, v in enumerate(velocities)]
+        song = self.piano_song(notes, Volume=.45, ForkTineVolume=0, **settings)
+        song["tracks"][0]["level"] = .27
+        return song
+
+    def test_electric_hammer_response(self):
+        song = self.hammer_sweep([35, 56, 70, 84, 90, 101, 115, 127])
+        controls = song["tracks"][0]["instrument"]["controls"]
+        # Live velocity sweep level and final strike's second harmonic phase.
+        for rate, soft, firm in ((44100, -86, 133), (48000, -113, 107)):
+            t, bins = middle_c_bins(rate, .235, .555)
+            for stiffness, phase, level in ((.25, soft, -57.96), (.58, firm, -37.38)):
+                controls["malletStiffness"] = stiffness
+                x = render_audio(song, rate, frames=9*rate)[:, 0]
+                self.assertAlmostEqual(20*np.log10(x.std()), level, delta=1.5)
+                harmonic = bins[1] @ x[t+round(7.125*rate)]
+                self.assertAlmostEqual(np.angle(harmonic, deg=True), phase, delta=8)
+
+    def test_electric_soft_strikes(self):
+        # Low drive and an off-center pickup isolate the hammer's velocity response.
+        song = self.hammer_sweep([20, 60, 90, 127], ForkToneBarVolume=.125,
+                                 PickupModel=1, PickupAmpIn=.125, PickupSymmetry=.625)
+        for rate in (44100, 48000):
+            strikes = render_audio(song, rate, frames=4*rate)[:, 0].reshape(4, rate)
+            sustain = strikes[:, round(.21*rate):round(.65*rate)]
+            np.testing.assert_allclose(20*np.log10(sustain.std(axis=1)), [-71.5, -65, -60.45, -55.1], atol=.5)
 
     def test_electric_bass_at_full_pickup_offset(self):
         song = self.piano_song([(36, 90, .25, 1.5)], ForkTineVolume=0, PickupSymmetry=1)

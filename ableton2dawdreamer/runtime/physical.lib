@@ -5,6 +5,9 @@ steps(x) = min(128*x,1+126*x);
 knob(x) = steps(x)/127;
 elapsed(reset) = ((+(1)*(1-reset)) ~ _) / ma.SR;
 ratio(st) = pow(2,st/12);
+// MIDI input is in equal temperament, before applying the instrument tuning.
+midiC = 261.625565;
+keyFromC(f) = 12*log(max(1,f)/midiC)/log(2);
 middleC = 261.62;
 frequency(st) = middleC*octaveRatio(st/12);
 // The measured pitch curve repeats each octave. Interpolate from C to C

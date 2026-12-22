@@ -8,7 +8,7 @@ import math
 import numpy as np
 import soundfile as sf
 
-from . import TIME_TICKS
+from . import TIME_TICKS, timeline_frame
 from .instruments import piecewise
 from .automation import sample_lane, send_db, smooth_lane, split_loops
 
@@ -728,11 +728,6 @@ def fade(length, shape, *, outgoing=False):
         bend = progress * (1-progress)
         gains += slope * bend**2 * (3 + 4*bend)
     return np.interp(np.arange(length), positions, gains)
-
-
-def timeline_frame(beat, frames_per_beat):
-    # A clip boundary takes effect at the first sample on or after its beat.
-    return math.ceil(round(beat * frames_per_beat, 8))
 
 
 def apply_fades(audio, clip, entry, frames_per_beat):

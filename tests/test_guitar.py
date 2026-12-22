@@ -102,6 +102,16 @@ class GuitarTests(unittest.TestCase):
                 onset = np.flatnonzero(abs(window) > 1e-7)
                 self.assertAlmostEqual(onset[0], 100, delta=2)
 
+    def test_repeated_plucks_retain_string_motion(self):
+        notes = [[60, 90, .25 + 1.25*i, .6] for i in range(4)]
+        # Live's fourth strike reinforces the remaining vibration at 44.1 kHz.
+        for rate, change in ((44100, .76), (48000, -.14)):
+            x = strings(rate, notes, 5, StringDecay=.839445, StringDamping=.831194,
+                        GeoExcitatorPosition=.748111, ExcitatorVelocity=.420969)[:, 0]
+            first = x[round(.15*rate):round(.35*rate)]
+            fourth = x[round(2.025*rate):round(2.225*rate)]
+            self.assertAlmostEqual(20*np.log10(fourth.std()/first.std()), change, delta=.1)
+
     def test_pitch_dependent_damping_and_unison(self):
         for rate in RATES:
             note = partial(string_note, rate, end=3, StringDecay=.75, KeyboardUnison=0)

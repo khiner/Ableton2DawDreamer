@@ -258,8 +258,10 @@ voice(f,v,g) = output <: _,_ with {
     // Each contact launches the same velocity change in both directions.
     junction(contact,left,right) = load+right,load+left,load with { load = contact(left,right); };
 
-    // Mute old delay-line contents until this note reaches the tap.
-    delay(d) = de.delay(8192,n) : *(age*ma.SR>=n)
+    // A repeated strike adds energy to the ringing string. Only a change
+    // of key invalidates waves still travelling along the previous string.
+    stringAge = elapsed(key!=key');
+    delay(d) = de.delay(8192,n) : *(stringAge*ma.SR>=n)
         with { n = min(8192,max(0,int(d))); };
     // Unison keeps the first string at the played pitch.
     waveguide(i) = step ~ (front,back) : !,!,_ : *(.92) with {

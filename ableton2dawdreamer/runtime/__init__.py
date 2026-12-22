@@ -13,6 +13,11 @@ ROOT = Path(__file__).resolve().parent
 TIME_TICKS = 3_843_840
 
 
+def timeline_frame(beat, frames_per_beat):
+    # A boundary takes effect at the first sample on or after its beat.
+    return math.ceil(round(beat * frames_per_beat, 8))
+
+
 def noise_stream(name):
     """Stable per-processor seed exactly representable in a Faust float."""
     return crc32(name.encode()) & 0x7fffff

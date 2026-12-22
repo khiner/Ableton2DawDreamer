@@ -3,6 +3,7 @@
 import argparse
 import math
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from typing import NamedTuple
 from zlib import crc32
@@ -12,7 +13,7 @@ import numpy as np
 import soundfile as sf
 
 from . import (ROOT, audio_clips, cabinet, dsp_file, eq8_source, impulse, instruments, macros, midi_sidechain, modulators,
-               noise_stream, operator_oversample, performance, physical, racks, sampler, sfizz, voice_schedule)
+               noise_stream, operator_oversample, performance, physical, racks, sampler, sfizz, timeline_frame, voice_schedule)
 from . import mix_stems as stem_export
 from .parameters import EXTERNAL_BYPASS
 from .automation import (
@@ -67,7 +68,7 @@ def activity_starts(schedules, plan, frames_per_beat):
                     ranges[key].extend(ranges[source["id"]])
         starts, stop = [], -1
         for start, end in sorted(ranges[key]):
-            begin, finish = (audio_clips.timeline_frame(beat, frames_per_beat) for beat in (start, end))
+            begin, finish = (timeline_frame(beat, frames_per_beat) for beat in (start, end))
             if finish <= begin:
                 continue
             if begin > stop:
@@ -156,9 +157,9 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
     effect_factory = partial(make_effect, rate=rate, tempo=tempo)
     seconds_per_beat = 60 / tempo
     per_beat = 60 * rate / tempo
-    offset = audio_clips.timeline_frame(start_beat, per_beat)
+    offset = timeline_frame(start_beat, per_beat)
     if end_beat is not None:
-        frames = audio_clips.timeline_frame(end_beat, per_beat)
+        frames = timeline_frame(end_beat, per_beat)
         if frames <= offset:
             raise ValueError("render range contains no samples")
     elif frames is not None:
@@ -453,41 +454,37 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             count = math.ceil((note_end + release)*sample_rate) + 1
             lanes = lanes | {"driftClock": np.arange(count, dtype=np.float32)/sample_rate}
 
-        def voice(name, **options):
-            patch = dict(instrument, **options) if options else instrument
-            processor = instruments.make_instrument(host, name, patch, root, sample_rate, neutral_unrouted_hosts=True)
+        def add(processor, *parents):
+            nodes.append((processor, [p.get_name() for p in parents]))
+            return processor
+
+        def voice(name, buffer=None, suffix="_controls", **options):
+            processor = instruments.make_instrument(host, name, instrument | options, root, sample_rate,
+                                                    neutral_unrouted_hosts=True)
+            inputs = 0 if buffer is None else len(buffer)
+            if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (inputs, 2):
+                raise ValueError(f"{track_name}: expected a stereo Faust instrument")
             if lanes:
                 params = {p["label"]: p for p in processor.get_parameters_description()}
                 automate(processor, track_name, kind, params, lanes,
                          tempo=tempo, rate=rate, sample_rate=sample_rate, first_note=first_note,
                          specialized=controls if kind in voice_schedule.FIXED_VOICES else ())
-            return processor
-
-        def connect_voice(processor, buffer=None, suffix="_controls"):
-            parents = []
-            if buffer is not None:
-                source = host.make_playback_processor(processor.get_name() + suffix, buffer)
-                nodes.append((source, []))
-                parents.append(source.get_name())
-            nodes.append((processor, parents))
-            return processor
+            if buffer is None:
+                return add(processor)
+            source = add(host.make_playback_processor(name + suffix, buffer))
+            return add(processor, source)
 
         def voice_bank(buffers, label, **options):
-            voices = []
-            for index, buffer in enumerate(buffers):
-                name = f"{key}-{label}-{index}"
-                connect_voice(voice(name, **options), buffer)
-                voices.append(name)
-            mixer = host.make_add_processor(key, [1] * len(voices))
-            nodes.append((mixer, voices))
-            return mixer
+            voices = [voice(f"{key}-{label}-{i}", buffer, **options) for i, buffer in enumerate(buffers)]
+            return add(host.make_add_processor(key, [1] * len(voices)), *voices)
 
-        if kind == "operator_fm" and not controls.get("opFilter") and not voice_schedule.active_carriers(controls):
-            return connect_voice(host.make_playback_processor(key, np.zeros((2, 1), dtype=np.float32)))
+        if ((kind == "operator" and not notes) or
+                (kind == "operator_fm" and not controls.get("opFilter") and not voice_schedule.active_carriers(controls))):
+            return add(host.make_playback_processor(key, np.zeros((2, 1), dtype=np.float32)))
         scheduled = instrument.get("mono_schedule")
         if kind == "drum_sampler":
             buffer = instruments.drum_trigger_buffer(notes, tempo, sample_rate)
-            return connect_voice(voice(key, drum_host_triggers=True), buffer, "_drum_triggers")
+            return voice(key, buffer, "_drum_triggers", drum_host_triggers=True)
         if ((instrument.get("sample_dsp") == "sample_gate" and not scheduled)
                 or (scheduled and scheduled.get("poly_glide"))):
             retrigger = controls if instrument.get("sample_retrigger") else None
@@ -503,23 +500,16 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             buffers = (voice_schedule.control_buffer(slot, sample_rate, release, limit,
                                                      drift=kind == "drift", glide=glide) for slot in slots)
             return voice_bank(buffers, "voice", explicit_voice=True)
-        processor = voice(key)
-        inputs = 3 if scheduled else int(glide is not None)
-        if (processor.get_num_input_channels(), processor.get_num_output_channels()) != (inputs, 2):
-            raise ValueError(f"{track_name}: expected a stereo Faust instrument")
         if scheduled:
             if render_limit is not None:
                 release = min(release, max(0, render_limit - note_end))
-            control = instruments.mono_control_buffer(notes, tempo, sample_rate, scheduled, release)
-            return connect_voice(processor, control)
-        feedback_steps = set()
+            return voice(key, instruments.mono_control_buffer(notes, tempo, sample_rate, scheduled, release))
+        processor = voice(key, glide, "_glide")
         frames_per_beat = seconds_per_beat*rate
-        if kind == "operator_fm":
-            for lane, points in instrument.get("automation", {}).items():
-                if lane.startswith("opFeedback"):
-                    feedback_steps.update(math.ceil(current[0]*frames_per_beat)
-                                          for previous, current in zip(points, points[1:])
-                                          if previous[0] == current[0] and previous[1] != current[1])
+        feedback_steps = {math.ceil(b[0]*frames_per_beat)
+                          for lane, points in instrument.get("automation", {}).items()
+                          if kind == "operator_fm" and lane.startswith("opFeedback")
+                          for a, b in pairwise(points) if a[0] == b[0] and a[1] != b[1]}
         for pitch, velocity, start, duration in notes:
             # Seconds scheduling keeps MIDI onsets at sample resolution.
             onset, length = start*seconds_per_beat, duration*seconds_per_beat
@@ -533,17 +523,18 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
                 onset = boundary
             if not processor.add_midi_note(pitch, velocity, onset, length):
                 raise ValueError(f"{track_name}: could not schedule MIDI note {pitch}")
-        return connect_voice(processor, glide, "_glide")
+        return processor
 
     def synthesize(track_name, part):
         key, instrument, notes, note_end = part
-        if instrument["kind"] == "sampler":
+        kind = instrument["kind"]
+        if kind == "sampler":
             audio = sampler.render(instrument, root, notes, seconds_per_beat, rate, render_limit)
             return playback(key, audio, audio.shape[1] / rate)
-        if instrument["kind"] == "impulse_slot":
+        if kind == "impulse_slot":
             audio = impulse.render(instrument, root, notes, seconds_per_beat, rate, crc32(key.encode()), render_limit)
             return playback(key, audio, audio.shape[1] / rate)
-        if instrument["kind"] == "sfizz":
+        if kind == "sfizz":
             controllers = instrument.get("midi_controllers")
             if not instrument.get("enabled", True) or not (notes or controllers):
                 return playback(key, np.zeros((2, 1), dtype=np.float32))
@@ -560,31 +551,31 @@ def render(song, output, rate, tail=None, root=ROOT, stems=None, *,
             return playback(key, audio, note_end)
         release = instruments.instrument_tail(instrument, root, min(n[0] for n in notes), notes=notes) if notes else 0
         end = note_end + release
-        oversampled = instrument["kind"] == "operator_fm" and instrument["controls"].get("opAntiAlias")
+        oversampled = kind == "operator_fm" and instrument["controls"].get("opAntiAlias")
         automation = instrument.get("automation", {})
-        if oversampled or automation:
-            factor = operator_oversample.FACTOR if oversampled else 1
-            block, lanes = instrument_automation(instrument["kind"], automation, tempo, rate, factor)
-            internal_rate = factor * rate
-            internal = daw.RenderEngine(internal_rate, factor * block)
-            internal.set_bpm(tempo)
-            graph_nodes = []
-            instrument_source(track_name, part, release, internal, graph_nodes, internal_rate, lanes)
-            base_frames = max(1, math.ceil((note_end + release)*rate)) + 128
-            if render_limit is not None:
-                base_frames = min(base_frames, math.ceil(render_limit * rate))
-            # RenderEngine truncates duration to frames. A one-sample margin
-            # protects frame counts whose seconds representation rounds down.
-            internal_frames = base_frames * factor
-            if not internal.load_graph(graph_nodes) or not internal.render((internal_frames+1)/internal_rate):
-                raise RuntimeError(f"{track_name}: isolated instrument render failed")
-            audio = internal.get_audio()[:, :internal_frames]
-            if oversampled:
-                audio = operator_oversample.decimate(audio)
-            if audio.shape != (2, base_frames) or not np.isfinite(audio).all():
-                raise ValueError(f"{track_name}: invalid isolated instrument audio")
-            return playback(key, np.ascontiguousarray(audio, dtype=np.float32), end)
-        return Signal(instrument_source(track_name, part, release, engine, graph, rate, automation), end)
+        if not (oversampled or automation):
+            return Signal(instrument_source(track_name, part, release, engine, graph, rate, automation), end)
+        factor = operator_oversample.FACTOR if oversampled else 1
+        block, lanes = instrument_automation(kind, automation, tempo, rate, factor)
+        internal_rate = factor * rate
+        internal = daw.RenderEngine(internal_rate, factor * block)
+        internal.set_bpm(tempo)
+        graph_nodes = []
+        instrument_source(track_name, part, release, internal, graph_nodes, internal_rate, lanes)
+        base_frames = max(1, math.ceil(end*rate)) + 128
+        if render_limit is not None:
+            base_frames = min(base_frames, math.ceil(render_limit * rate))
+        # RenderEngine truncates duration to frames. A one-sample margin
+        # protects frame counts whose seconds representation rounds down.
+        internal_frames = base_frames * factor
+        if not internal.load_graph(graph_nodes) or not internal.render((internal_frames+1)/internal_rate):
+            raise RuntimeError(f"{track_name}: isolated instrument render failed")
+        audio = internal.get_audio()[:, :internal_frames]
+        if oversampled:
+            audio = operator_oversample.decimate(audio)
+        if audio.shape != (2, base_frames) or not np.isfinite(audio).all():
+            raise ValueError(f"{track_name}: invalid isolated instrument audio")
+        return playback(key, np.ascontiguousarray(audio, dtype=np.float32), end)
 
     def choked(key, signal, notes, cuts):
         # Cut even a one-shot sample which ignores MIDI note-off. Open again

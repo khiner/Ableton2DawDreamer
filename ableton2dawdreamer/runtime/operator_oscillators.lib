@@ -79,7 +79,7 @@ with {
         advance(progress) = select2(heldGate,progress+select2(progress>=1,
             (1-progress)/remaining,1/releaseFrames),0);
     };
-    slope(distance) = max(1,log(max(1,16384*abs(distance)*velGain)));
+    slope(distance) = expSlope(16384*abs(distance)*velGain);
     shaped(x, curve, distance) = select2(abs(curve-1)<0.00001,segment(x,curve),
         1-exp(-slope(distance)*max(0,x)));
     repeating = ((mode==2)|(mode==3)) & (frames>=round(firstRepeat));
@@ -97,13 +97,12 @@ with {
     };
     releaseStart = ba.sAndH(heldGate < heldGate', held');
     distance = releaseStart-endLevel;
-    releaseSpeed = max(1,log(max(1,16000*abs(distance)*velGain*oscLevel)));
+    releaseSpeed = expSlope(16000*abs(distance)*velGain*oscLevel);
     shapedRelease = endLevel+distance*(1-segment(offAge/releaseFrames,releaseCurve));
     natural = endLevel+distance*exp(-releaseSpeed*offAge/releaseFrames);
     nearEnd = select2(endLevel>0,log(max(1,abs(distance)/.001)),log(1000.0));
     cutTime = min(releaseFrames,nearEnd*releaseFrames/releaseSpeed);
-    fade = min(releaseStart,0.001)*max(0,1-(offAge-cutTime)/max(1,0.001*ma.SR));
-    tail = select2(endLevel>0,select2(offAge>cutTime,natural,fade),
+    tail = select2(endLevel>0,zeroReleaseTail(releaseStart,offAge,cutTime,natural),
         (offAge<=cutTime+.001*ma.SR)*natural);
     released = (start>0)*select2(abs(releaseCurve-1)<0.00001,
         (offAge<releaseFrames)*shapedRelease,tail);

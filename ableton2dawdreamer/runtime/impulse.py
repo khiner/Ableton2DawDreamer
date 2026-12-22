@@ -5,7 +5,7 @@ from itertools import pairwise
 import numpy as np
 import soundfile as sf
 
-from .audio_clips import timeline_frame
+from . import timeline_frame
 from .automation import control_updates, sample_lane
 
 

@@ -1,6 +1,7 @@
 """Transform one track's (pitch, velocity, start beat, duration beats) notes."""
 import math
 from bisect import bisect_right
+from functools import partial
 from heapq import heapify, heappop, heappush
 from operator import itemgetter
 from random import Random
@@ -11,6 +12,11 @@ from .zones import route
 
 
 _onset = itemgetter(2)
+attack_order = partial(sorted, key=_onset)
+
+
+def midi_hz(key):
+    return 440 * 2**((key-69)/12)
 
 
 class UnboundedNoteEcho(ValueError):
@@ -515,7 +521,7 @@ def _chord_notes(notes, patch, tempo, rng):
                 if voice_start + voice_duration == voice_start:
                     continue
                 output.append((voice_pitch, voice_velocity, voice_start, voice_duration, *metadata))
-    return retrigger(sorted(output, key=_onset), shared_releases=True)
+    return retrigger(attack_order(output), shared_releases=True)
 
 
 def _note_length(notes, patch, tempo, end_beat):
@@ -562,7 +568,7 @@ def _note_length(notes, patch, tempo, end_beat):
                     continue
                 note = (*note[:3], stop - note[2], *note[4:])
             output.append(note)
-    return retrigger(sorted(output, key=_onset))
+    return retrigger(attack_order(output))
 
 
 def post_fx(track, notes, tempo, end_beat, echo_end=None, *, rate=48000):
@@ -579,7 +585,7 @@ def apply_midi(notes, devices, tempo, *, rate=48000, quantize_velocity=True, inc
     for stop, label in ((end_beat, "MIDI arrangement end"), (echo_end_beat, "Note Echo stop")):
         if stop is not None and (not math.isfinite(stop) or stop < 0):
             raise ValueError(f"{label} must be finite and nonnegative")
-    notes = sorted((tuple(note) if len(note) >= 5 else (*note, 64) for note in notes), key=_onset)
+    notes = attack_order(tuple(note) if len(note) >= 5 else (*note, 64) for note in notes)
     for pitch, velocity, start, duration, release, *_ in notes:
         if not (0 <= pitch <= 127 and 1 <= velocity <= 127 and math.isfinite(start) and start >= 0
                 and 0 <= release <= 127 and math.isfinite(start + duration) and start + duration > start):
@@ -602,7 +608,7 @@ def apply_midi(notes, devices, tempo, *, rate=48000, quantize_velocity=True, inc
                 selected = route(device, chain, notes)
                 if selected:
                     events.extend(post_fx(chain, selected, tempo, end_beat, echo_end_beat, rate=rate))
-            notes = retrigger(sorted(events, key=_onset)) if len(device["chains"]) > 1 else events
+            notes = retrigger(attack_order(events)) if len(device["chains"]) > 1 else events
         elif kind == "arpeggiator":
             notes = _arpeggiate(notes, device, tempo, end_beat, rate)
         elif kind == "note_echo":
@@ -616,7 +622,7 @@ def apply_midi(notes, devices, tempo, *, rate=48000, quantize_velocity=True, inc
             else:
                 notes = _transform_notes(notes, device, rng)
         if dry:
-            notes = sorted(notes + dry, key=_onset)
+            notes = attack_order(notes + dry)
     if echo_end_beat is not None:
         notes = [(*note[:3], min(note[3], echo_end_beat - note[2]), *note[4:])
                  for note in notes if note[2] < echo_end_beat]

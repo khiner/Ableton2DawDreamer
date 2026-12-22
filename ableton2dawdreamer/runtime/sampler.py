@@ -10,6 +10,7 @@ import numpy as np
 import soundfile as sf
 
 from .automation import controller_curve, sample_lane, smooth_lane
+from .midi import attack_order
 from .performance import midi_controller_events
 from .instruments import sample_envelope_scale
 from .zones import zone_gain
@@ -33,7 +34,7 @@ def strikes(patch, notes, frames_per_beat):
     def frame(beat):
         return math.ceil(beat * frames_per_beat - 1e-8)
 
-    notes = sorted(notes, key=lambda n: n[2])
+    notes = attack_order(notes)
     if patch["glide"] == 2:
         # Last-note priority. Returning to a held key continues the same read head.
         current = None
