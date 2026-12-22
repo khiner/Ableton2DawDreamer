@@ -602,6 +602,17 @@ class GuitarTests(unittest.TestCase):
                 louder = process("amp", x, rate, **(controls | {"volume": 6.25}))
                 np.testing.assert_allclose(louder, y * (5/3), atol=1e-6)
 
+    def test_heavy_treble_cut_raises_midrange(self):
+        for rate in RATES:
+            time = np.arange(rate//2)/rate
+            wave = .002*np.sin(2*np.pi*740*time)
+            x = np.column_stack((wave, wave))
+            settings = dict(model=5, gain=1.75, volume=5, wet=1)
+            flat = process("amp", x, rate, **settings)
+            cut = process("amp", x, rate, treble=2.5, **settings)
+            gain = np.linalg.norm(cut[rate//4:])/np.linalg.norm(flat[rate//4:])
+            self.assertAlmostEqual(20*np.log10(gain), 6.3, delta=1)
+
     def test_amplifiers_and_speakers(self):
         for rate in RATES:
             t = np.arange(rate//4)/rate

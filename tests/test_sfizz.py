@@ -293,6 +293,28 @@ class SfizzMidiTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, f"unsupported sfizz MIDI controller {label}"):
                 controller_events({label: [[0, 1]]}, 120, 48000)
 
+    def test_plain_clip_centers_previous_bend_but_holds_cc(self):
+        clip = ArrangementClip(ET.fromstring('''<MidiClip><CurrentStart Value="4" /><CurrentEnd Value="8" />
+            <Loop><LoopStart Value="0" /><LoopEnd Value="4" /><StartRelative Value="0" />
+            <LoopOn Value="false" /></Loop></MidiClip>'''))
+        item = {"midi_controllers": {"pitch_bend": [[0, 0], [3, -.75]], "cc1": [[2, .5]]}}
+        add_controller_lanes(item, clip, {}, {"sfizz"})
+        lanes = item["midi_controllers"]
+        self.assertEqual(lanes["cc1"], [[2, .5]])
+        self.assertEqual(lanes["pitch_bend"], [[0, 0], [3, -.75], [4, -.75], [4, 0]])
+        self.assertEqual(controller_events(lanes, 120, 48000)[-1], (96000, b"\xe0\x00\x40"))
+
+    def test_fractional_note_and_bend_reach_the_same_sample(self):
+        from ableton2dawdreamer.runtime.racks import instrument_notes
+
+        beat = 127.25 / 24000
+        notes = instrument_notes({"kind": "sfizz"}, [(60, 62.9, beat, .2, 64)])
+        events = controller_events({"pitch_bend": [[beat, .5]]}, 120, 48000)
+        self.assertEqual(events, [(128, b"\xe0\x00\x60")])
+        self.assertIn(b"\xe0\x00\x60\0\x90\x3c\x3e", midi_schedule(notes, 120, 48000, 128, events))
+        ramp = controller_events({"pitch_bend": [[0, 0], [.008, -.5]]}, 120, 48000)
+        self.assertEqual(ramp, [(0, b"\xe0\x00\x40"), (96, b"\xe0\x00\x30"), (192, b"\xe0\x00\x20")])
+
     def test_adjacent_same_pitch_notes_follow_note_off_at_rounded_tie(self):
         for rate in (44100, 48000):
             with self.subTest(rate=rate):
@@ -301,7 +323,7 @@ class SfizzMidiTests(unittest.TestCase):
                 self.assertIn(b"\x80\x3c\x40\0\x90\x3c\x64", data)
 
     def test_controllers_precede_notes_without_reordering_subframe_note_events(self):
-        notes = [(60, 100, 0, 128.75 / 24000, 27), (61, 100, 128.25 / 24000, .1, 31)]
+        notes = [(60, 100, 0, 127.75 / 24000, 27), (61, 100, 127.25 / 24000, .1, 31)]
         controllers = [(128, b"\xb0\x01\x7f"), (128, b"\xd0\x40")]
         data = midi_schedule(notes, 120, 48000, 128, controllers)
         self.assertIn(b"\xb0\x01\x7f\0\xd0\x40\0\x90\x3d\x64\x01\x80\x3c\x1b", data)

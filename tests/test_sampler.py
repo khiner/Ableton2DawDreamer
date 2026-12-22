@@ -88,6 +88,36 @@ class SamplerTests(unittest.TestCase):
         pcm = render(patch, self.root, notes[:3], 1, 48000, None)[0]
         self.assertEqual([abs(np.fft.rfft(pcm[i:i+960])).argmax() for i in (0, 4800, 9600)], [24, 12, 6])
 
+    def test_reentering_velocity_layer_restarts_round_robin(self):
+        from ableton2dawdreamer.runtime.racks import instrument_notes
+
+        patch = self.patch()
+        patch.update(round_robin=0, reset_beats=0)
+        layer = patch["sample_layers"][0]
+        patch["sample_layers"] = [dict(layer, velocities=zone, root_key=root)
+                                  for zone, root in (([1, 1, 62, 62], 69), ([1, 1, 62, 62], 57),
+                                                     ([63, 63, 127, 127], 45))]
+        notes = instrument_notes(patch, [(69, v, .1*i, .025, 64)
+                                         for i, v in enumerate((62.9, 60, 60, 80, 60))])
+        self.assertEqual(notes[0][1], 62.9)
+        pcm = render(patch, self.root, notes, 1, 48000, .5)[0]
+        self.assertEqual([abs(np.fft.rfft(pcm[i:i+960])).argmax() for i in range(0, 24000, 4800)],
+                         [6, 12, 6, 24, 6])
+
+    def test_exponential_release_frees_voice_before_linear_release(self):
+        patch = self.patch()
+        patch["voices"] = 1
+        amp = patch["controls"]["amp"]
+        amp.update(release=.5, attack=.001, mode=0, levels=[0, 1, 1, 0])
+        # Live delays the new attack by 1 ms only if the first voice is still busy.
+        for slope, gap, delay in ((1, .35, 48), (1, .4, 0), (0, .4, 48)):
+            amp["releaseSlope"] = slope
+            notes = [(69, 100, 0, .05, 64), (69, 100, .05+gap, .05, 64)]
+            first = render(patch, self.root, notes[:1], 1, 48000, None)[0]
+            both = render(patch, self.root, notes, 1, 48000, None)[0]
+            start = round((.05+gap)*48000)
+            np.testing.assert_allclose(both[start+48:start+240], first[48-delay:240-delay], atol=1e-6)
+
     def test_overlapping_note_expression(self):
         notes = self.tree.find(".//MidiClip/Notes")
         keys = notes.find("KeyTracks")

@@ -87,16 +87,23 @@ def midi_targets(track, kinds, strips=(), *, routed=False):
 
 def add_controller_lanes(item, clip, lanes, kinds, *, midi_key_source=False):
     """Merge clip envelopes in Arrangement order, holding each value across gaps."""
+    start = clip.bounds[0]
     sfizz = "sfizz" in kinds
     if sfizz and any(value(clip.node, field, "-1") != "-1"
                      for field in ("BankSelectCoarse", "BankSelectFine", "ProgramChange")):
         raise ValueError("sfizz clip MIDI bank and program changes are unsupported")
+    # A new clip without a pitch envelope centers a previous bend. Other
+    # controllers (notably sustain and modulation) retain their last value.
+    bend = item.get("midi_controllers", {}).get("pitch_bend")
+    if bend and "pitch_bend" not in lanes and bend[-1][1] and start >= bend[-1][0]:
+        if start > bend[-1][0]:
+            bend.append([start, bend[-1][1]])
+        bend.append([start, 0])
     if not lanes:
         return
     if not kinds and not midi_key_source:
         raise ValueError("clip MIDI controllers require a supported instrument")
     controllers = item.setdefault("midi_controllers", {})
-    start = clip.bounds[0]
     # A fabricated zero can overwrite another sender or a plug-in's initial state.
     initialize = start and not (sfizz or midi_key_source or item.get("midi_inputs"))
     for label, lane in lanes.items():

@@ -20,10 +20,10 @@ from .voice_schedule import mono_events
 @dataclass
 class Hit:
     key: int
-    velocity: int
+    velocity: float
     start: int
     off: int
-    release: int
+    release: float
     slides: list
     expression: list
     stop: int = 0
@@ -81,13 +81,13 @@ def glide(hit, frames, duration):
 
 
 def select_layers(patch, hit, selector, counters, rng, frames_per_beat):
-    """Round robin advances once per matching zone, independently of other zones."""
+    """Cycle matching layers while their zone remains active across strikes."""
     zones = defaultdict(list)
     for layer in patch["sample_layers"]:
         zone = []
         gain = 1.
         for label, position in (("keys", hit.key + patch["key_shift"]),
-                                ("velocities", hit.velocity), ("selector", selector)):
+                                ("velocities", int(hit.velocity)), ("selector", selector)):
             bounds = layer.get(label)
             if bounds is None:
                 continue
@@ -99,6 +99,10 @@ def select_layers(patch, hit, selector, counters, rng, frames_per_beat):
         else:
             zones[tuple(zone)].append((layer, gain))
 
+    # Live restarts the sequence on re-entry, including after a change
+    # of velocity layer. Overlapping zones keep independent positions.
+    for inactive in counters.keys() - zones.keys():
+        del counters[inactive]
     for zone, choices in zones.items():
         if "round_robin" not in patch or len(choices) == 1:
             yield from choices
@@ -688,6 +692,10 @@ def render(patch, root, notes, seconds_per_beat, rate, limit):
             hit.start += fade
             if hit.start >= hit.off and c["amp"]["mode"] != 4:
                 continue
+        # A fully exponential release frees its voice about three quarters
+        # through the nominal time, at roughly -60 dB. A linear one runs out.
+        if c["amp"]["releaseSlope"] == 1 and c["amp"]["levels"][-1] <= .001:
+            r = max(1, round(.75*r))
         hit.stop = (hit.start+a+d if c["amp"]["mode"] == 4 else hit.off) + r
         # Unmodulated one-shots free their voices when the last layer runs out.
         if (not lanes and not patch.get("automation") and not hit.expression and not patch["matrix"] and not patch["glide"] and "filter" not in c

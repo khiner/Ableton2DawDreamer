@@ -48,6 +48,20 @@ class GlueTests(unittest.TestCase):
                     ratio = np.linalg.norm(actual[window, 0]) / np.linalg.norm(channel[window])
                     self.assertAlmostEqual(20 * np.log10(ratio), measured, delta=.25)
 
+    def test_narrow_auto_range(self):
+        # Live 12.4.17, 500 Hz, 2 seconds per step. Measure reduction after makeup.
+        rate = 48000
+        levels = np.repeat([.012, .025, .05, .1, .2, .4, .8], 2*rate)
+        source = levels*np.sin(2*np.pi*500*np.arange(len(levels))/rate)
+        audio = np.column_stack((source, source))
+        for limit, measured in ((2.5, [.06, .20, .48, .87, 1.15, 1.30, 1.37]),
+                                (4, [.16, .40, .84, 1.48, 2.04, 2.34, 2.49])):
+            actual = process("glue_os", audio, rate, threshold_db=-18, range_db=limit, ratio=0,
+                             attack=6, release=6, detector_eq=1, detector_mode=5, detector_hz=100)
+            def rms(x):
+                return np.sqrt(np.mean(x.reshape(-1, 2*rate)[:, 80000:92000]**2, axis=1))
+            np.testing.assert_allclose(20*np.log10(rms(source)/rms(actual[:, 0])), measured, atol=.2)
+
     def test_native_and_oversampled_clip_after_parallel_mix(self):
         for rate in (44100, 48000):
             for kind, latency in (("glue", 0), ("glue_os", 32)):

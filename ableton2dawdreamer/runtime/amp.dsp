@@ -41,16 +41,33 @@ drive = fi.svf.hs(ba.if(clean,15000,3700),ba.if(clean,.25,.65),brightness)
       : fi.svf.ls(220,.52,0-boost)
       : *(ba.if(clean,cleanDrive*ba.db2linear(inputDB),ba.db2linear(inputDB+driveDB+boost)*(gain>0))) with {
     inputDB = pick(-15.79,-7.58,-13.79,-4.52,10.83,30.72,-24.36);
-    driveDB = taper(gain,pick(0,-25,-19,-26,-44,-44,-11),pick(0,-10,-10,-9.5,-26,-26,-4.6),
+    // Heavy's low-gain taper rises faster between 1 and 2 than a dB ramp.
+    heavyKnee = heavy*max(0,min(3.8*(gain-1),2.4*(2.5-gain)));
+    driveDB = heavyKnee + taper(gain,pick(0,-25,-19,-26,-44,-44,-11),pick(0,-10,-10,-9.5,-26,-26,-4.6),
                     pick(0,12,5.4,7.4,5.6,5.6,7.2),pick(0,13,10,14,20,20,15));
     brightness = tone(10-gain,pick(0,11,8,9,17,17,0),pick(7.5,7,13,14,1,1,0)) - clean*9*loading;
+    // Heavy's low-gain bass shelf flattens below 200 Hz.
     boost = pick(0,0,0,0,1,1,0)*15*min(1,abs(gain-5)/2);
 };
+heavyInput = fi.svf.ls(180,.57,0-5*heavy*min(1,max(0,5-gain)));
 
-stack = fi.svf.ls(235,.66,tone(hslider("bass",5,0,10,.001),pick(13,13,15,6,7,3,9),pick(6,6,4,3,5,5,3)))
-      : fi.svf.bell(740,.74,tone(hslider("middle",5,0,10,.001),pick(5,5,1,6,2,8,5),pick(3,3,7,4,2,5,3)))
-      : fi.svf.hs(1100,.71,tone(hslider("treble",5,0,10,.001),pick(9,9,18,8,7,6,11),pick(12,12,8,4,7,7,6)));
-air = fi.svf.hs(4300,.57,tone(hslider("presence",5,0,10,.001),pick(15,15,13,5,6,8,2),pick(5,5,13,20,1,15,10)));
+bass = hslider("bass",5,0,10,.001);
+middle = hslider("middle",5,0,10,.001);
+treble = hslider("treble",5,0,10,.001);
+presence = hslider("presence",5,0,10,.001);
+// Heavy's tone controls share a midrange resonance. Cutting treble also
+// raises the passband below it, even with the other pots at noon.
+heavy = model==5;
+travel(x) = max(-1,min(1,(x-5)/2.5));
+cutTreble = max(0,0-travel(treble));
+heavyMid = 4.5*travel(middle) - 4*travel(bass) + 1.8*cutTreble;
+stack = fi.svf.ls(235,.66,tone(bass,pick(13,13,15,6,7,3,9),pick(6,6,4,3,5,5,3)))
+      : fi.svf.bell(ba.if(heavy,810,740),ba.if(heavy,.95,.74),ba.if(heavy,heavyMid,tone(middle,pick(5,5,1,6,2,8,5),pick(3,3,7,4,2,5,3))))
+      : fi.svf.hs(ba.if(heavy,1600,1100),.71,ba.if(heavy,6*max(0,(treble-5)/5)-10*cutTreble,
+                       tone(treble,pick(9,9,18,8,7,6,11),pick(12,12,8,4,7,7,6))))
+      : *(ba.db2linear(heavy*(4.5*cutTreble+travel(middle))));
+air = fi.svf.hs(ba.if(heavy & (presence<5),10500,4300),.57,
+                tone(presence,pick(15,15,13,5,6,8,2),pick(5,5,13,20,1,15,10)));
 
 // Split the frequency-dependent saturation threshold around the nonlinear
 // stage so its two shelves cancel in the small-signal limit.
@@ -95,6 +112,8 @@ phase(x) = delayed : fi.tf2(a,b,1,b,a) with {
     delayed = select2(model==1,x,x : invert : invert : *(-1))@2 : fi.tf1(pole,1,pole);
 };
 powerStage = headroom(-1) : *(masterDrive*ba.db2linear(0-limitDB)) : clip : headroom(1);
-channel = front : drive : stack : masterTone : powerStage : air : fi.highpass(1,18) : phase
+// Heavy's tone stack shapes even fully saturated harmonics.
+voiced(x) = ba.if(heavy, x : heavyInput : masterTone : powerStage : stack, x : stack : masterTone : powerStage);
+channel = front : drive : voiced : air : fi.highpass(1,18) : phase
         : *(master/masterDrive*ba.db2linear(limitDB));
 process = guitar.stereo(channel);

@@ -30,7 +30,10 @@ def instrument_notes(patch, notes):
     if "chains" in patch:
         return notes
     kind = patch["kind"]
-    return format_notes(notes, include_release_velocity=kind in ("sfizz", "sampler"), include_expression=kind == "sampler")
+    if kind == "sfizz":
+        # Live truncates fractional velocities at the plug-in's MIDI 1 boundary.
+        return [(p, int(v), t, length, int(release)) for p, v, t, length, release, *_ in notes]
+    return format_notes(notes, include_expression=kind == "sampler", quantize_velocity=kind != "sampler")
 
 
 def branches(rack, notes, tempo, end_beat, echo_end, *, rate=48000):

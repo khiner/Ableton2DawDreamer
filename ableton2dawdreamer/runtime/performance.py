@@ -77,7 +77,9 @@ def sustain(notes, edges, frames_per_beat):
 
 
 def controller_points(points, rate, tempo, *, pitch_bend=False, midi=False):
-    """Sample a clip lane every 200 frames, retaining both sides of each step."""
+    """Sample a clip lane, retaining both sides of each step."""
+    # The plug-in bend ramp follows a finer clock than built-in controllers.
+    step = 96 if midi and pitch_bend else 200
     if not points:
         raise ValueError("empty clip MIDI controller lane")
     low = -1 if pitch_bend else 0
@@ -87,10 +89,10 @@ def controller_points(points, rate, tempo, *, pitch_bend=False, midi=False):
     for beat, value in points:
         if not math.isfinite(beat) or beat < previous or not low <= value <= 1:
             raise ValueError("invalid clip MIDI controller automation")
-        # MIDI files use the same fractional-frame truncation as their note-ons.
-        frame = int(round(beat * scale, 8)) if midi else round(beat * scale)
+        # MIDI messages and notes share the same first eligible sample.
+        frame = math.ceil(round(beat * scale, 8)) if midi else round(beat * scale)
         if start is not None and value != last:
-            for offset in range(200, frame - start, 200):
+            for offset in range(step, frame - start, step):
                 yield start + offset, last + (value - last) * offset / (frame - start)
         yield frame, value
         previous, start, last = beat, frame, value

@@ -95,9 +95,12 @@ def midi_schedule(notes, tempo, rate, block_size, controllers=()):
                 or not 0 <= start < end or not math.isfinite(end)):
             raise ValueError("invalid sfizz MIDI note")
         start_sample, end_sample = (round(beat * frames_per_beat, 8) for beat in (start, end))
-        start_frame, end_frame = int(start_sample), int(end_sample)
-        if start_frame == end_frame:
+        if int(start_sample) == int(end_sample):
             raise ValueError(f"sfizz MIDI note {pitch} has no duration at {rate} Hz")
+        # A fractional attack belongs to the first sample at or after it.
+        # Keep an accepted boundary-crossing gate at least one sample long.
+        start_frame = math.ceil(start_sample)
+        end_frame = max(start_frame + 1, math.ceil(end_sample))
         events.extend(((start_frame, start_sample, True, bytes((0x90, pitch, velocity))),
                        (end_frame, end_sample, False, bytes((0x80, pitch, release)))))
     events.sort(key=lambda event: event[:3])
