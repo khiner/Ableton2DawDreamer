@@ -204,7 +204,10 @@ voice(f,v,g) = output <: _,_ with {
     // stiffness. A low-pass removes more energy from the upper modes.
     // Strike and damper return each capture the current string decay.
     decay = ba.sAndH(hit | (g<g'), p.stringDecay);
-    heldLoss = p.stringLoss/(scale*pow(1000,dial(decay,p.stringDecayKbdMod)));
+    // These two keyboard depths change the time and frequency ratios per
+    // octave, not the dial positions. Zero is the +0.1 end of the taper.
+    tracked(x,k) = pow(1000,detent(x))*octaveRatio(max(-24,min(24,played*(sensitivity(k)-.1))));
+    heldLoss = p.stringLoss/(scale*tracked(decay,p.stringDecayKbdMod));
     // At key-up the string changes its round-trip gain over 10 ms.
     releaseLoss = heldLoss*pow(1000,detent(p.stringDecayRatio))*(p.stringDecayRatio>0);
     blend = unit(offAge/.01);
@@ -213,7 +216,7 @@ voice(f,v,g) = output <: _,_ with {
     tail = max(0,1-(offAge/p.maxRelease)^4)^18;
     inharmonicity = unit(centered(detent,p.stringInharmonicity)+pressure(5));
     bend = 1+20*(.001+.999*inharmonicity)/pitchRatio;
-    cutoffHz = 200*scale*pow(1000,dial(p.stringDamping,p.stringDampingKbdMod));
+    cutoffHz = 200*scale*tracked(p.stringDamping,p.stringDampingKbdMod);
     pole = ma.SR/(ma.PI*cutoffHz);
     clampForce = .032*scale*pow(10000,detent(finger));
     support(x) = sqrt(.011*pitchRatio*pow(1e9,detent(x)-.5));

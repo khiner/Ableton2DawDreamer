@@ -127,13 +127,19 @@ TENSION_FILTER_FLOOR = 20  # modulation reaches below the 30 Hz cutoff dial
 
 
 def tension_release(c, lanes):
-    decay = 1 if not {"stringDecay", "stringDecayKbdMod"}.isdisjoint(lanes) else min(1, c["stringDecay"] + abs(c["stringDecayKbdMod"]))
+    if "stringDecayKbdMod" in lanes:
+        return TENSION_RELEASE_LIMIT
+    decay = 1 if "stringDecay" in lanes else c["stringDecay"]
+    # Even at maximum keyboard stretch, every key is within six octaves
+    # of middle C. Continuous knob travel bounds the stepped depth in Faust.
+    tracking = c["stringDecayKbdMod"]
+    depth = .1 * (160**knob(abs(tracking)) + (1 if tracking < 0 else -1))
     ratio = 0 if "stringDecayRatio" in lanes else c["stringDecayRatio"]
     # Bound the slowest pitch-scaled loss. Rounding the release ratio
     # down a step also covers float32 values just below a knob detent.
     scale = (.47*48000/midi_hz(60))**.1
     rate = TENSION_LOSS / scale * 1000**(knob(ratio) - 1/127 - knob(decay))
-    return min(TENSION_RELEASE_LIMIT, 18/rate) if ratio else TENSION_RELEASE_LIMIT
+    return min(TENSION_RELEASE_LIMIT, 18/rate * 2**(6*depth)) if ratio else TENSION_RELEASE_LIMIT
 
 
 def tension_source(controls, rate, lanes):

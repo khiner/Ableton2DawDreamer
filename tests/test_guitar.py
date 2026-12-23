@@ -90,6 +90,28 @@ class GuitarTests(unittest.TestCase):
             bow = strings(rate, [[62, 96, 0, .5]], .5, ExcitatorType=0, ExcitatorVelocity=.55)
             self.assertFalse(bow.any())
 
+    def test_string_tracking_changes_loss_per_octave(self):
+        # Fundamental decay rates measured from separate held notes in Live.
+        rate = 48000
+        settings = dict(ExcitatorType=1, ExcitatorParameterX=.45, ExcitatorStiffness=.55,
+                        ExcitatorDamping=1, ExcitatorVelocity=.5, GeoExcitatorPosition=.15,
+                        StringDecay=.67, StringDecayRatio=.18, StringDamping=.76)
+        for key, depth, expected in ((48, .50, 4.34), (48, .65625, 12.0), (72, -.5, 4.38)):
+            x = string_note(rate, key=key, velocity=82, end=1.5, StringDecayKbdMod=depth, **settings)
+            hz = 440*2**((key-69)/12)
+            i = np.arange(round(8*rate/hz))
+            kernel = np.hanning(len(i))*np.exp(-2j*np.pi*hz*i/rate)
+            a, b = (abs(kernel @ x[round(rate*t)+i]) for t in (.16, .36))
+            self.assertAlmostEqual(np.log(a/b)/.2, expected, delta=.12)
+
+    def test_fractional_hammer_velocity(self):
+        settings = dict(ExcitatorType=1, ExcitatorVelocity=.36, ExcitatorVelocityVelMod=.68,
+                        ExcitatorStiffness=.6, ExcitatorParameterX=.5, BodyLevel=.18)
+        levels = [level_db(string_note(48000, velocity=v, end=1, **settings), 48000, .14, .24)
+                  for v in (54, 54.4, 55)]
+        self.assertGreater(levels[1], levels[0])
+        self.assertLess(levels[1], levels[2])
+
     def test_tension_contact_after_silence(self):
         hammer = dict(ExcitatorType=1, ExcitatorVelocity=.6, ExcitatorParameterX=.42,
                       ExcitatorStiffness=.68, ExcitatorDamping=.68, BodyLevel=.2, StringDecayRatio=.75)

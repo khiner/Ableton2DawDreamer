@@ -64,18 +64,26 @@ scatter = diffuser(.0027,.64) : diffuser(.0041,-.58) with {
 };
 // The room sums the inputs before they reach the reflecting surfaces.
 // The ten strongest paths spread with the cube root of the volume.
-early(times,signs,x) = .048*direct + .062*attenuation(.009*scale)*cloud with {
-    motion = spinDepth*.000015*ma.SR*os.osc(spinHz);
-    // Round each total arrival time once, including fractional predelay.
-    path(t) = attenuation(t)*de.fdelay(8192,3+max(0,frames(pre+t)-frames(pre)+motion),x);
-    direct = sum(i,5,ba.take(i+1,signs)*path(ba.take(i+1,times)*.001*scale));
+// Larger volumes compensate for the longer path to the first surfaces.
+roomGain = 1+.0008*size;
+early(times,signs,phases,rates,x) = roomGain*(.048*direct + .062*attenuation(.009*scale)*cloud) with {
+    // Spin modulates each reflection independently, in proportion to its
+    // flight time. The input filter adds one sample after the delay line.
+    path(i) = attenuation(t)*de.fdelay(65536,max(0,7+frames(pre+t)+motion),x) with {
+        t = ba.take(i+1,times)*.001*scale;
+        phase = os.phasor(1,spinHz*ba.take(i+1,rates));
+        motion = .01*spinDepth*(t+.0025)*ma.SR*sin(2*ma.PI*phase+ba.take(i+1,phases));
+    };
+    direct = sum(i,5,ba.take(i+1,signs)*path(i));
     // Cancel the direct term of the allpass cascade.
     cloud = direct : fi.allpass_comb(4096,int(.0049*scale*ma.SR),.56)
                    : fi.allpass_comb(4096,int(.0063*scale*ma.SR),-.51) : +(direct*.56*.51)
                    : fi.lowpass(1,9000);
 };
-earlyL = early((3.547,5.5633,8.246,8.8305,12.778),(1,-1,-1,1,1));
-earlyR = early((0,2.29,10.619,15.003,17.2905),(1,1,-1,1,1));
+earlyL = early((3.547,5.5633,8.246,8.8305,12.778),(1,-1,-1,1,1),
+               (1.23,1.58,.54,.89,.20),(.998,.982,1.023,1.007,1.014));
+earlyR = early((0,2.29,10.619,15.003,17.2905),(1,1,-1,1,1),
+               (.70,1.76,1.07,1.42,.38),(.99,1.043,1.03,1.015,.991));
 // Separate stereo projections preserve different reflection levels at each ear.
 project(weights) = par(i,8,*(ba.take(i+1,weights))) :> _ : scatter;
 leftWeights = (.433,-.557,.137,.187,-1.126,-.583,.110,-.769);
@@ -105,16 +113,23 @@ room(input) = channel(nearL+crossfeed*nearR,.28,leftWeights,heldReadout(leftCut,
     nearL = earlyL(earlyIn);
     nearR = earlyR(earlyIn);
     // The spacing control moves the diffuse field behind the first reflections.
-    spread(i) = .034*spacing + .005*i*scale;
+    // Scatter the input before the long lines. Without this stage large
+    // rooms produce clusters of distinct echoes separated by quiet gaps.
+    smear(t,k) = fi.allpass_comb(4096,int(t*ma.SR*scale),k);
+    cluster = smear(.00109,.61) : smear(.00167,-.66) : smear(.00257,.58) : smear(.00379,-.7);
+    spread(i) = .034*spacing + .0014*i*scale;
     injection = (.6,.6,1.2,0,.6,.6,0,1.2);
-    field = input : fi.highpass(1,100) : fi.lowpass(1,14000)
+    field = input : del(pre) : fi.highpass(1,100) : fi.lowpass(1,14000) : cluster
           <: par(i,8,*(ba.take(i+1,injection)) : del(spread(i))) : network;
+    // The allpass cascade preserves energy, but Live's density control
+    // also changes the level of the diffuse field.
+    densityGain = 1.055 + .58*pow(1-density,1.5);
     diffuse = max(.014,diffuseGain)*.196*attenuation(.007+.005*scale+.012*spacing);
     channel(pickup,feedEngage,weights,frozen) = max(.024,earlyGain)*pickup + diffuse*late with {
         // The two driven pickups transition independently to the held field.
         engage = ba.if(cut,.18,feedEngage);
         blend = freeze : si.smooth(ba.tau2pole(ba.if(freeze,engage,.35)));
-        late = (1-blend)*(field : project(weights)) + blend*(field : frozen);
+        late = (1-blend)*densityGain*roomGain*(field : project(weights)) + blend*(field : frozen);
     };
 };
 stereo(l,r) = mid+side,mid-side with {
@@ -124,11 +139,20 @@ stereo(l,r) = mid+side,mid-side with {
     mid = (l+r)*norm;
     side = width*(l-r)*norm;
 };
+// The input filters have different damping and asymmetric feed-forward
+// taps. These normalized zeros are independent of the band frequency.
+bandFilter(freq,q,b0,b1,b2) = fi.tf2(b0/d,b1/d,b2/d,2*(g*g-1)/d,(1-g/q+g*g)/d) with {
+    g = tan(ma.PI*freq/ma.SR);
+    d = 1+g/q+g*g;
+};
 band(x) = hi with {
-    lo = select2(hiCut,x,fi.highpass(2,max(20,filterHz*pow(2,-filterWidth/2)),x));
-    hi = select2(loCut,lo,fi.lowpass(2,min(.45*ma.SR,filterHz*pow(2,filterWidth/2)),lo));
+    hp = min(.45*ma.SR,max(20,filterHz*pow(2,-filterWidth/2)));
+    lp = min(.45*ma.SR,filterHz*pow(2,filterWidth/2));
+    g2 = tan(ma.PI*lp/ma.SR)^2;
+    lo = select2(hiCut,x,bandFilter(hp,.35,1.00936,-1.99998,.99066,x));
+    hi = select2(loCut,lo,bandFilter(lp,.707,1.75745*g2,1.65685*g2,.5857*g2,lo));
 };
 qualityFilter(x) = select2(quality==3,ba.selectn(3,min(quality,2),1.58,1.66,1.16)*fi.lowpass(1,5500+2700*quality,x),x);
-wetPath = + : *(1-freeze*cut) : band : del(pre) : room : (qualityFilter,qualityFilter) : stereo;
+wetPath = + : *(1-freeze*cut) : band : room : (qualityFilter,qualityFilter) : stereo;
 stereoGain(g) = *(g),*(g);
 process = _,_ <: stereoGain(cos(wet*ma.PI/2)), (wetPath : stereoGain(sin(wet*ma.PI/2))) :> si.bus(2);

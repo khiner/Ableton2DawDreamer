@@ -124,14 +124,43 @@ class EffectTests(unittest.TestCase):
             self.assertLess(np.max(np.abs(y[:start])), 1e-7)
             room = y[start:]
             peaks = np.argmax(np.abs(room[:int(.007*rate)]), axis=0)
-            # The 48 kHz source impulse falls between samples at 44.1 kHz.
-            # Its two reflections still have an exact relative delay.
-            self.assertAlmostEqual(peaks[1], 124*rate/48000, delta=1)
+            # Live 12.4.17, Spin and Chorus off, predelay 2.5 ms. The first
+            # right reflection peaks at frame 128 at 48 kHz and 118 at 44.1.
+            self.assertAlmostEqual(peaks[1], 128*rate/48000, delta=1)
             self.assertEqual(peaks[0] - peaks[1], 157 if rate == 44100 else 170)
             left, right = room[peaks[1]]
             self.assertAlmostEqual(left / right, .132, delta=.005)
             energy = np.cumsum((room**2).sum(axis=1))
             self.assertAlmostEqual(np.searchsorted(energy, .99*energy[-1])/rate, .389, delta=.035)
+
+    def test_reverb_diffuse_level_and_arrival(self):
+        rate = 48000
+        source = impulse(rate, seconds=3)
+        for size, level_db, median_ms in ((3, -5.38, 153), (36, -9.17, 174), (250, -10.68, 211)):
+            room = process("reverb", source, rate, wet=1, predelay=.0025, decay=2.5, room_size=size,
+                           density=.4, diffusion=.6, spacing=.5, early_gain=10**(-1/20), diffuse_gain=10**(-2/20))
+            energy = np.cumsum(np.sum(room.astype(float)**2, axis=1))
+            self.assertAlmostEqual(10*np.log10(energy[-1]), level_db, delta=.4)
+            self.assertAlmostEqual(np.searchsorted(energy, .5*energy[-1])/48, median_ms, delta=16)
+
+    def test_reverb_input_filter_and_spin(self):
+        rate = 48000
+        src = impulse(rate, seconds=1.6)
+        src[rate, 0] = 1
+        dry = dict(wet=1, predelay=.0025, decay=.45, diffuse_gain=.03)
+        plain = process("reverb", src, rate, **dry)
+        filtered = process("reverb", src, rate, high_cut=1, filter_hz=1000, filter_width=2, **dry)
+        # A high-pass with Q=.35 is about -9.1 dB at its 500 Hz corner.
+        a, b = (np.fft.rfft(room[:rate, 1])[500] for room in (plain, filtered))
+        self.assertAlmostEqual(20*np.log10(abs(b/a)), -9.1, delta=.3)
+        spinning = process("reverb", src, rate, spin_hz=.253553, spin_depth=3, **dry)
+        shifts = []
+        for start in (0, rate):
+            peaks = np.argmax(abs(spinning[start:start+340]), axis=0)
+            shifts.append(peaks - [298, 128])
+        # Left and right paths have different excursions and phases.
+        self.assertGreater(shifts[0][0], shifts[0][1]+3)
+        self.assertLess(shifts[1][0], shifts[0][0]-3)
 
     def test_freeze_tail_and_cut(self):
         for kind, controls in (

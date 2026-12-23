@@ -46,7 +46,7 @@ def mono_events(notes, frame, priority):
 
 class Trigger(NamedTuple):
     pitch: int
-    velocity: int
+    velocity: float
     start: int
     end: int
     stolen: bool
@@ -200,6 +200,9 @@ def allocate(device, notes, tempo, rate, release):
         return timeline_frame(beat, scale) if operator or banks else round(beat * scale)
 
     for key, velocity, begin, end in timed_notes(ordered, frame):
+        # Native MIDI would quantize the hammer velocity before modulation.
+        if kind == "tension" and velocity != int(velocity):
+            explicit = True
         # Analog retains each key's oscillator phase even after it falls silent.
         same = next((s for s in reversed(slots)
                      if s[-1].pitch == key and (analog or s[-1].free > begin)), None)
